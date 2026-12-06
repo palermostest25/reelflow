@@ -101,6 +101,17 @@ Use **Not posted yet**, **Already posted** and **Same song** in the Footage libr
 
 **Settings → TikTok** posts to TikTok alongside Instagram.
 
+#### Use Zernio instead of a TikTok developer app
+
+1. Rotate any Zernio API key that was pasted into a chat. Create a replacement in Zernio, then choose **Zernio** under **Settings → TikTok → Publishing connection** and save that replacement in the password field. Reelflow encrypts it in its existing data volume and never returns it to the browser. Keep the data volume and its encryption key private.
+2. Enter the Zernio profile ID that should own the TikTok account. Choose **Connect TikTok through Zernio** to authorize the account, or connect it in the Zernio dashboard. Refresh the account list and explicitly select the TikTok account to use. Reconnecting a different TikTok account to the same Zernio profile can replace the old one and remove its Zernio history; check the account name before authorizing.
+3. Keep **Pause TikTok posting** on while reviewing the queue. Choose the account and review each post with its caption, audience, interactions, disclosures and consent before approving it. Switching backend, key or account clears pending TikTok approvals. Existing mirrored posts keep following their Instagram grid Reel until placed by hand.
+4. When ready, turn off the TikTok pause. At each due time Reelflow uploads the clip to Zernio storage and sends an immediate post. It records Zernio's post ID and checks later for TikTok's result and public URL. A failed post appears as needing attention. If the submission result is unknown, check Zernio before retrying to avoid a duplicate.
+
+Zernio's new TikTok Business connections allow **public video direct posts only**. The review screen will show the creator's available choices, but Zernio rejects other audiences for a Business-connected video. Reelflow does not silently convert a direct post to a TikTok inbox draft. Zernio's account and posting limits still apply. The API key is configured at runtime; do not put it in Compose, `.env` committed to Git, logs, or source code. [Zernio quickstart](https://zernio.com/agent-quickstart.md), [TikTok publishing guide](https://docs.zernio.com/platforms/tiktok), [post lifecycle](https://docs.zernio.com/guides/post-lifecycle).
+
+#### Use your own TikTok developer app
+
 1. Create an app at developers.tiktok.com with **Login Kit** and the **Content Posting API** (Direct Post), scopes `user.info.basic` and `video.publish`, and the redirect URI Reelflow shows (`https://your-address/auth/tiktok/callback`).
 2. Paste its client key and secret into Settings → TikTok and press **Save TikTok app**. They are stored encrypted.
 3. Press **Connect TikTok** and sign in. Then turn off **Pause TikTok posting** when you're ready.

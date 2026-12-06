@@ -141,7 +141,8 @@ def init():
         for column,kind in (("privacy","TEXT NOT NULL DEFAULT ''"),('allow_comment','INTEGER NOT NULL DEFAULT 0'),
                             ('allow_duet','INTEGER NOT NULL DEFAULT 0'),('allow_stitch','INTEGER NOT NULL DEFAULT 0'),
                             ('brand_own','INTEGER NOT NULL DEFAULT 0'),('brand_paid','INTEGER NOT NULL DEFAULT 0'),
-                            ('approved','INTEGER NOT NULL DEFAULT 0'),('approved_at','REAL')):
+                            ('approved','INTEGER NOT NULL DEFAULT 0'),('approved_at','REAL'),
+                            ('backend',"TEXT NOT NULL DEFAULT 'direct'"),('target_account','TEXT'),('post_url','TEXT')):
             if column not in tt_columns:
                 db.execute(f'ALTER TABLE tiktok_jobs ADD COLUMN {column} {kind}')
         for column in ('held','forced'):

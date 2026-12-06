@@ -182,11 +182,13 @@ def schedule(days: int = None):
             AND CASE WHEN status='uploaded' THEN uploaded_at ELSE scheduled_at END>=?
             AND CASE WHEN status='uploaded' THEN uploaded_at ELSE scheduled_at END<? ORDER BY at,id""",(start.timestamp(),end.timestamp()))]
         youtube_on = bool(db.execute("SELECT 1 FROM youtube_account WHERE id=1").fetchone())
-        tiktok_rows = [dict(r) for r in db.execute("""SELECT t.id,t.clip_id,c.name AS title,t.status,t.forced,t.mirror_of,t.error,t.approved,
+        tiktok_rows = [dict(r) for r in db.execute("""SELECT t.id,t.clip_id,c.name AS title,t.status,t.forced,t.mirror_of,t.error,t.approved,t.post_url,
             COALESCE(t.published_at,t.scheduled_at) AS at FROM tiktok_jobs t JOIN clips c ON c.id=t.clip_id
             WHERE t.status IN ('queued','processing','published','failed') AND COALESCE(t.published_at,t.scheduled_at)>=?
             AND COALESCE(t.published_at,t.scheduled_at)<? ORDER BY at,t.id""",(start.timestamp(),end.timestamp()))]
-        tiktok_on = bool(db.execute("SELECT 1 FROM tiktok_account WHERE id=1").fetchone())
+        from . import tiktok
+        tiktok_on = bool(db.execute("SELECT 1 FROM tiktok_account WHERE id=1").fetchone()) if tiktok.preferences(db).backend == 'direct' else bool(
+            db.execute("SELECT 1 FROM runtime WHERE key='zernio_tiktok_account' AND value!=''").fetchone())
         mirror_on = youtube.preferences(db).mirror_grid
     interval = conservation(s,counts.get('main',0) if daily_limit(s,'main') else counts.get('trial',0),now)
     calendar = {}
@@ -1031,6 +1033,83 @@ def tiktok_state():
     from . import tiktok
     return tiktok.state()
 
+class ZernioKey(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    api_key: str = Field(min_length=12,max_length=300)
+
+@app.put('/api/tiktok/zernio/key')
+def zernio_key(body: ZernioKey):
+    from . import zernio, tiktok
+    value = body.api_key.strip()
+    if not value:
+        raise HTTPException(422,'Enter an API key.')
+    secret('zernio_api_key', value)
+    with connect(True) as db:
+        db.execute("INSERT OR REPLACE INTO runtime VALUES('zernio_tiktok_account','')")
+        db.execute("UPDATE tiktok_jobs SET approved=0,approved_at=NULL WHERE status IN ('queued','failed','draft')")
+    return tiktok.state()
+
+class ZernioAccount(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    account_id: str
+
+@app.get('/api/tiktok/zernio/accounts')
+def zernio_accounts():
+    from . import zernio
+    try:
+        return {'accounts': zernio.accounts()}
+    except zernio.ZernioError as exc:
+        raise HTTPException(502,str(exc)) from exc
+
+@app.put('/api/tiktok/zernio/account')
+def zernio_account(body: ZernioAccount):
+    from . import zernio, tiktok
+    try:
+        zernio.select(body.account_id)
+    except zernio.ZernioError as exc:
+        raise HTTPException(422,str(exc)) from exc
+    plan()
+    return tiktok.state()
+
+class ZernioProfile(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    profile_id: str = Field(pattern=r'^[a-fA-F0-9]{24}$')
+
+@app.put('/api/tiktok/zernio/profile')
+def zernio_profile(body: ZernioProfile):
+    from . import tiktok
+    runtime('zernio_profile_id', body.profile_id)
+    return tiktok.state()
+
+@app.get('/auth/zernio/start')
+def zernio_start(request: Request):
+    from . import zernio
+    profile_id = runtime('zernio_profile_id') or ''
+    nonce = secrets.token_urlsafe(32)
+    request.session['zernio_nonce'] = nonce
+    request.session['zernio_at'] = time.time()
+    try:
+        url = zernio.connect_url(profile_id, c.PUBLIC_URL+'/auth/zernio/callback?nonce='+nonce)
+    except zernio.ZernioError as exc:
+        raise HTTPException(422,str(exc)) from exc
+    return RedirectResponse(url)
+
+@app.get('/auth/zernio/callback')
+def zernio_callback(request: Request, nonce: str='', connected: str='', accountId: str='', error: str=''):
+    from . import zernio
+    expected = request.session.pop('zernio_nonce', '')
+    started = request.session.pop('zernio_at', 0)
+    if not expected or not hmac.compare_digest(nonce,expected) or time.time()-started>600:
+        raise HTTPException(403,'Zernio connection expired. Start again from Settings.')
+    if error or connected != 'tiktok' or not accountId:
+        raise HTTPException(400,'TikTok was not connected through Zernio.')
+    try:
+        zernio.select(accountId)
+    except zernio.ZernioError as exc:
+        raise HTTPException(502,str(exc)) from exc
+    plan()
+    return RedirectResponse('/#settings',303)
+
 @app.put('/api/tiktok/app')
 def tiktok_app(body: TikTokApp):
     from . import tiktok
@@ -1133,8 +1212,9 @@ def tiktok_creator():
 
 @app.get('/api/tiktok/pending')
 def tiktok_pending():
+    from . import tiktok
     with connect() as db:
-        return {'posts':[dict(r) for r in db.execute("""SELECT t.id,t.clip_id,t.caption,t.scheduled_at,t.approved,t.privacy,t.allow_comment,
+        return {'backend': tiktok.preferences(db).backend, 'posts':[dict(r) for r in db.execute("""SELECT t.id,t.clip_id,t.caption,t.scheduled_at,t.approved,t.privacy,t.allow_comment,
             t.allow_duet,t.allow_stitch,t.brand_own,t.brand_paid,c.name,c.duration FROM tiktok_jobs t JOIN clips c ON c.id=t.clip_id
             WHERE t.status IN ('queued','failed') ORDER BY t.approved,t.scheduled_at""")]}
 
