@@ -346,7 +346,7 @@ const LANE_INFO={trial:['Non-followers first','Trial'],main:['Profile grid + fee
 function tiktokPost(t){
  const movable=['queued','failed'].includes(t.status);
  const status=t.status==='published'?'On TikTok':t.status==='processing'?'Uploading':t.status==='failed'?'Needs attention':!t.approved?'Needs your OK':'Approved';
- return `<div class="schedule-post tiktok-post${movable?' draggable':''}" role="button" tabindex="0" data-tiktok-review="${movable?t.id:''}" data-at="${t.at}" ${movable?`data-drag-kind="tiktok" data-drag-id="${t.id}"`:''} title="${esc(t.error||'')}"><time>${clock(t.at)}</time><img src="/api/preview/${esc(t.clip_id)}" alt="" loading="lazy"><span class="schedule-post-copy"><strong>${esc(t.title)}</strong><span class="schedule-status ${t.error||(!t.approved&&movable)?'attention':''}">${esc(status)}${t.mirror_of?' · Follows its grid Reel':t.forced?' · Placed by you':''}</span></span></div>`;
+ return `<div class="schedule-post tiktok-post${movable?' draggable':''}" role="button" tabindex="0" data-tiktok-review="${movable?t.id:''}" data-at="${t.at}" ${movable?`data-drag-kind="tiktok" data-drag-id="${t.id}"`:''} title="${esc(t.error||'')}"><time>${clock(t.at)}</time><img src="/api/preview/${esc(t.clip_id)}" alt="" loading="lazy"><span class="schedule-post-copy"><strong>${esc(t.title)}</strong><span class="schedule-status ${t.error||(!t.approved&&movable)?'attention':''}">${esc(status)}${t.mirror_of?' · Follows its grid Reel':t.forced?' · Placed by you':''}</span>${t.post_url?`<a href="${esc(t.post_url)}" target="_blank" rel="noopener">Open on TikTok</a>`:''}</span></div>`;
 }
 function youtubePost(y){
  const movable=['queued','failed'].includes(y.status);
@@ -739,14 +739,19 @@ function bindCollaborators(){
  });
 }
 function tiktokSettingsBody(t){
- const p=t.preferences,acct=t.account;
+ const p=t.preferences,acct=t.active_account;
  const tog=(name,label,help='')=>`<label class="toggle"><div>${label}${help?`<span>${help}</span>`:''}</div><input type="checkbox" name="${name}" ${p[name]?'checked':''}></label>`;
  return `<h2>TikTok</h2><p>Post to TikTok alongside Instagram. Every grid Reel can go to TikTok at the same time, and TikTok gets its own column in the schedule.</p>
- <details class="tiktok-app" ${t.app?'':'open'}><summary>${t.app?'TikTok app saved':'1. Add your TikTok app'}</summary>
+ <form id="tiktok-backend-form"><label>Publishing connection<select name="backend"><option value="direct" ${p.backend==='direct'?'selected':''}>My TikTok developer app</option><option value="zernio" ${p.backend==='zernio'?'selected':''}>Zernio</option></select></label><button class="button small" type="submit">Use this connection</button></form>
+ ${p.backend==='zernio'?`<div class="connection"><div><strong>${t.zernio.key_set?'Zernio key saved securely':'Add a replacement Zernio key'}</strong><p>The key shared in chat should be rotated in Zernio. Save the replacement here.</p></div></div>
+ <form id="zernio-key-form"><label>Zernio API key<input name="api_key" type="password" autocomplete="new-password" required></label><button class="button small" type="submit">Save Zernio key</button></form>
+ ${t.zernio.key_set?`<form id="zernio-profile-form"><label>Zernio profile ID<input name="profile_id" value="${esc(t.zernio.profile_id)}" pattern="[a-fA-F0-9]{24}" required></label><button class="button small" type="submit">Save profile</button></form>
+ <div class="inline-actions"><a class="button" href="/auth/zernio/start">Connect TikTok through Zernio ${icon('arrow')}</a><button class="button small" type="button" data-zernio-refresh>Refresh accounts</button></div>
+ <label>TikTok account<select id="zernio-accounts"><option value="">Refresh accounts to choose</option></select></label><button class="button small" type="button" data-zernio-select>Use selected account</button><p class="help">Selected account: ${esc(t.zernio.selected_id||'None')}</p>`:''}`:`<details class="tiktok-app" ${t.app?'':'open'}><summary>${t.app?'TikTok app saved':'1. Add your TikTok app'}</summary>
  <form id="tiktok-app-form"><p class="help">Create an app at developers.tiktok.com with <strong>Login Kit</strong> and the <strong>Content Posting API</strong> (Direct Post), scopes <code>user.info.basic</code> and <code>video.publish</code>. Set its redirect URI to <code>${esc(t.redirect_uri)}</code>.</p>
  <div class="form-row"><label>Client key<input name="client_key" autocomplete="off" required></label><label>Client secret<input name="client_secret" type="password" autocomplete="new-password" required></label></div>
  <button class="button small" type="submit">Save TikTok app</button></form></details>
- <div class="connection">${icon('play')}<div><strong>${acct?esc(acct.display_name||'TikTok account'):'No TikTok account connected'}</strong><p>${acct?(acct.error?esc(acct.error):'Connected'):'Connect after saving the app.'}</p></div><div class="inline-actions">${t.app?`<a href="/auth/tiktok/start" class="button">${acct?'Reconnect TikTok':'Connect TikTok'} ${icon('arrow')}</a>`:''}${acct?'<button type="button" class="text-button" data-tiktok-disconnect>Disconnect</button>':''}</div></div>
+ <div class="connection">${icon('play')}<div><strong>${acct?esc(acct.display_name||'TikTok account'):'No TikTok account connected'}</strong><p>${acct?(acct.error?esc(acct.error):'Connected'):'Connect after saving the app.'}</p></div><div class="inline-actions">${t.app?`<a href="/auth/tiktok/start" class="button">${acct?'Reconnect TikTok':'Connect TikTok'} ${icon('arrow')}</a>`:''}${acct?'<button type="button" class="text-button" data-tiktok-disconnect>Disconnect</button>':''}</div></div>`}
  ${acct?`<form id="tiktok-prefs-form">
  ${tog('paused','Pause TikTok posting','Nothing goes to TikTok while paused, except posts you drag in yourself.')}
  ${tog('mirror_grid','Post every grid Reel to TikTok too','At the same time as Instagram, with its caption. Move the Reel and the TikTok post follows.')}
@@ -759,8 +764,15 @@ async function openTikTokReview(focusId){
  $('#editor-title').textContent='Review for TikTok';$('#editor-body').innerHTML='<p class="help">Checking your TikTok account…</p>';
  if(!$('#editor').open)$('#editor').showModal();
  let info,pending;
- try{[info,{posts:pending}]=await Promise.all([api('/api/tiktok/creator'),api('/api/tiktok/pending')]);}
+ let backend;
+ try{[info,{posts:pending,backend}]=await Promise.all([api('/api/tiktok/creator'),api('/api/tiktok/pending')]);}
  catch(e){$('#editor-body').innerHTML=`<p class="editor-error">${esc(e.message)}</p>`;return;}
+ if(backend==='zernio'&&!focusId){
+  const waiting=pending.filter(p=>!p.approved);
+  $('#editor-body').innerHTML=waiting.length?`<p class="help">Open each video to check its content and caption before approving it for TikTok.</p><div class="tt-list">${waiting.map(p=>`<button type="button" class="button" data-review-id="${p.id}">${esc(p.name)} · Review video</button>`).join('')}</div>`:'<p class="help">Nothing is waiting for TikTok approval.</p>';
+  $('#editor-body').querySelectorAll('[data-review-id]').forEach(b=>b.addEventListener('click',()=>openTikTokReview(Number(b.dataset.reviewId))));
+  return;
+ }
  const single=focusId?pending.find(p=>p.id===focusId):null;
  const list=single?[single]:pending.filter(p=>!p.approved);
  if(!list.length){$('#editor-body').innerHTML='<p class="help">Nothing is waiting for TikTok approval.</p>';return;}
@@ -807,6 +819,11 @@ async function openTikTokReview(focusId){
 async function bindTikTok(){
  const box=$('#tiktok-settings');if(!box)return;
  const draw=t=>{box.innerHTML=tiktokSettingsBody(t);icons();
+  $('#tiktok-backend-form')?.addEventListener('submit',async e=>{e.preventDefault();const f=e.currentTarget;await busy(e.submitter,async()=>{draw(await api('/api/tiktok/preferences','PUT',{...t.preferences,backend:f.elements.backend.value}));toast('TikTok connection changed. Review queued posts again.');await refresh();});});
+  $('#zernio-key-form')?.addEventListener('submit',async e=>{e.preventDefault();const f=e.currentTarget;await busy(e.submitter,async()=>{draw(await api('/api/tiktok/zernio/key','PUT',{api_key:f.elements.api_key.value}));toast('Zernio key saved.');});});
+  $('#zernio-profile-form')?.addEventListener('submit',async e=>{e.preventDefault();const f=e.currentTarget;await busy(e.submitter,async()=>{draw(await api('/api/tiktok/zernio/profile','PUT',{profile_id:f.elements.profile_id.value}));toast('Zernio profile saved.');});});
+  box.querySelector('[data-zernio-refresh]')?.addEventListener('click',async e=>{await busy(e.currentTarget,async()=>{const data=await api('/api/tiktok/zernio/accounts');$('#zernio-accounts').innerHTML='<option value="">Choose account…</option>'+data.accounts.map(a=>`<option value="${esc(a.id)}" ${a.id===t.zernio.selected_id?'selected':''}>${esc(a.display_name)}${a.username?' (@'+esc(a.username)+')':''}${a.active?'':' · reconnect needed'}</option>`).join('');});});
+  box.querySelector('[data-zernio-select]')?.addEventListener('click',async e=>{const id=$('#zernio-accounts')?.value;if(!id)return toast('Choose a TikTok account.',true);await busy(e.currentTarget,async()=>{draw(await api('/api/tiktok/zernio/account','PUT',{account_id:id}));toast('TikTok account selected. Review queued posts again.');await refresh();});});
   $('#tiktok-app-form')?.addEventListener('submit',async e=>{e.preventDefault();const f=e.currentTarget;await busy(e.submitter,async()=>{draw(await api('/api/tiktok/app','PUT',{client_key:f.elements.client_key.value,client_secret:f.elements.client_secret.value}));toast('TikTok app saved. Now connect your account.');});});
   $('#tiktok-prefs-form')?.addEventListener('submit',async e=>{e.preventDefault();const f=e.currentTarget;const values={...t.preferences};Object.keys(values).forEach(k=>{const el=f.elements[k];if(el)values[k]=typeof values[k]==='boolean'?el.checked:el.value;});await busy(e.submitter,async()=>{draw(await api('/api/tiktok/preferences','PUT',values));toast('TikTok settings saved.');});});
   box.querySelector('[data-tiktok-review]')?.addEventListener('click',()=>openTikTokReview());

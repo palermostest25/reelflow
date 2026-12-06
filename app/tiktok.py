@@ -35,6 +35,7 @@ class Preferences(BaseModel):
     paused: bool = True
     mirror_grid: bool = True
     caption_suffix: str = Field(default='', max_length=300)
+    backend: Literal['direct', 'zernio'] = 'direct'
 
 
 class TikTokError(Exception):
@@ -49,7 +50,10 @@ def preferences(db):
 
 
 def save_preferences(db, prefs):
+    old = preferences(db)
     db.execute("INSERT OR REPLACE INTO runtime VALUES('tiktok_preferences',?)", (prefs.model_dump_json(),))
+    if old.backend != prefs.backend:
+        db.execute("UPDATE tiktok_jobs SET approved=0,approved_at=NULL WHERE status IN ('queued','failed','draft')")
 
 
 def app_keys(db=None):
@@ -147,7 +151,8 @@ def add_job(db, clip, at=None, mirror_of=None, forced=False):
 def mirror(db, now, horizon=30*86400):
     """A TikTok post beside every scheduled Instagram grid Reel, at the same time."""
     stale = "DELETE FROM tiktok_jobs WHERE mirror_of IS NOT NULL AND forced=0 AND status IN ('draft','queued')"
-    connected = db.execute("SELECT 1 FROM tiktok_account WHERE id=1 AND error=''").fetchone()
+    connected = (db.execute("SELECT 1 FROM tiktok_account WHERE id=1 AND error=''").fetchone() if preferences(db).backend == 'direct'
+                 else db.execute("SELECT 1 FROM runtime WHERE key='zernio_tiktok_account' AND value!=''").fetchone())
     if not preferences(db).mirror_grid or not connected:
         db.execute(stale)
         return
@@ -178,6 +183,14 @@ _creator = {'at': 0, 'data': None}
 
 def creator_info(force=False):
     """The connected creator's nickname, allowed privacy options, disabled interactions and duration limit."""
+    with connect() as db:
+        backend = preferences(db).backend
+    if backend == 'zernio':
+        from . import zernio
+        try:
+            return zernio.creator_info()
+        except zernio.ZernioError as exc:
+            raise TikTokError(str(exc)) from exc
     if not force and _creator['data'] and time.time()-_creator['at'] < 60:
         return _creator['data']
     token = access_token()
@@ -213,15 +226,29 @@ def approve(job_ids, choices):
     if info['privacy_options'] and privacy not in info['privacy_options']:
         raise TikTokError('That audience isn’t available for this account right now.')
     with connect(True) as db:
+        prefs = preferences(db)
+        if prefs.backend == 'zernio' and len(job_ids) != 1:
+            raise TikTokError('Review each Zernio TikTok video before approving it.')
+        target = ''
+        if prefs.backend == 'zernio':
+            target = db.execute("SELECT value FROM runtime WHERE key='zernio_tiktok_account'").fetchone()
+            target = target[0] if target else ''
+            if not target:
+                raise TikTokError('Select a Zernio TikTok account before approving.')
         for job_id in job_ids:
             caption_text = choices.get('caption') if len(job_ids) == 1 and isinstance(choices.get('caption'), str) else None
             db.execute("""UPDATE tiktok_jobs SET privacy=?,allow_comment=?,allow_duet=?,allow_stitch=?,brand_own=?,brand_paid=?,
-                approved=1,approved_at=?,caption=COALESCE(?,caption) WHERE id=? AND status IN ('queued','draft','failed')""",
+                approved=1,approved_at=?,caption=COALESCE(?,caption),backend=?,target_account=?,
+                status=CASE WHEN status='failed' THEN 'queued' ELSE status END,
+                error=CASE WHEN status='failed' THEN '' ELSE error END,
+                publish_id=CASE WHEN status='failed' THEN NULL ELSE publish_id END,
+                attempts=CASE WHEN status='failed' THEN 0 ELSE attempts END
+                WHERE id=? AND status IN ('queued','draft','failed')""",
                        (privacy, int(bool(choices.get('comment')) and not info['comment_disabled']),
                         int(bool(choices.get('duet')) and not info['duet_disabled']),
                         int(bool(choices.get('stitch')) and not info['stitch_disabled']),
                         int(disclose and own), int(disclose and paid), time.time(),
-                        caption_text[:2200] if caption_text is not None else None, job_id))
+                        caption_text[:2200] if caption_text is not None else None, prefs.backend, target, job_id))
         event(f'Approved {len(job_ids)} TikTok post{"s" if len(job_ids) != 1 else ""} for @{info["username"] or info["nickname"]}.', db=db)
 
 
@@ -285,12 +312,18 @@ def publish_due(now=None):
     with connect() as db:
         prefs = preferences(db)
         account = db.execute('SELECT * FROM tiktok_account WHERE id=1').fetchone()
-        if not account or account['error'] or c.DEMO:
+        if c.DEMO:
             return False
         job = db.execute("""SELECT * FROM tiktok_jobs WHERE next_attempt<=? AND (status='processing'
-            OR (status='queued' AND approved=1 AND scheduled_at<=? AND (?=0 OR forced=1))) ORDER BY status='processing' DESC,scheduled_at LIMIT 1""",
-                         (now, now, int(prefs.paused))).fetchone()
+            OR (status='published' AND backend='zernio' AND COALESCE(post_url,'')='' AND published_at>?)
+            OR (status='queued' AND approved=1 AND scheduled_at<=? AND (?=0 OR forced=1)))
+            ORDER BY status='processing' DESC,status='queued' DESC,scheduled_at LIMIT 1""",
+                         (now, now-86400, now, int(prefs.paused))).fetchone()
     if not job:
+        return False
+    if job['backend'] == 'zernio':
+        return publish_zernio(dict(job), prefs, now)
+    if not account or account['error']:
         return False
     update = {}
     try:
@@ -342,5 +375,43 @@ def state():
         account = db.execute('SELECT display_name,expires_at,refresh_expires_at,error FROM tiktok_account WHERE id=1').fetchone()
         counts = dict(db.execute('SELECT status,COUNT(*) FROM tiktok_jobs GROUP BY status').fetchall())
         counts['waiting'] = db.execute("SELECT COUNT(*) FROM tiktok_jobs WHERE approved=0 AND status IN ('queued','failed')").fetchone()[0]
+        prefs = preferences(db)
+        zernio_set = bool(secret('zernio_api_key', db=db))
+        selected = db.execute("SELECT value FROM runtime WHERE key='zernio_tiktok_account'").fetchone()
+        zernio_account = {'display_name': selected[0], 'error': ''} if selected and selected[0] else None
         return {'app': bool(app_keys(db).get('client_key')), 'account': dict(account) if account else None,
-                'preferences': preferences(db).model_dump(), 'counts': counts, 'redirect_uri': redirect_uri()}
+                'zernio': {'key_set': zernio_set, 'selected_id': selected[0] if selected else '', 'profile_id':
+                           (db.execute("SELECT value FROM runtime WHERE key='zernio_profile_id'").fetchone() or [''])[0]},
+                'active_account': zernio_account if prefs.backend == 'zernio' else dict(account) if account else None,
+                'preferences': prefs.model_dump(), 'counts': counts, 'redirect_uri': redirect_uri()}
+
+
+def publish_zernio(job, prefs, now):
+    from . import zernio
+    try:
+        if job['status'] in ('processing', 'published'):
+            if not job['publish_id']:
+                raise zernio.ZernioError('Zernio submission needs manual review before retrying.')
+            post = zernio.reconcile(job)
+        else:
+            with connect() as db:
+                clip = db.execute('SELECT status,disabled,duration FROM clips WHERE id=?', (job['clip_id'],)).fetchone()
+            if not clip or clip['disabled'] or clip['status'] != 'ready':
+                raise zernio.ZernioError('The footage is excluded or not ready. Review it before retrying.')
+            info = creator_info(force=True)
+            if clip['duration'] > info['max_seconds'] or job['privacy'] not in info['privacy_options']:
+                raise zernio.ZernioError('TikTok posting choices changed. Review and approve this post again.')
+            # Mark submission before the external POST; a crash cannot trigger a duplicate.
+            with connect(True) as db:
+                db.execute("UPDATE tiktok_jobs SET status='processing',error='Submitting via Zernio; check Zernio before retrying.' WHERE id=?", (job['id'],))
+            post = zernio.publish(job, prefs)
+        zernio.apply_post(job['id'], post, now)
+    except zernio.ZernioError as exc:
+        with connect(True) as db:
+            if job['publish_id']:
+                db.execute("UPDATE tiktok_jobs SET error=?,next_attempt=?,attempts=attempts+1 WHERE id=?",
+                           (str(exc), now+600, job['id']))
+            else:
+                db.execute("UPDATE tiktok_jobs SET status='failed',error=?,attempts=attempts+1 WHERE id=?", (str(exc), job['id']))
+                event('TikTok post needs attention via Zernio: '+str(exc), 'error', db=db)
+    return True
