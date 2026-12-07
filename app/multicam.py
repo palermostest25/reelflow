@@ -351,10 +351,10 @@ def guidance(options, cameras, duration):
     from . import ai
     s = settings()
     try:
-        key = ai.require_provider(s)
+        active = ai.require_provider(s)
         context = {'mix_seconds': round(duration, 1), 'cameras': cameras, 'notes': options['notes'],
                    'current': {'main_camera': cameras[options['main']]['id'], 'pace': options['pace']}}
-        data = ai.complete(s, key, GUIDE_PROMPT, [{'type': 'text', 'text': json.dumps(context)}], GUIDE_SCHEMA, 'reelflow_multicam')
+        data = ai.complete(s, active, GUIDE_PROMPT, [{'type': 'text', 'text': json.dumps(context)}], GUIDE_SCHEMA, 'reelflow_multicam')
         return check_guidance(ai.completion_json(data), {cam['id'] for cam in cameras}, duration)
     except Exception as exc:
         return {'summary': 'AI notes were skipped: '+str(exc)[:200]}

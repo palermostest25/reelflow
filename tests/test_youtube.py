@@ -108,3 +108,56 @@ def test_queue_slots_follow_format_cadence_and_workspace_timezone():
             "SELECT scheduled_at FROM youtube_jobs WHERE kind='set' ORDER BY id")]
     assert [(t.day,t.hour,t.minute) for t in shorts]==[(12,17,0),(12,17,5),(13,17,0)]
     assert [(t.day,t.hour) for t in sets]==[(12,18),(19,18)]
+
+
+def test_check_connection_detects_revoked_refresh_token_without_an_upload(monkeypatch):
+    calls = []
+
+    def mock(request):
+        calls.append(request.url.path)
+        return httpx.Response(400,json={'error':'invalid_grant','error_description':'private-provider-detail'})
+
+    original = httpx.Client
+    monkeypatch.setattr(yt.httpx,'Client',lambda **kwargs:original(transport=httpx.MockTransport(mock),**kwargs))
+    with connect(True) as db:
+        db.execute("INSERT INTO youtube_account VALUES(1,'channel','Studio channel','')")
+        secret('youtube_oauth',json.dumps({'client_id':'client','client_secret':'secret','refresh_token':'refresh'}),db=db)
+    with TestClient(app) as client:
+        assert client.post('/api/login',json={'password':c.PASSWORD}).status_code==200
+        headers = {'x-csrf-token':client.get('/api/state').json()['csrf']}
+        response = client.post('/api/youtube/check-connection',headers=headers)
+        assert response.status_code==409
+        assert 'private-provider-detail' not in response.text
+        assert client.get('/api/state').json()['channels']['youtube']['state']=='reconnect'
+    assert calls==['/token']
+
+
+def test_grid_sync_counts_blockers_and_preserves_held_shorts(monkeypatch):
+    from conftest import seed
+
+    ids = seed(5)
+    linked, landscape, review, excluded, _ = ids
+    at = time.time()+3600
+    monkeypatch.setattr(media,'video_info',lambda path:(40,1080,1920))
+    with connect(True) as db:
+        db.execute("INSERT INTO youtube_account VALUES(1,'channel','Studio channel','')")
+        secret('youtube_oauth',json.dumps({'refresh_token':'refresh'}),db=db)
+        db.execute('UPDATE clips SET width=1080,height=1920,duration=40,media_version=?',(media.MEDIA_VERSION,))
+        db.execute('UPDATE clips SET width=1920,height=1080 WHERE id=?',(landscape,))
+        db.executemany("INSERT INTO jobs(clip_id,lane,scheduled_at) VALUES(?,'main',?)",[(cid,at) for cid in ids])
+        db.execute("INSERT INTO clip_routes VALUES(?,?)",(excluded,json.dumps(['instagram'])))
+        yt.add_draft(db,yt.Preferences(),'short',review,'Draft.mp4',40)
+    (c.DATA/'media'/(linked+'.mp4')).write_bytes(b'ready')
+    with TestClient(app) as client:
+        assert client.post('/api/login',json={'password':c.PASSWORD}).status_code==200
+        headers = {'x-csrf-token':client.get('/api/state').json()['csrf']}
+        response = client.post('/api/youtube/sync-grid',headers=headers)
+        assert response.json()=={'linked':1,'format':1,'review':1,'excluded':1,'missing':1}
+        with connect() as db:
+            job = db.execute('SELECT * FROM youtube_jobs WHERE source_key=?',(linked,)).fetchone()
+            assert job['scheduled_at']==at and job['status']=='queued'
+        assert client.post(f'/api/youtube/jobs/{job["id"]}/action',json={'action':'hold'},headers=headers).status_code==200
+        assert client.post('/api/youtube/sync-grid',headers=headers).json()=={'format':1,'review':2,'excluded':1,'missing':1}
+        with connect() as db:
+            held = db.execute('SELECT status,mirror_of,scheduled_at FROM youtube_jobs WHERE source_key=?',(linked,)).fetchone()
+            assert tuple(held)==('draft',None,None)

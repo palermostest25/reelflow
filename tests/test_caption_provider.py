@@ -236,3 +236,45 @@ def test_talking_clips_tell_the_model_to_use_notes_not_invented_quotes(monkeypat
     ai.generate(clip,s)
     assert 'talking to the camera' in seen[0]['messages'][0]['content']
     assert json.loads(seen[0]['messages'][1]['content'][0]['text'])['clip_type']=='Talking to camera'
+
+
+def test_runtime_custom_endpoint_is_encrypted_and_credentials_stay_with_their_endpoint(monkeypatch):
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.db import secret
+
+    clip, s = clip_and_settings(monkeypatch)
+    monkeypatch.setattr(c, 'AI_BASE', ai.OPENROUTER_BASE)
+    default = ai.provider()
+    key = 'proxy-client-test-key'
+    sent = []
+
+    def mock(request):
+        sent.append((str(request.url), request.headers.get('authorization')))
+        if request.method == 'GET':
+            return httpx.Response(200, json={'data':[{'id':s['ai_model']}]})
+        return httpx.Response(200, json=completion())
+
+    install_transport(monkeypatch,mock)
+    with TestClient(app) as client:
+        assert client.post('/api/login', json={'password':c.PASSWORD}).status_code == 200
+        headers = {'x-csrf-token':client.get('/api/state').json()['csrf']}
+        def save(**body):
+            return client.put('/api/ai/provider', headers=headers, json=body)
+
+        url = 'http://proxy.test:8317/v1'
+        assert save(custom=True, base_url=url, key=key).status_code == 200
+        assert key not in client.get('/api/state').text
+        with connect() as db:
+            ciphertext = db.execute("SELECT value FROM secrets WHERE name='caption_provider'").fetchone()[0]
+            assert key not in ciphertext and secret('ai_key',db=db) == ''
+        assert client.get('/api/models').json() == [{'id':s['ai_model'], 'name':s['ai_model'], 'vision':None}]
+        assert ai.generate(clip,s)[0] == 'Keep the next one rolling.'
+        assert save(custom=True, base_url='https://other.test/v1').status_code == 422
+        assert save(custom=True, base_url='https://user@other.test/v1', key=key).status_code == 422
+        bad = save(custom=False, key=key, unexpected=True)
+        assert bad.status_code == 422 and key not in bad.text
+        assert ai.provider().base_url == url
+        assert save(custom=False).status_code == 200
+        assert ai.provider() == default
+    assert sent == [(url+'/models','Bearer '+key),(url+'/chat/completions','Bearer '+key)]
