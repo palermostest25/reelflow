@@ -2,8 +2,9 @@ import base64
 import json
 import re
 import time
+from dataclasses import dataclass, field
 from functools import lru_cache
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 import httpx
 from . import config as c
 from .db import connect, settings, secret, event, runtime
@@ -34,11 +35,67 @@ MAX_TAGS = hashtags.MAX_PER_POST
 GENERIC_TAGS = hashtags.GENERIC
 
 
+OPENROUTER_BASE = 'https://openrouter.ai/api/v1'
+
+
+@dataclass(frozen=True)
+class Provider:
+    base_url: str
+    key: str = field(repr=False)
+    custom: bool = False
+
+
+def provider(db=None):
+    if db is None:
+        with connect() as conn:
+            return provider(conn)
+    saved = secret('caption_provider', db=db)
+    if saved:
+        return Provider(**json.loads(saved), custom=True)
+    return Provider(c.AI_BASE.rstrip('/'), secret('ai_key', db=db) or c.AI_KEY)
+
+
+def normalize_base(value):
+    message = 'Enter an HTTP or HTTPS API base URL, such as http://your-proxy:8317/v1.'
+    value = value.strip().rstrip('/')
+    if not value or len(value) > 2048 or any(ch.isspace() or ord(ch) < 32 or ch in '\\?#' for ch in value):
+        raise CaptionError(message)
+    try:
+        parsed = urlsplit(value)
+        if (parsed.scheme not in ('http', 'https') or not parsed.hostname
+                or parsed.username is not None or parsed.port == 0):
+            raise ValueError
+    except ValueError:
+        raise CaptionError(message) from None
+    if parsed.path.endswith(('/models', '/chat/completions', '/responses')):
+        raise CaptionError('Enter the base URL up to /v1, leaving off the API operation.')
+    return value
+
+
+def save_provider(custom, base_url, key):
+    with connect(True) as db:
+        if custom:
+            base_url = normalize_base(base_url)
+            current = provider(db)
+            key = key.strip()
+            if key and (len(key) > 1000 or any(not 33 <= ord(ch) <= 126 for ch in key)):
+                raise CaptionError('Enter a valid API key without spaces or line breaks.')
+            if not key:
+                if not current.custom or current.base_url != base_url:
+                    raise CaptionError('Enter an API key for this endpoint.')
+                key = current.key
+            secret('caption_provider', json.dumps({'base_url': base_url, 'key': key}), db=db)
+        else:
+            db.execute("DELETE FROM secrets WHERE name='caption_provider'")
+        db.execute("INSERT OR REPLACE INTO runtime VALUES('caption_retry_at','0')")
+        event('Caption provider settings updated.', db=db)
+
+
 @lru_cache(maxsize=2)
 def _openrouter_catalog(hour):
     # Public metadata only: no account credentials or media are sent here.
     with httpx.Client(timeout=10) as client:
-        response = client.get('https://openrouter.ai/api/v1/models')
+        response = client.get(OPENROUTER_BASE+'/models')
         response.raise_for_status()
     models = response.json()['data']
     if not isinstance(models, list):
@@ -50,10 +107,37 @@ def model_catalog():
     return _openrouter_catalog(int(time.time() // 3600))
 
 
-def request_options(model_id, schema=CAPTION_SCHEMA, name='reelflow_caption'):
+def available_models(active):
+    if active.base_url == OPENROUTER_BASE:
+        models = model_catalog()
+    else:
+        if not active.key:
+            raise CaptionError('Save a caption provider API key before loading models.')
+        try:
+            with httpx.Client(timeout=10) as client:
+                response = client.get(active.base_url+'/models', headers={'Authorization':'Bearer '+active.key})
+            if not response.is_success:
+                raise provider_error(response.status_code)
+            models = response.json()['data']
+        except (httpx.HTTPError, KeyError, TypeError, ValueError):
+            raise CaptionError('Could not load models from this endpoint. Check the URL or enter the model ID manually.') from None
+    if not isinstance(models, list):
+        raise CaptionError('The endpoint returned an invalid model list. Enter the model ID manually.')
+    result = []
+    for model in models:
+        if not isinstance(model, dict) or not isinstance(model.get('id'), str) or not model['id']:
+            continue
+        architecture = model.get('architecture')
+        modalities = architecture.get('input_modalities') if isinstance(architecture, dict) else None
+        result.append({'id':model['id'], 'name':model.get('name') or model['id'],
+                       'vision':'image' in modalities if isinstance(modalities, list) else None})
+    return result
+
+
+def request_options(model_id, schema=CAPTION_SCHEMA, name='reelflow_caption', *, base_url=None):
     # Reasoning and visible text share this budget. 400 could leave no caption.
     options = {'max_tokens': 4096, 'temperature': .7}
-    if urlparse(c.AI_BASE).hostname != 'openrouter.ai':
+    if (base_url or c.AI_BASE).rstrip('/') != OPENROUTER_BASE:
         return options
     try:
         model = next((m for m in model_catalog() if m.get('id') == model_id), {})
@@ -84,8 +168,8 @@ def provider_error(status):
     # Use known classifications, never raw provider messages containing prompts/keys.
     messages = {
         400: 'Caption provider rejected the model or request settings. Check the model ID and image support.',
-        401: 'Caption provider rejected the API key. Reconnect OpenRouter or replace the key in Settings.',
-        402: 'Caption provider credit is exhausted or the key spending limit is reached. Check OpenRouter credits and key limits.',
+        401: 'Caption provider rejected the API key. Check the provider credentials in Settings.',
+        402: 'Caption provider credit is exhausted or the key spending limit is reached. Check your provider credit and key limits.',
         403: 'Caption provider blocked the request. Check the key permissions, spending controls and content policy.',
         404: 'The selected caption model or compatible provider was not found. Choose an available image-capable model.',
         408: 'Caption provider timed out. The clip is held and will be retried.',
@@ -141,9 +225,6 @@ def parse_tags(data):
     raw = data.get('hashtags') if isinstance(data, dict) else None
     return [t for t in raw if isinstance(t, str)] if isinstance(raw, list) else []
 
-def api_key():
-    return secret('ai_key') or c.AI_KEY
-
 CAMERA_TALK = re.compile(r'\b(?:multicam|(?:camera|overhead|front|side|different) angles?|overhead (?:shot|view)|top[- ]down (?:shot|view)|close[- ]ups?|wide shots?|cutaways?|cut(?:ting|s)? between|switch(?:ing|es)? (?:cameras|angles)|camera cuts?|editing)\b',re.I)
 NO_ANGLES = re.compile(r"\b(?:never|do not|don['’]t|avoid)\b[^.!?\n]{0,100}\bcamera angles?\b",re.I)
 QUOTED = r'''["“‘']([^"”’'\r\n]{1,32})["”’']'''
@@ -196,9 +277,7 @@ def tag_plan(s, kind='performance'):
 
 def suggest_hashtags(s, count=12):
     """Suggest tags for the library from the account's actual posts, skipping ones already in it."""
-    key = api_key()
-    if not key or not s['ai_model']:
-        raise CaptionError('Connect an AI provider and choose a model to get suggestions.')
+    active = require_provider(s)
     count = max(5, min(60, int(count)))
     library = [t for g in s.get('hashtag_groups') or [] for t in g['tags']]
     with connect() as db:
@@ -211,24 +290,8 @@ def suggest_hashtags(s, count=12):
               'Choose specific, relevant tags a real audience for this account follows: music style, scene, event type, audience and places named in the supplied facts. '
               'Mix niche and mid-sized community tags. Do not repeat tags already in the library. Never suggest generic engagement tags such as #fyp, #viral, #explore, #reels or #instagood. '
               'Do not invent places or events.')
-    try:
-        with httpx.Client(timeout=45) as client:
-            response = client.post(c.AI_BASE+'/chat/completions', headers={'Authorization':'Bearer '+key},
-                json={'model':s['ai_model'],'messages':[{'role':'system','content':system},{'role':'user','content':json.dumps(facts)}],
-                      **request_options(s['ai_model'],SUGGEST_SCHEMA,'reelflow_hashtags')})
-        if response.status_code >= 400:
-            raise provider_error(response.status_code)
-        try:
-            data = response.json()
-        except ValueError:
-            raise CaptionError('Caption provider returned a non-JSON response. Check the provider endpoint and retry.', 60) from None
-        parsed = completion_json(data)
-    except CaptionError:
-        raise
-    except httpx.TimeoutException:
-        raise CaptionError('Caption provider timed out. Try again.', 60) from None
-    except httpx.HTTPError:
-        raise CaptionError('Could not reach the caption provider. Check the connection and try again.', 60) from None
+    parsed = completion_json(complete(s, active, system, json.dumps(facts), SUGGEST_SCHEMA,
+                                      'reelflow_hashtags', timeout=45))
     known = {t.casefold() for t in library}
     blocked = [re.compile(r'(?<!\w)'+r'\s+'.join(map(re.escape,x.split()))+r'(?!\w)',re.I) for x in s['caption_blocklist'].splitlines() if x.strip()]
     tags = []
@@ -332,18 +395,18 @@ def frames(clip_id, which=(0, 1, 2)):
     return out
 
 
-def complete(s, key, system, content, schema=CAPTION_SCHEMA, name='reelflow_caption'):
+def complete(s, active, system, content, schema=CAPTION_SCHEMA, name='reelflow_caption', *, timeout=90):
     """One chat completion, with provider failures turned into CaptionError."""
     try:
-        with httpx.Client(timeout=90) as client:
-            response = client.post(c.AI_BASE+'/chat/completions', headers={'Authorization': 'Bearer '+key},
+        with httpx.Client(timeout=timeout) as client:
+            response = client.post(active.base_url+'/chat/completions', headers={'Authorization': 'Bearer '+active.key},
                 json={'model': s['ai_model'], 'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': content}],
-                      **request_options(s['ai_model'], schema, name)})
+                      **request_options(s['ai_model'], schema, name, base_url=active.base_url)})
     except httpx.TimeoutException:
         raise CaptionError('Caption provider timed out. The clip is held and will be retried.', 60) from None
     except httpx.HTTPError:
         raise CaptionError('Could not reach the caption provider. Check the connection; the clip is held for retry.', 60) from None
-    if response.status_code >= 400:
+    if not response.is_success:
         raise provider_error(response.status_code)
     try:
         return response.json()
@@ -352,14 +415,14 @@ def complete(s, key, system, content, schema=CAPTION_SCHEMA, name='reelflow_capt
 
 
 def require_provider(s):
-    key = api_key()
-    if not key or not s['ai_model']:
+    active = provider()
+    if not active.key or not s['ai_model']:
         raise CaptionError('Connect an AI provider and choose a model, or write a caption manually.')
-    return key
+    return active
 
 
 def generate(clip, s):
-    key = require_provider(s)
+    active = require_provider(s)
     rules = CaptionRules(s, clip_kind(clip['id']))
     system = rules.system + ('\nReturn ONLY a JSON object with caption, category and hashtags '
                              '(an array; leave it empty unless asked for hashtags above).')
@@ -368,7 +431,7 @@ def generate(clip, s):
         content += frames(clip['id'])
     try:
         for _ in range(2):
-            data = complete(s, key, system, content)
+            data = complete(s, active, system, content)
             caption,category = parse_caption(data)
             result, problem = rules.check(caption, parse_tags(completion_json(data)))
             if result:
@@ -402,7 +465,7 @@ def generate_many(clips, s):
     """
     if not clips:
         return {}
-    key = require_provider(s)
+    active = require_provider(s)
     rules = CaptionRules(s, clip_kind(clips[0]['id']))
     system = rules.system + ('\nYou are captioning %d separate clips at once. Return ONLY a JSON object with captions: '
                              'an array with one entry per clip, each with clip (the clip number), caption, category and hashtags '
@@ -413,7 +476,7 @@ def generate_many(clips, s):
         content.append({'type':'text','text':'Clip %d. Operator notes: %s' % (number, json.dumps(clip['notes'] or ''))})
         if s['ai_vision']:
             content += frames(clip['id'], (0, 1))
-    data = complete(s, key, system, content, BATCH_SCHEMA, 'reelflow_captions')
+    data = complete(s, active, system, content, BATCH_SCHEMA, 'reelflow_captions')
     parsed = completion_json(data)
     results = {}
     entries = parsed.get('captions') if isinstance(parsed.get('captions'), list) else []

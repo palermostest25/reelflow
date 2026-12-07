@@ -18,7 +18,7 @@ import httpx
 from fastapi import FastAPI, Request, HTTPException, UploadFile, BackgroundTasks
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 from starlette.middleware.sessions import SessionMiddleware
 from . import config as c
 from .db import init, connect, settings, secret, event, runtime
@@ -169,12 +169,16 @@ def state(request: Request):
         issues = db.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('uncertain','failed')").fetchone()[0]
         next_post = db.execute("SELECT j.*,c.name FROM jobs j JOIN clips c ON c.id=j.clip_id WHERE j.status IN ('queued','retry','processing') AND j.scheduled_at IS NOT NULL AND c.disabled=0 ORDER BY j.scheduled_at LIMIT 1").fetchone()
         metric_count = db.execute("SELECT COUNT(*) FROM history WHERE origin='reelflow' AND reach>0 AND metrics_at>timestamp+86400").fetchone()[0]
+        provider = ai.provider(db)
     interval = conservation(s,remaining if daily_limit(s,'main') else trial_remaining,now)
     return {'settings':s,'account':dict(account) if account else None,'counts':counts,'rebuilding':rebuilding,'main_remaining':remaining,'trial_remaining':trial_remaining,
             'runway_days':runway_days(s,remaining,trial_remaining,interval),'interval':interval,'published':published,'imported':imported,'issues':issues,
             'next_post':dict(next_post) if next_post else None,'heartbeat':runtime('heartbeat'),
             'csrf':request.session.get('csrf',''),'demo':c.DEMO,'meta_configured':bool(c.META_ID and c.META_SECRET),
-            'ai_configured':bool(ai.api_key()),'ai_base':c.AI_BASE,'ntfy_token_set':bool(secret('ntfy_token')),
+            'ai_configured':bool(provider.key),'ai_base':provider.base_url,
+            'ai_provider':{'configured':bool(provider.key),'base_url':provider.base_url,
+                           'custom':provider.custom,'openrouter_login':not provider.custom and provider.base_url==ai.OPENROUTER_BASE},
+            'ntfy_token_set':bool(secret('ntfy_token')),
             'metric_samples':metric_count,'public_url':c.PUBLIC_URL,'footage_path':str(c.FOOTAGE),'gpu':media.gpu(),'song_matching':songs.available(),
             'youtube_connected':yt_connected,'tiktok_connected':tt_connected,'channels':channels}
 
@@ -601,14 +605,35 @@ def keys(body: Keys):
     event('Provider credentials updated.')
     return {'ok':True}
 
+class CaptionProviderSettings(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    custom: bool
+    base_url: str = ''
+    key: SecretStr = SecretStr('')
+
+
+@app.put('/api/ai/provider')
+def save_caption_provider(body: dict):
+    if c.DEMO:
+        raise HTTPException(409,'Connect providers in the Docker deployment. Preview does not store credentials.')
+    try:
+        config = CaptionProviderSettings.model_validate(body)
+    except ValidationError:
+        raise HTTPException(422,'Enter a provider mode, API base URL and key.') from None
+    try:
+        ai.save_provider(config.custom, config.base_url, config.key.get_secret_value())
+    except ai.CaptionError as error:
+        raise HTTPException(422,str(error)) from None
+    return {'ok':True}
+
+
 @app.get('/api/models')
 def models():
-    if 'openrouter.ai' not in c.AI_BASE:
-        return []
     try:
-        return [{'id':m['id'],'name':m['name'],'vision':'image' in m.get('architecture',{}).get('input_modalities',[])} for m in ai.model_catalog()]
-    except Exception:
-        raise HTTPException(502,'Could not load model catalog. Enter an exact model ID manually.')
+        return ai.available_models(ai.provider())
+    except (ai.CaptionError, httpx.HTTPError, ValueError) as error:
+        message = str(error) if isinstance(error, ai.CaptionError) else 'Could not load model catalog. Enter an exact model ID manually.'
+        raise HTTPException(502,message) from None
 
 @app.post('/api/scan')
 def scan(background: BackgroundTasks):
@@ -1410,7 +1435,8 @@ def job_collaborators(job_id: int):
 
 @app.get('/auth/openrouter/start')
 def openrouter_start(request: Request):
-    if c.DEMO or c.AI_BASE!='https://openrouter.ai/api/v1':
+    active = ai.provider()
+    if c.DEMO or active.custom or active.base_url!=ai.OPENROUTER_BASE:
         raise HTTPException(409,'OpenRouter login is available in the deployment with the OpenRouter provider selected.')
     verifier = secrets.token_urlsafe(48)
     state = secrets.token_urlsafe(32)

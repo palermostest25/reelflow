@@ -196,6 +196,7 @@ function youtubeSetup(data){
    <h2 id="youtube-channel-title">Account setup</h2>
    ${account?.error&&!data.connected?`<p class="editor-error">${esc(account.error)}</p>`:''}
    ${data.client_id?`<div class="inline-actions"><button type="button" class="button" data-yt-control="reconnect">${data.connected||account?.error?'Reconnect Google':'Sign in with Google'}</button>
+     ${account?`<button type="button" class="button" data-yt-control="check-connection">Check connection</button>`:''}
      ${data.connected?`<button class="text-button" type="button" data-yt-control="disconnect">Disconnect</button>`:''}</div>`:''}
    <details id="youtube-connection" ${data.client_id?'':'open'}><summary>Google app credentials</summary>
     <details class="connection-help"><summary>How to set up Google Cloud</summary>
@@ -256,6 +257,27 @@ function youtubeQueueRow(job){
   actions:`<button type="button" class="button small" data-youtube-job="${job.id}" aria-label="Review ${esc(job.title)}">${job.status==='uploaded'?'Details':'Review'}</button>`,
  });
 }
+function youtubeMirrorSummary(data){
+ if(!data.connected)return '';
+ if(!data.preferences.mirror_grid)return '<p class="help">Grid Reel mirroring is off. <a href="#connect-youtube">YouTube settings</a></p>';
+ const counts=data.mirrors;
+ const labels={
+  linked:'following grid Reels',
+  review:'have a YouTube draft or need attention',
+  separate:'already have a separate YouTube entry',
+  format:'need a square or vertical export up to 3 minutes',
+  preparing:'are still preparing',
+  missing:'have missing exports',
+  excluded:'have YouTube unchecked in their destinations',
+  awaiting_sync:'are waiting for an eligible export to sync',
+ };
+ const reasons=Object.entries(labels).filter(([key])=>counts[key]).map(([key,label])=>`${counts[key]} ${label}`);
+ return `<div class="youtube-panel">
+  <h3>Grid Reel mirroring</h3>
+  <p class="help">${reasons.length?reasons.join(' · '):'No upcoming grid Reels to mirror.'}</p>
+  <button type="button" class="button small" data-yt-control="sync-grid">Sync grid Reels</button>
+ </div>`;
+}
 function youtubeWorkspace(data){
  const controls=`<button class="button" type="button" data-yt-control="build-shorts">Build Short drafts</button><button class="primary" type="button" data-yt-control="upload">${icon('plus')}Add full set</button>`;
  const tabs=[['queue','Queue'],['drafts','Review'],['scheduled','Scheduled'],['uploaded','History'],['skipped','Skipped']];
@@ -269,6 +291,7 @@ function youtubeWorkspace(data){
  return channelHeader('YouTube','youtube',controls)+`
    <section class="youtube-queue" aria-label="YouTube posts">
     ${channelQueueHeader('youtube',youtubeView,tabs)}
+    ${(youtubeView==='scheduled'||youtubeView==='queue')?youtubeMirrorSummary(data):''}
     ${data.jobs.length?data.jobs.map(youtubeQueueRow).join(''):empty(emptyCopy[0],emptyCopy[1],youtubeView==='queue'?'<a class="button" href="#library">Open footage library</a>':'','film')}
     ${youtubeOffset||data.more?`<div class="pager"><button class="button small" data-yt-control="previous" ${youtubeOffset?'':'disabled'}>Previous</button><span>${youtubeOffset+1}–${youtubeOffset+data.jobs.length}</span><button class="button small" data-yt-control="next" ${data.more?'':'disabled'}>Next</button></div>`:''}
    </section>
@@ -389,6 +412,21 @@ function bindYoutube(){
   case 'disconnect':
    if(!window.confirm('Disconnect the channel and pause automatic YouTube uploads?'))return;
    await api('/api/youtube/disconnect','POST');await refresh();toast('YouTube disconnected.');break;
+  case 'check-connection': {
+   try{
+    const result=await api('/api/youtube/check-connection','POST');
+    await refresh();toast(result.message);
+   }catch(error){
+    await refresh();throw error;
+   }
+   break;
+  }
+  case 'sync-grid': {
+   const result=await api('/api/youtube/sync-grid','POST');
+   youtubeView='scheduled';youtubeOffset=0;await render();
+   toast(result.linked?`${result.linked} upcoming Shorts follow grid Reels.`:'No Shorts linked. See the mirroring details on this page.');
+   break;
+  }
   case 'upload': chooseUpload('youtube');break;
   case 'build-shorts': {
    const result=await api('/api/youtube/build-shorts','POST');
@@ -503,7 +541,7 @@ function schedulePost(j){const off=j.lane==='main'?!state.settings.main_per_day:
 const LANE_INFO={trial:['Non-followers first','Trial'],main:['Profile grid + feed','grid'],youtube:['YouTube Shorts','YouTube'],tiktok:['TikTok','TikTok']};
 function tiktokPost(t){
  const movable=['queued','failed'].includes(t.status);
- const status=t.status==='published'?'On TikTok':t.status==='processing'?'Uploading':t.status==='failed'?'Needs attention':!t.approved?'Needs your OK':'Approved';
+ const status=t.status==='published'?'On TikTok':t.status==='processing'?'Uploading':t.status==='failed'?'Needs attention':!t.approved?'TikTok approval required':'Approved';
  return `<div class="schedule-post tiktok-post${movable?' draggable':''}" role="button" tabindex="0" data-tiktok-review="${movable?t.id:''}" data-at="${t.at}" ${movable?`data-drag-kind="tiktok" data-drag-id="${t.id}"`:''} title="${esc(t.error||'')}"><time>${clock(t.at)}</time><img src="/api/preview/${esc(t.clip_id)}" alt="" loading="lazy"><span class="schedule-post-copy"><strong>${esc(t.title)}</strong><span class="schedule-status ${t.error||(!t.approved&&movable)?'attention':''}">${esc(status)}${t.mirror_of?' · Follows its grid Reel':t.forced?' · Placed by you':''}</span>${t.post_url?`<a href="${esc(t.post_url)}" target="_blank" rel="noopener">Open on TikTok</a>`:''}</span></div>`;
 }
 function youtubePost(y){
@@ -907,9 +945,10 @@ function tiktokWorkspace(data){
  return channelHeader('TikTok','tiktok','<a class="primary" href="#library">Choose footage</a>')+`
  <section class="youtube-queue" aria-label="TikTok posts">
  ${channelQueueHeader('tiktok',tiktokView,tabs)}
+ <p class="help">Mirrored posts copy the Reel’s time and caption. TikTok requires you to review each video and approve it for posting.</p>
  ${data.jobs.length?data.jobs.map(job=>{
   const status=job.status==='published'?'Published':job.status==='processing'?'Sending':job.error?'Needs attention':
-   !job.approved?'Needs review':job.scheduled_at?'Scheduled':'Unscheduled';
+   !job.approved?'TikTok approval required':job.scheduled_at?'Scheduled':'Unscheduled';
   const review=['draft','queued','failed'].includes(job.status);
   const details=job.status==='published'&&job.post_url?`<a class="button small" href="${safeLink(job.post_url)}" target="_blank" rel="noopener noreferrer">Open</a>`:'';
   return channelPostRow({name:job.name,caption:job.caption,clipId:job.clip_id,format:'Video',
@@ -1039,11 +1078,33 @@ function reelPresentation(){
  </section>`;
 }
 let settingsTopic='schedule';
+function captionProviderFields(s,toggle){
+ const p=state.ai_provider;
+ return `<h3>Caption provider</h3>
+ <label>Connection<select name="caption_provider_mode">
+  <option value="deployment" ${p.custom?'':'selected'}>Deployment default</option>
+  <option value="custom" ${p.custom?'selected':''}>Custom OpenAI-compatible endpoint</option>
+ </select></label>
+ <div id="caption-provider-default" ${p.custom?'hidden':''}>
+  ${p.custom?'':`<p class="help">${esc(p.base_url)}</p>`}
+  ${p.openrouter_login?`<a href="/auth/openrouter/start" class="button">Sign in with OpenRouter ${icon('arrow')}</a>`:''}
+ </div>
+ <div id="caption-provider-custom" ${p.custom?'':'hidden'}>
+  <label>API base URL<input name="caption_provider_base" type="url" maxlength="2048" value="${p.custom?esc(p.base_url):''}" placeholder="http://your-proxy:8317/v1">
+  <span>Use an address the ReelFlow server can reach. Include /v1 if your provider uses it.</span></label>
+ </div>
+ <label>API key<input name="ai_key" type="password" maxlength="1000" autocomplete="new-password" placeholder="${p.configured?'Leave blank to keep the saved key':'Paste the provider’s API key'}">
+ <span>Stored encrypted. Enter a key when switching to a new custom endpoint.</span></label>
+ <label>Model ID<input name="ai_model" list="model-options" value="${esc(s.ai_model)}" placeholder="Enter the provider’s model ID"><datalist id="model-options"></datalist></label>
+ <button type="button" class="button" data-action="models">Load models from saved endpoint</button>
+ ${toggle('ai_vision','Use sampled footage frames','Sampled frames go to your selected provider. Use a vision model, or disable this for text-only models.')}`;
+}
+
 function settingsView(){
  const s=state.settings;
  const topics=[
   ['schedule','Schedule',`<section class="settings-section"><h2>Posting rules</h2>${field('timezone','Audience timezone','text','Editable until you know where your audience is. Use an IANA name, e.g. Europe/London.')}${toggle('paused','Pause automatic Instagram posting')}${toggle('dry_run','Dry run','Prepare and review the queue without posting to Instagram.')}${toggle('require_approval','Require approval for new posts','Off means fully automatic. Existing approvals stay as they are.')}${toggle('trials_enabled','Publish Trial Reels','Every clip once. Trials stay Trials; automatic graduation is off.')}<div class="form-row">${field('trials_per_day','Trial Reels per day','number','0 switches Trials off.','min="0" max="10"')}${field('main_per_day','Grid Reels per day','number','0 switches grid posts off.','min="0" max="10"')}</div><div class="form-row">${field('preview_days','Schedule preview (days)','number','','min="1" max="90"')}${field('min_gap_days','Same clip, lane gap (days)','number','','min="0" max="90"')}</div>${field('song_gap_days','Days between clips of the same song','number','Applies to automatic scheduling. Manual slots and specific dates can override it.','min="0" max="30"')}<p class="help">Grid Reels are shared to your profile and feed. Trials reach non-followers first and stay off your grid. Trial eligibility is checked by Instagram when publishing. There is no fallback that silently publishes a Trial to your main feed.</p><h3>Posting times</h3><div class="form-row">${field('posting_start_hour','First posting hour','number','24-hour time, in the audience timezone.','min="0" max="22"')}${field('posting_end_hour','Last posting hour','number','Allow at least 90 minutes between posts to the same destination.','min="1" max="23"')}</div>${toggle('learn_timing','Learn posting times from engagement','Off uses your preferred weekday hour and spreads extra posts across your window.')}<h3>Preferred hour by weekday</h3><div class="week-hours">${['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map((d,i)=>`<label>${d}<input type="number" name="hour_${i}" min="0" max="23" value="${s.schedule_hours[i]}" aria-label="${d} starting hour"></label>`).join('')}</div><p class="help">24-hour format. One grid slot favours this hour, within your posting window; extra posts and Trials spread across that window. When timing learning is on, five mature same-weekday observations unlock timing choices; every fifth date explores another hour.</p></section>`],
-  ['captions','Captions',`<section class="settings-section"><h2>Captions & voice</h2><p>The account’s previous posts lead. These notes steer the result for any artist, business or creator.</p>${field('brand_name','Account / brand name') }<label>What is this account about?<textarea name="business_context">${esc(s.business_context)}</textarea></label><label>Voice & factual guardrails<textarea name="voice_notes" maxlength="4000">${esc(s.voice_notes)}</textarea></label><label>Custom caption instructions<textarea name="caption_instructions" maxlength="4000" placeholder="e.g. Write like us: dry humour, lowercase, no emojis. One short sentence. Never say ‘big things coming’.">${esc(s.caption_instructions)}</textarea><span>Sent to the caption model with every new caption and rewrite. Set tone, wording, hashtags or phrases to avoid. Existing captions stay as they are until you choose Rewrite caption. Factual accuracy and the caption format still apply.</span></label>${captionRules(s)}<div class="connection">${icon('spark')}<div><strong>${state.ai_configured?'AI provider connected':'Connect a caption provider'}</strong><p>${esc(state.ai_base)}</p></div></div><div class="inline-actions"><a href="/auth/openrouter/start" class="button">Sign in with OpenRouter ${icon('arrow')}</a><button type="button" class="button" data-action="models">Load model catalog</button></div><label>Model ID<input name="ai_model" list="model-options" value="${esc(s.ai_model)}" placeholder="Choose a model from the live catalog"><datalist id="model-options"></datalist><span>Use a model that accepts images with visual captions enabled. Model names come from the provider; no assumed model alias.</span></label><label>Or paste an API key<input name="ai_key" type="password" autocomplete="new-password" placeholder="${state.ai_configured?'A key is stored securely. Leave blank to keep it.':'OpenRouter or configured provider API key'}"><span>Encrypted on the server. Never returned to your browser.</span></label>${toggle('ai_vision','Use sampled footage frames','Three silent frames go to your selected AI provider. Disable for text and operator notes only.')}<p class="help">OpenRouter sign-in uses your OpenRouter credit. To use another OpenAI-compatible provider, change AI_BASE_URL in compose.yaml. A missing provider or failed caption holds the clip for review.</p></section>${hashtagLibrary()}`],
+  ['captions','Captions',`<section class="settings-section"><h2>Captions & voice</h2><p>The account’s previous posts lead. These notes steer the result for any artist, business or creator.</p>${field('brand_name','Account / brand name') }<label>What is this account about?<textarea name="business_context">${esc(s.business_context)}</textarea></label><label>Voice & factual guardrails<textarea name="voice_notes" maxlength="4000">${esc(s.voice_notes)}</textarea></label><label>Custom caption instructions<textarea name="caption_instructions" maxlength="4000" placeholder="e.g. Write like us: dry humour, lowercase, no emojis. One short sentence. Never say ‘big things coming’.">${esc(s.caption_instructions)}</textarea><span>Sent to the caption model with every new caption and rewrite. Set tone, wording, hashtags or phrases to avoid. Existing captions stay as they are until you choose Rewrite caption. Factual accuracy and the caption format still apply.</span></label>${captionRules(s)}${captionProviderFields(s,toggle)}</section>${hashtagLibrary()}`],
   ['instagram','Reels',`${collaboratorSettings()}`],
   ['footage','Footage',`${reelPresentation()}${contentMix()}${multicamSettings()}`],
   ['system','System',`<section class="settings-section"><h2>Keep the footage going</h2>${toggle('conserve','Automatically conserve footage','Use the lighter rhythm below when stock is low or a footage break would exhaust the library.')}<div class="form-row">${field('conserve_every_days','Conservation: post every N days','number','','min="2" max="14"')}${field('conserve_main_per_day','Grid Reels per active day','number','Never exceeds your normal daily count.','min="1" max="10"')}</div>${field('conserve_trials_per_day','Trial Reels per active day','number','Never exceeds your normal daily count.','min="1" max="10"')}${field('low_watermark','Low-footage threshold (clips)','number','','min="0" max="365"')}${field('drought_until','No new footage until','date','Clear this date when you are filming again. If your conservation pace still cannot cover the gap, you get an alert.')}<div class="form-row">${field('ntfy_url','ntfy server','url')}${field('ntfy_topic','ntfy topic','text','Use a private topic or an authenticated server.')}</div><label>ntfy access token<input name="ntfy_token" type="password" autocomplete="new-password" placeholder="${state.ntfy_token_set?'Token stored. Leave blank to keep it.':'Optional bearer token'}"></label><button type="button" class="button small" data-action="notify">Send a test notification</button><p class="help">Save changes before testing. Low stock alerts are limited to once per day, failures have durable delivery retries, and post problems include a recovery prompt.</p></section>${publicPagesSettings()}`]
@@ -1106,7 +1167,23 @@ function bindForms(){
  document.querySelectorAll('[data-set-kind]').forEach(select=>select.addEventListener('change',async()=>{select.disabled=true;try{await api('/api/batches/'+encodeURIComponent(select.dataset.setKind),'PATCH',{kind:select.value});toast(`Set marked as ${KINDS[select.value]}. The queue has been rebuilt.`);await refresh();}catch(e){toast(e.message,true);select.disabled=false;}}));
  document.querySelectorAll('[data-set-mode]').forEach(select=>select.addEventListener('change',async()=>{select.disabled=true;try{await api('/api/batches/'+encodeURIComponent(select.dataset.setMode),'PATCH',{mode:select.value});toast(select.value==='next'?'This set posts next, in order. The queue has been rebuilt.':'This set is mixed into the queue.');await refresh();}catch(e){toast(e.message,true);select.disabled=false;}}));
  const scheduleForm=$('#schedule-form');if(scheduleForm){scheduleForm.addEventListener('input',()=>{scheduleDraft=Object.fromEntries(['preview_days','trials_per_day','main_per_day'].map(k=>[k,scheduleForm.elements.namedItem(k).value]));});scheduleForm.addEventListener('submit',async e=>{e.preventDefault();const form=e.currentTarget;await busy(e.submitter,async()=>{const values=Object.fromEntries(['preview_days','trials_per_day','main_per_day'].map(k=>[k,Number(form.elements.namedItem(k).value)]));await api('/api/settings','PATCH',{values});scheduleDraft=null;toast('Schedule rebuilt. Publishing controls are unchanged.');await refresh();});});}
- const form=$('#settings-form');if(form)form.addEventListener('submit',async e=>{e.preventDefault();await busy(e.submitter,async()=>{const fd=new FormData(form);const values={};Object.keys(state.settings).forEach(k=>{if(['schedule_hours','content_mix','hashtag_groups','collab_accounts'].includes(k))return;const el=form.elements.namedItem(k);if(!el)return;const type=typeof state.settings[k];values[k]=type==='boolean'?el.checked:type==='number'?Number(el.value):el.value;});values.schedule_hours=Array.from({length:7},(_,i)=>Number(fd.get('hour_'+i)));if(tagGroups)values.hashtag_groups=tagGroups;if(collabDraft)values.collab_accounts=collabDraft;values.content_mix=Object.fromEntries(['talking','bts','promo'].map(kind=>[kind,{lanes:form.querySelector(`[data-mix="${kind}"][data-mix-field="lanes"]`).value,every:Number(form.querySelector(`[data-mix="${kind}"][data-mix-field="every"]`).value)}]));await api('/api/settings','PATCH',{values});tagsDirty=false;collabDraft=null;const ai_key=fd.get('ai_key'),ntfy_token=fd.get('ntfy_token');if(ai_key||ntfy_token)await api('/api/keys','POST',{ai_key,ntfy_token});scheduleDraft=null;toast('Settings saved. The future queue has been updated.');await refresh();});});
+ const form=$('#settings-form');
+ const mode=form?.elements.caption_provider_mode;
+ mode?.addEventListener('change',()=>{
+  const custom=mode.value==='custom';
+  $('#caption-provider-default').hidden=custom;
+  $('#caption-provider-custom').hidden=!custom;
+  $('#model-options').innerHTML='';
+ });
+ if(form)form.addEventListener('submit',async e=>{e.preventDefault();await busy(e.submitter,async()=>{const fd=new FormData(form);const values={};Object.keys(state.settings).forEach(k=>{if(['schedule_hours','content_mix','hashtag_groups','collab_accounts'].includes(k))return;const el=form.elements.namedItem(k);if(!el)return;const type=typeof state.settings[k];values[k]=type==='boolean'?el.checked:type==='number'?Number(el.value):el.value;});values.schedule_hours=Array.from({length:7},(_,i)=>Number(fd.get('hour_'+i)));if(tagGroups)values.hashtag_groups=tagGroups;if(collabDraft)values.collab_accounts=collabDraft;values.content_mix=Object.fromEntries(['talking','bts','promo'].map(kind=>[kind,{lanes:form.querySelector(`[data-mix="${kind}"][data-mix-field="lanes"]`).value,every:Number(form.querySelector(`[data-mix="${kind}"][data-mix-field="every"]`).value)}]));const custom=fd.get('caption_provider_mode')==='custom';
+ const base_url=fd.get('caption_provider_base')?.trim()||'';
+ const ai_key=fd.get('ai_key')||'',ntfy_token=fd.get('ntfy_token')||'';
+ if(mode&&(custom!==state.ai_provider.custom||(custom&&(base_url!==state.ai_provider.base_url||ai_key)))){
+  await api('/api/ai/provider','PUT',{custom,base_url,key:custom?ai_key:''});
+ }
+ const defaultKey=custom?'':ai_key;
+ if(defaultKey||ntfy_token)await api('/api/keys','POST',{ai_key:defaultKey,ntfy_token});
+ await api('/api/settings','PATCH',{values});tagsDirty=false;collabDraft=null;scheduleDraft=null;toast('Settings saved. The future queue has been updated.');await refresh();});});
  const zone=$('#drop-zone');if(zone){zone.addEventListener('dragover',e=>{e.preventDefault();zone.classList.add('dragging');});zone.addEventListener('dragleave',()=>zone.classList.remove('dragging'));zone.addEventListener('drop',e=>{e.preventDefault();zone.classList.remove('dragging');uploadDialog(e.dataTransfer.files);});}
 }
 async function busy(button,fn){if(button)button.disabled=true;try{await fn();}catch(e){toast(e.message,true);}finally{if(button)button.disabled=false;}}
@@ -1598,7 +1675,15 @@ document.addEventListener('click',async e=>{
   if(a==='scan'){const r=await api('/api/scan','POST');toast(r.message);}
   if(a==='notify'){const r=await api('/api/notifications/test','POST');toast(r.message);}
   if(a==='disconnect'){await api('/api/account/disconnect','POST');await refresh();toast('Account disconnected; posting is paused.');}
-  if(a==='models'){const models=await api('/api/models');$('#model-options').innerHTML=models.filter(m=>!state.settings.ai_vision||m.vision).map(m=>`<option value="${esc(m.id)}">${esc(m.name)}${m.vision?' · images':''}</option>`).join('');toast(`${models.length} models loaded. Type a name in the Model ID field.`);}
+  if(a==='models'){
+   const fields=$('#settings-form').elements;
+   const custom=fields.caption_provider_mode.value==='custom';
+   if(custom!==state.ai_provider.custom||(custom&&fields.caption_provider_base.value.trim().replace(/\/+$/,'')!==state.ai_provider.base_url)||fields.ai_key.value)
+    throw new Error('Save your provider settings before loading its models.');
+   const models=await api('/api/models');
+   $('#model-options').innerHTML=models.filter(m=>!fields.ai_vision.checked||m.vision!==false).map(m=>`<option value="${esc(m.id)}">${esc(m.name)}${m.vision?' · images':''}</option>`).join('');
+   toast(models.length?`${models.length} models loaded. Type a name in the Model ID field.`:'The provider returned no models. Enter a model ID manually.');
+  }
  });
 });
 async function start(){try{await loadState();$('#login').hidden=true;$('#shell').hidden=false;await render();resumeBatchWatch();}catch(e){if(!state)showLogin();else toast(e.message,true);}}

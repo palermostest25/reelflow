@@ -40,11 +40,12 @@ def workspace(view: Literal['queue','drafts','scheduled','uploaded','skipped']='
             ' ORDER BY '+order+' LIMIT 51 OFFSET ?',(offset,))]
         queue_count = db.execute("SELECT COUNT(*) FROM youtube_jobs WHERE status NOT IN ('uploaded','skipped')").fetchone()[0]
         timing = settings(db)['timezone']
+        mirrors = yt.mirror_status(db,time.time()) if prefs.mirror_grid else {}
     return {
         'preferences':prefs.model_dump(),'account':dict(account) if account else None,
         'client_id':creds.get('client_id',''),'connected':bool(account and creds.get('refresh_token') and not account['error']),
         'callback':yt.redirect_uri(),'folder':str(yt.set_folder()),'timezone':timing,
-        'jobs':jobs[:50],'more':len(jobs)>50,'queue_count':queue_count,
+        'jobs':jobs[:50],'more':len(jobs)>50,'queue_count':queue_count,'mirrors':mirrors,
     }
 
 
@@ -54,7 +55,9 @@ def save_preferences(body: yt.Preferences):
         raise HTTPException(422,'Remove angle brackets from the description footer.')
     with connect(True) as db:
         db.execute("INSERT OR REPLACE INTO runtime VALUES('youtube_preferences',?)",(body.model_dump_json(),))
-        yt.plan(db,body,time.time())
+        now = time.time()
+        yt.mirror(db,now)
+        yt.plan(db,body,now)
     return {'ok':True}
 
 
@@ -139,6 +142,30 @@ def disconnect():
             db.execute('DELETE FROM youtube_account')
         event('YouTube disconnected. Automatic uploads paused.',db=db)
     return {'ok':True}
+
+
+@router.post('/api/youtube/check-connection')
+def check_connection():
+    try:
+        yt.verify_connection()
+    except yt.YouTubeError as error:
+        raise HTTPException(409 if error.auth else 422,str(error)) from None
+    return {'message':'Google verified access to your YouTube channel.'}
+
+
+@router.post('/api/youtube/sync-grid')
+def sync_grid():
+    now = time.time()
+    with connect(True) as db:
+        prefs = yt.preferences(db)
+        if not prefs.mirror_grid:
+            raise HTTPException(409,'Turn on grid Reel mirroring in YouTube settings.')
+        account = db.execute('SELECT error FROM youtube_account WHERE id=1').fetchone()
+        if not account or account['error'] or not yt.credentials(db).get('refresh_token'):
+            raise HTTPException(409,'Connect your YouTube channel before syncing the schedule.')
+        yt.mirror(db, now)
+        yt.plan(db, prefs, now)
+        return yt.mirror_status(db, now)
 
 
 @router.post('/api/youtube/scan')
@@ -261,7 +288,9 @@ def action(job_id: int, body: Action, background: BackgroundTasks):
         elif intent=='approve' and status=='draft':
             db.execute("UPDATE youtube_jobs SET status='queued' WHERE id=?",(job_id,))
         elif intent=='hold' and status=='queued':
-            db.execute("UPDATE youtube_jobs SET status='draft',manual=0,scheduled_at=CASE WHEN pinned=1 THEN scheduled_at END WHERE id=?",(job_id,))
+            db.execute("""UPDATE youtube_jobs SET status='draft',manual=0,
+                scheduled_at=CASE WHEN mirror_of IS NULL AND pinned=1 THEN scheduled_at END,
+                pinned=CASE WHEN mirror_of IS NULL THEN pinned ELSE 0 END,mirror_of=NULL WHERE id=?""",(job_id,))
         elif intent=='skip' and status in ('draft','queued','invalid'):
             db.execute("UPDATE youtube_jobs SET status='skipped',manual=0 WHERE id=?",(job_id,))
         elif intent=='restore' and status=='skipped' and not job['error']:

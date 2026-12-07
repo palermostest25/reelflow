@@ -130,6 +130,41 @@ def connect_channel(code, verifier, creds):
         event('YouTube channel connected: '+title,db=db)
 
 
+def verify_connection():
+    """Verify offline access and the selected channel without starting an upload."""
+    with connect() as db:
+        creds = credentials(db)
+        account = db.execute('SELECT channel_id FROM youtube_account WHERE id=1').fetchone()
+    if not account or not all(creds.get(k) for k in ('client_id', 'client_secret', 'refresh_token')):
+        raise YouTubeError('Sign in with Google to connect your YouTube channel.')
+    try:
+        with httpx.Client(timeout=12) as client:
+            token = google_token(client, creds, grant_type='refresh_token', refresh_token=creds['refresh_token'])
+            response = client.get(GOOGLE_API+'/youtube/v3/channels', params={'part':'id','mine':'true'},
+                                  headers={'Authorization':'Bearer '+token['access_token']})
+        if response.status_code == 401:
+            raise YouTubeError('Google denied channel access. Reconnect with both YouTube permissions.', auth=True)
+        if response.status_code == 403:
+            raise YouTubeError('Google blocked the channel check. Check YouTube Data API v3, quota and OAuth permissions.')
+        if not response.is_success:
+            raise YouTubeError('Google could not verify the channel. Try again.')
+        if account['channel_id'] not in {item['id'] for item in response.json()['items']}:
+            raise YouTubeError('Google no longer returns this channel. Reconnect and select the original channel.', auth=True)
+    except (httpx.HTTPError, KeyError, TypeError, ValueError):
+        raise YouTubeError('Could not verify the channel with Google. Try again.') from None
+    except YouTubeError as error:
+        if error.auth:
+            with connect(True) as db:
+                if credentials(db) == creds:
+                    db.execute('UPDATE youtube_account SET error=? WHERE channel_id=?', (str(error),account['channel_id']))
+        raise
+    with connect(True) as db:
+        if credentials(db) != creds:
+            raise YouTubeError('Google credentials changed during the check. Try again.')
+        db.execute("UPDATE youtube_account SET error='' WHERE channel_id=?", (account['channel_id'],))
+
+
+
 def title_text(text):
     return re.sub(r'\s+', ' ', text.replace('<','').replace('>','')).strip()[:100]
 
@@ -149,15 +184,21 @@ def job_path(job):
     return path
 
 
+def short_format(duration, width, height):
+    return 0 < duration <= 180 and 0 < width <= height
+
+
 def short_info(clip):
     if clip['status']!='ready' or clip['disabled'] or clip['media_version']<media.MEDIA_VERSION:
         raise YouTubeError('Choose an included clip with a finished export and caption.')
     path = c.DATA/'media'/(clip['id']+'.mp4')
     try:
+        if not path.is_file():
+            raise ValueError
         duration, width, height = media.video_info(path)
-    except (ValueError, OSError, TimeoutExpired):
-        raise YouTubeError('The clip export is unavailable. Rebuild it from the Footage library.') from None
-    if not 0 < duration <= 180 or width > height:
+    except (ValueError, OSError, TimeoutExpired, KeyError, TypeError):
+        raise YouTubeError('The clip export is unavailable. Rebuild it from the Footage library.', retry=True) from None
+    if not short_format(duration, width, height):
         raise YouTubeError('YouTube Shorts need a square or vertical export up to 3 minutes.')
     return duration
 
@@ -228,30 +269,33 @@ def scan_shorts(force=False):
         if not force and not preferences(db).auto_shorts:
             return 0
         clips = db.execute("""SELECT c.* FROM clips c WHERE c.status='ready' AND c.disabled=0 AND c.media_version>=?
-            AND c.duration<=180 AND c.duration>0 AND NOT EXISTS (SELECT 1 FROM youtube_short_checks WHERE clip_id=c.id)
+            AND c.duration > 0 AND c.duration <= 180 AND c.width > 0 AND c.width <= c.height
             AND NOT EXISTS (SELECT 1 FROM youtube_jobs WHERE kind='short' AND source_key=c.id)
             AND NOT EXISTS (SELECT 1 FROM clip_routes r WHERE r.clip_id=c.id
                 AND NOT EXISTS(SELECT 1 FROM json_each(r.destinations) WHERE value='youtube'))
-            ORDER BY c.created_at DESC LIMIT ?""",(media.MEDIA_VERSION,50 if force else 12)).fetchall()
-    created = 0
+            ORDER BY c.created_at DESC,c.id""",(media.MEDIA_VERSION,)).fetchall()
+    created = probes = 0
     for clip in clips:
+        if probes >= (60 if force else 20):
+            break
         if not (c.DATA/'media'/(clip['id']+'.mp4')).is_file():
             continue
+        probes += 1
         try:
             duration = short_info(clip)
         except YouTubeError:
-            duration = None
+            continue
         with connect(True) as db:
             prefs = preferences(db)
             if not force and not prefs.auto_shorts:
                 return created
             if not route_allows(db, clip['id'], 'youtube'):
                 continue
-            if duration is not None:
-                if not db.execute("SELECT 1 FROM youtube_jobs WHERE kind='short' AND source_key=?",(clip['id'],)).fetchone():
-                    add_draft(db,prefs,'short',clip['id'],clip['name'],duration,caption=clip['caption'],approve=prefs.auto_approve and not force)
-                    created += 1
-            db.execute('INSERT OR IGNORE INTO youtube_short_checks VALUES(?)',(clip['id'],))
+            if not db.execute("SELECT 1 FROM youtube_jobs WHERE kind='short' AND source_key=?",(clip['id'],)).fetchone():
+                add_draft(db,prefs,'short',clip['id'],clip['name'],duration,caption=clip['caption'],approve=prefs.auto_approve and not force)
+                created += 1
+        if created >= (50 if force else 12):
+            break
     return created
 
 
@@ -298,6 +342,41 @@ def plan(db, prefs, now):
             used.add(date)
 
 
+def grid_reels(db, start, end):
+    return db.execute("""SELECT j.id AS grid_id,j.caption AS grid_caption,j.status AS grid_status,
+        COALESCE(j.published_at,j.scheduled_at) AS at,c.*
+        FROM jobs j JOIN clips c ON c.id=j.clip_id WHERE j.lane='main' AND c.disabled=0
+        AND j.held=0 AND j.post_now_at IS NULL
+        AND j.status IN ('queued','retry','processing','publishing','published')
+        AND COALESCE(j.published_at,j.scheduled_at) BETWEEN ? AND ?""",(start,end)).fetchall()
+
+
+def mirror_status(db, now):
+    counts = Counter()
+    for clip in grid_reels(db, now, now+30*86400):
+        if not route_allows(db, clip['id'], 'youtube'):
+            counts['excluded'] += 1
+            continue
+        short = db.execute("SELECT mirror_of,status FROM youtube_jobs WHERE kind='short' AND source_key=?",
+                           (clip['id'],)).fetchone()
+        if short:
+            if short['mirror_of'] == clip['grid_id'] and short['status'] in ('queued','uploading'):
+                counts['linked'] += 1
+            elif short['status'] in ('draft','failed','uncertain','invalid'):
+                counts['review'] += 1
+            else:
+                counts['separate'] += 1
+        elif clip['status']!='ready' or clip['media_version']<media.MEDIA_VERSION:
+            counts['preparing'] += 1
+        elif not short_format(clip['duration'],clip['width'],clip['height']):
+            counts['format'] += 1
+        elif not (c.DATA/'media'/(clip['id']+'.mp4')).is_file():
+            counts['missing'] += 1
+        else:
+            counts['awaiting_sync'] += 1
+    return dict(counts)
+
+
 def mirror(db, now, horizon=30*86400):
     """Keep a YouTube Short beside every scheduled Instagram grid Reel, at the same time.
 
@@ -305,40 +384,36 @@ def mirror(db, now, horizon=30*86400):
     following. Clips that cannot be Shorts (landscape or over 3 minutes) are skipped.
     """
     prefs = preferences(db)
-    connected = db.execute("SELECT 1 FROM youtube_account WHERE id=1 AND error=''").fetchone()
-    stale = "DELETE FROM youtube_jobs WHERE mirror_of IS NOT NULL AND forced=0 AND status IN ('draft','queued') AND uploaded_bytes=0"
-    if not prefs.mirror_grid or not connected:
+    account = db.execute("SELECT error FROM youtube_account WHERE id=1").fetchone()
+    stale = "DELETE FROM youtube_jobs WHERE mirror_of IS NOT NULL AND forced=0 AND manual=0 AND status IN ('draft','queued') AND uploaded_bytes=0"
+    if not prefs.mirror_grid or not account:
         db.execute(stale)
         return
-    grid = db.execute("""SELECT j.id,j.clip_id,j.caption,j.status,COALESCE(j.published_at,j.scheduled_at) AS at
-        FROM jobs j JOIN clips c ON c.id=j.clip_id WHERE j.lane='main' AND c.disabled=0 AND j.held=0 AND j.post_now_at IS NULL
-        AND j.status IN ('queued','retry','processing','publishing','published')
-        AND COALESCE(j.published_at,j.scheduled_at) BETWEEN ? AND ?""", (now-86400, now+horizon)).fetchall()
+    if account['error']:
+        return
     keep = {row[0] for row in db.execute("""SELECT y.id FROM youtube_jobs y JOIN jobs j ON y.mirror_of=j.id
         WHERE j.post_now_at IS NOT NULL""")}
-    for job in grid:
-        if not route_allows(db, job['clip_id'], 'youtube'):
+    for clip in grid_reels(db, now-86400, now+horizon):
+        if not route_allows(db, clip['id'], 'youtube'):
             continue
-        short = db.execute("SELECT * FROM youtube_jobs WHERE kind='short' AND source_key=?", (job['clip_id'],)).fetchone()
+        short = db.execute("SELECT * FROM youtube_jobs WHERE kind='short' AND source_key=?", (clip['id'],)).fetchone()
         if short:
-            if short['mirror_of'] == job['id'] and short['status'] in ('draft','queued'):
+            if short['mirror_of'] == clip['grid_id']:
                 keep.add(short['id'])
-                if short['scheduled_at'] != job['at'] or short['status'] != 'queued':
-                    db.execute("UPDATE youtube_jobs SET scheduled_at=?,status='queued',pinned=1 WHERE id=?", (job['at'], short['id']))
-            elif short['mirror_of'] == job['id']:
-                keep.add(short['id'])
+                if short['status'] == 'queued' and not short['manual'] and short['scheduled_at'] != clip['at']:
+                    db.execute("UPDATE youtube_jobs SET scheduled_at=?,pinned=1 WHERE id=?", (clip['at'], short['id']))
             continue  # The clip already has its own YouTube post: never upload it twice.
-        if job['status'] == 'published' and job['at'] < now-3600:
+        if clip['grid_status'] == 'published' and clip['at'] < now-3600:
             continue  # Too late to go out together.
-        clip = db.execute('SELECT * FROM clips WHERE id=?', (job['clip_id'],)).fetchone()
-        if not clip or clip['width'] > clip['height'] or not 0 < clip['duration'] <= 180:
-            continue  # Shorts are square or vertical and up to 3 minutes.
+        if not short_format(clip['duration'], clip['width'], clip['height']):
+            continue
         try:
             duration = short_info(clip)
         except YouTubeError:
             continue
-        short_id = add_draft(db, prefs, 'short', clip['id'], clip['name'], duration, caption=job['caption'] or clip['caption'], approve=True)
-        db.execute('UPDATE youtube_jobs SET mirror_of=?,pinned=1,scheduled_at=? WHERE id=?', (job['id'], job['at'], short_id))
+        short_id = add_draft(db, prefs, 'short', clip['id'], clip['name'], duration,
+                             caption=clip['grid_caption'] or clip['caption'], approve=True)
+        db.execute('UPDATE youtube_jobs SET mirror_of=?,pinned=1,scheduled_at=? WHERE id=?', (clip['grid_id'], clip['at'], short_id))
         keep.add(short_id)
     # Shorts whose Reel was rejected, held or removed stop too (unless already uploading).
     marks = ','.join('?'*len(keep))
