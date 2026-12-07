@@ -150,12 +150,7 @@ def scan(background: BackgroundTasks):
 @router.post('/api/youtube/build-shorts')
 def build_shorts():
     """Let an operator make review drafts from existing eligible footage on demand."""
-    with connect() as db:
-        before = db.execute("SELECT COUNT(*) FROM youtube_jobs WHERE kind='short'").fetchone()[0]
-    yt.scan_shorts(force=True)
-    with connect() as db:
-        after = db.execute("SELECT COUNT(*) FROM youtube_jobs WHERE kind='short'").fetchone()[0]
-    return {'created': after-before}
+    return {'created':yt.scan_shorts(force=True)}
 
 
 class ShortDraft(BaseModel):
@@ -221,6 +216,7 @@ class Edit(BaseModel):
     made_for_kids: bool
     category: Literal['10','22','24']
     scheduled_at: float | None = Field(default=None, ge=0, le=4_102_444_800)
+    sync_linked: bool = False
 
 
 @router.patch('/api/youtube/jobs/{job_id}')
@@ -236,6 +232,9 @@ def edit(job_id: int, body: Edit):
             scheduled_at=?,pinned=?,manual=0 WHERE id=?''',
             (title,body.description.strip(),body.visibility,body.made_for_kids,body.category,
              body.scheduled_at,body.scheduled_at is not None,job_id))
+        if body.sync_linked and job['mirror_of'] and body.scheduled_at and body.scheduled_at != job['scheduled_at']:
+            from .schedule import move_linked
+            move_linked(db,job['mirror_of'],body.scheduled_at)
         yt.plan(db,yt.preferences(db),time.time())
     return {'ok':True}
 

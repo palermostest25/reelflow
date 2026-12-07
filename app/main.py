@@ -227,6 +227,7 @@ class PlaceBody(BaseModel):
     day: str = Field(min_length=10,max_length=10)
     after: float | None = None
     before: float | None = None
+    sync_linked: bool = False
 
 class HoldBody(BaseModel):
     model_config = ConfigDict(extra='forbid')
@@ -237,7 +238,7 @@ class HoldBody(BaseModel):
 def schedule_place(body: PlaceBody):
     from . import schedule as hand
     try:
-        at = hand.place(body.kind,body.id,body.lane,body.day,body.after,body.before)
+        at = hand.place(body.kind,body.id,body.lane,body.day,body.after,body.before,sync_linked=body.sync_linked)
     except (hand.PlaceError, ValueError) as exc:
         raise HTTPException(422,str(exc))
     return {'ok':True,'at':at}
@@ -366,7 +367,8 @@ def clip_destinations(clip_id: str, body: ClipDestinations, background: Backgrou
                 raise HTTPException(409,'This clip is already posting or posted to TikTok.')
     with connect(True) as db:
         db.execute('INSERT OR REPLACE INTO clip_routes VALUES(?,?)',(clip_id,json.dumps(sorted(chosen))))
-        clip = db.execute('SELECT * FROM clips WHERE id=?',(clip_id,)).fetchone()
+        from .publishing import get_clip
+        clip = get_clip(db,clip_id)
         if 'youtube' not in chosen:
             db.execute("""DELETE FROM youtube_jobs WHERE kind='short' AND source_key=? AND status IN ('draft','queued')
                 AND manual=0 AND uploaded_bytes=0 AND NOT EXISTS
@@ -382,15 +384,16 @@ def clip_destinations(clip_id: str, body: ClipDestinations, background: Backgrou
             db.execute("UPDATE jobs SET status='queued',attempts=0,error='',next_attempt=0 WHERE id=? AND status='failed'",(instagram_id,))
         if 'youtube' in chosen:
             youtube_id = youtube.add_draft(db,youtube.preferences(db),'short',clip_id,clip['name'],duration,caption=clip['caption'])
+            db.execute("UPDATE youtube_jobs SET mirror_of=NULL WHERE id=? AND manual=0 AND status IN ('draft','queued','skipped')",(youtube_id,))
         else:
             youtube_id = None
         if 'tiktok' in chosen:
             tiktok_id = tiktok.add_job(db,clip)
+            db.execute("UPDATE tiktok_jobs SET mirror_of=NULL WHERE id=? AND status IN ('draft','queued') AND publish_id IS NULL",(tiktok_id,))
         else:
             tiktok_id = None
         event('Footage routed to '+', '.join(sorted(chosen))+'.',db=db)
-    plan()
-    with connect(True) as db:
+        plan(now,db=db)
         source = db.execute('SELECT scheduled_at FROM jobs WHERE id=?',(instagram_id,)).fetchone() if instagram_id else None
         at = source['scheduled_at'] if source else None
         if youtube_id:
@@ -522,6 +525,7 @@ def update_settings(body: SettingsPatch):
             datetime.strptime(s['drought_until'],'%Y-%m-%d')
         assert 0<=s['trials_per_day']<=10 and 0<=s['main_per_day']<=10
         assert 1<=s['preview_days']<=90 and 0<=s['low_watermark']<=365 and 0<=s['min_gap_days']<=90
+        assert type(s['song_gap_days']) is int and 0<=s['song_gap_days']<=30
         assert 2<=s['conserve_every_days']<=14 and 1<=s['conserve_main_per_day']<=10 and 1<=s['conserve_trials_per_day']<=10
         assert 0<=s['posting_start_hour']<s['posting_end_hour']<=23
         assert s['posting_end_hour']-s['posting_start_hour'] >= (max(s['trials_per_day'],s['main_per_day'])-1)*1.5

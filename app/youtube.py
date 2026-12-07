@@ -226,15 +226,15 @@ def scan_sets(now):
 def scan_shorts(force=False):
     with connect() as db:
         if not force and not preferences(db).auto_shorts:
-            return
+            return 0
         clips = db.execute("""SELECT c.* FROM clips c WHERE c.status='ready' AND c.disabled=0 AND c.media_version>=?
             AND c.duration<=180 AND c.duration>0 AND NOT EXISTS (SELECT 1 FROM youtube_short_checks WHERE clip_id=c.id)
             AND NOT EXISTS (SELECT 1 FROM youtube_jobs WHERE kind='short' AND source_key=c.id)
-            ORDER BY c.created_at DESC LIMIT 12""",(media.MEDIA_VERSION,)).fetchall()
+            AND NOT EXISTS (SELECT 1 FROM clip_routes r WHERE r.clip_id=c.id
+                AND NOT EXISTS(SELECT 1 FROM json_each(r.destinations) WHERE value='youtube'))
+            ORDER BY c.created_at DESC LIMIT ?""",(media.MEDIA_VERSION,50 if force else 12)).fetchall()
+    created = 0
     for clip in clips:
-        with connect() as db:
-            if not route_allows(db, clip['id'], 'youtube'):
-                continue
         if not (c.DATA/'media'/(clip['id']+'.mp4')).is_file():
             continue
         try:
@@ -244,30 +244,50 @@ def scan_shorts(force=False):
         with connect(True) as db:
             prefs = preferences(db)
             if not force and not prefs.auto_shorts:
-                return
+                return created
+            if not route_allows(db, clip['id'], 'youtube'):
+                continue
             if duration is not None:
-                add_draft(db,prefs,'short',clip['id'],clip['name'],duration,caption=clip['caption'],approve=prefs.auto_approve and not force)
+                if not db.execute("SELECT 1 FROM youtube_jobs WHERE kind='short' AND source_key=?",(clip['id'],)).fetchone():
+                    add_draft(db,prefs,'short',clip['id'],clip['name'],duration,caption=clip['caption'],approve=prefs.auto_approve and not force)
+                    created += 1
             db.execute('INSERT OR IGNORE INTO youtube_short_checks VALUES(?)',(clip['id'],))
+    return created
 
 
 def plan(db, prefs, now):
-    zone = ZoneInfo(settings(db)['timezone'])
+    workspace = settings(db)
+    zone = ZoneInfo(workspace['timezone'])
+    song_gap = workspace['song_gap_days']
     today = datetime.fromtimestamp(now,zone).date()
     for kind, interval, cap, hour in (('short',1,prefs.shorts_per_day,prefs.short_hour),('set',prefs.sets_every_days,1,prefs.set_hour)):
-        queued = db.execute("""SELECT id,scheduled_at FROM youtube_jobs WHERE kind=? AND status='queued' AND pinned=0 AND manual=0
+        queued = db.execute("""SELECT id,source_key,scheduled_at FROM youtube_jobs WHERE kind=? AND status='queued' AND pinned=0 AND manual=0
             ORDER BY created_at,id""",(kind,)).fetchall()
         if not queued:
             continue
         if not interval or not cap:
             db.execute("UPDATE youtube_jobs SET scheduled_at=NULL WHERE kind=? AND status='queued' AND pinned=0 AND manual=0",(kind,))
             continue
-        existing = db.execute("""SELECT CASE WHEN status='uploaded' THEN uploaded_at ELSE scheduled_at END AS at
+        existing = db.execute("""SELECT source_key,CASE WHEN status='uploaded' THEN uploaded_at ELSE scheduled_at END AS at
             FROM youtube_jobs WHERE kind=? AND ((status='uploaded' AND uploaded_at>=?) OR status='uploading'
             OR (status='queued' AND pinned=1 AND manual=0))""",(kind,now-91*86400)).fetchall()
         days = Counter(datetime.fromtimestamp(row['at'],zone).date() for row in existing if row['at'] is not None)
-        date = today
+        song_dates = {}
+        grouped = {}
+        if song_gap and kind == 'short':
+            from .songs import groups
+            grouped = groups(db)
+            for row in existing:
+                song = grouped.get(row['source_key'])
+                if song and row['at'] is not None:
+                    song_dates.setdefault(song,set()).add(datetime.fromtimestamp(row['at'],zone).date())
         for job in queued:
-            while days[date]>=cap or (interval>1 and any(abs((date-other).days)<interval for other in days if days[other])):
+            date = today
+            song = grouped.get(job['source_key'])
+            used = song_dates.setdefault(song,set()) if song else set()
+            while (days[date]>=cap or
+                   (interval>1 and any(abs((date-other).days)<interval for other in days if days[other])) or
+                   any(abs((date-other).days)<song_gap for other in used)):
                 date += timedelta(days=1)
             start = datetime.combine(date,wall_time(hour),zone)
             slot = (start+timedelta(minutes=min(5*days[date],55))).timestamp()
@@ -275,6 +295,7 @@ def plan(db, prefs, now):
             if slot != job['scheduled_at']:
                 db.execute('UPDATE youtube_jobs SET scheduled_at=? WHERE id=?',(slot,job['id']))
             days[date] += 1
+            used.add(date)
 
 
 def mirror(db, now, horizon=30*86400):

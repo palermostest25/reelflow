@@ -160,23 +160,26 @@ def test_a_real_multicam_edit_lands_in_the_library(tmp_path):
     multicam.kick = lambda: None
     multicam.start(job, {'audio': {'upload': 'mix.wav'}, 'cameras': [{'upload': 'wide.mp4', 'label': 'Wide'}, {'upload': 'booth.mp4', 'label': 'Booth'}],
                          'main': 0, 'clips': 6, 'full': True, 'youtube': True, 'queue': True, 'mode': 'mix', 'pace': 'balanced',
-                         'looks': 'auto', 'quality': '1080', 'notes': 'Recorded at Mojo.'})
+                         'looks': 'auto', 'quality': '1080', 'notes': 'Recorded at Mojo.', 'remove_ranges': '8-12'})
     multicam.run(job)
     row = multicam.public(multicam.get(job))
     assert row['status'] == 'done', row['message']+'\n'.join(row['log'])
     result = row['result']
-    assert result['bpm'] and abs(result['bpm']-124) < 2 and result['full'] == 'Test night.mp4' and not result['youtube']
-    assert multicam.full_path(job).is_file() and 'download' in row['message']
+    assert result['bpm'] and abs(result['bpm']-124) < 2 and result['full'] == 'Test night.mp4' and result['youtube']
+    assert 'YouTube review' in row['message']
     assert result['clips'] and result['queued']
     with connect() as db:
         clips = [dict(r) for r in db.execute('SELECT * FROM clips')]
         batch = db.execute("SELECT * FROM intake_batches WHERE name='Test night · multicam'").fetchone()
+        draft = db.execute('SELECT * FROM youtube_jobs WHERE id=?',(result['youtube_job_id'],)).fetchone()
+    assert draft['status']=='draft' and draft['scheduled_at'] is None and draft['kind']=='set'
     assert len(clips) == len(result['clips']) and batch['mode'] == 'mix'
     assert all(cl['status'] == 'processing' and cl['batch'] == batch['id'] and 'Recorded at Mojo.' in cl['notes'] for cl in clips)
     # The normal pipeline prepares them like any upload.
     media.scan(time.time())
     with connect() as db:
         assert {r[0] for r in db.execute('SELECT status FROM clips')} <= {'captioning', 'ready'}
-    duration, width, height = media.video_info(multicam.full_path(job))
-    assert (width, height) == (1920, 1080) and abs(duration-50) < 1
+    duration, width, height = media.video_info(draft['source_path'])
+    assert (width, height) == (1920, 1080) and abs(duration-46) < 1
+    assert abs(draft['duration']-duration) < .01
     assert not any((multicam.job_dir(job)/'inputs').iterdir())  # Uploaded sources are cleaned up.

@@ -103,7 +103,21 @@ def tiktok_post(db, clip, at):
                (at, post_id))
 
 
-def place(kind, item, lane, day, after=None, before=None, now=None):
+def move_linked(db, grid_id, at):
+    """Move pending copies together while preserving their approval and audience choices."""
+    grid = db.execute("SELECT status,post_now_at FROM jobs WHERE id=? AND lane='main'",(grid_id,)).fetchone()
+    if not grid or grid['status'] not in ('queued','retry') or grid['post_now_at']:
+        return False
+    db.execute('UPDATE jobs SET scheduled_at=?,pinned=1 WHERE id=?',(at,grid_id))
+    db.execute("""UPDATE youtube_jobs SET scheduled_at=?,pinned=1 WHERE mirror_of=? AND status='queued'
+        AND manual=0 AND uploaded_bytes=0 AND NOT EXISTS(
+        SELECT 1 FROM secrets WHERE name='youtube_upload:'||youtube_jobs.id)""",(at,grid_id))
+    db.execute("""UPDATE tiktok_jobs SET scheduled_at=? WHERE mirror_of=? AND status='queued'
+        AND publish_id IS NULL""",(at,grid_id))
+    return True
+
+
+def place(kind, item, lane, day, after=None, before=None, now=None, sync_linked=False):
     """Put a post (or a clip from the footage library) on a day in a destination."""
     if lane not in LANES:
         raise PlaceError('Choose a destination.')
@@ -125,6 +139,9 @@ def place(kind, item, lane, day, after=None, before=None, now=None):
             if lane == 'youtube':
                 if short['status'] in ('uploaded', 'uploading'):
                     raise PlaceError('This video is already on YouTube.')
+                if sync_linked and short['mirror_of'] and short['status']=='queued' and move_linked(db,short['mirror_of'],at):
+                    event('Moved the linked publishing slots from YouTube.',db=db)
+                    return at
                 db.execute("""UPDATE youtube_jobs SET scheduled_at=?,status='queued',pinned=1,forced=1,mirror_of=NULL,error='',
                     next_attempt=0 WHERE id=?""", (at, short['id']))
                 yt.plan(db, prefs, now)
@@ -137,6 +154,9 @@ def place(kind, item, lane, day, after=None, before=None, now=None):
             post = db.execute('SELECT * FROM tiktok_jobs WHERE id=?', (int(item),)).fetchone()
             if not post:
                 raise PlaceError('TikTok post not found.')
+            if sync_linked and lane=='tiktok' and post['mirror_of'] and post['status']=='queued' and move_linked(db,post['mirror_of'],at):
+                event('Moved the linked publishing slots from TikTok.',db=db)
+                return at
             clip_id = post['clip_id']
         elif kind == 'clip':
             clip_id = str(item)
