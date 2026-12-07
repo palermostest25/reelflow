@@ -4,9 +4,30 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import httpx
+from fastapi.testclient import TestClient
 
-from app import media, youtube as yt
+from app import config as c, media, youtube as yt
 from app.db import connect, secret
+from app.main import app
+
+
+def test_connection_status_distinguishes_setup_pause_and_reconnect():
+    with TestClient(app) as client:
+        assert client.post('/api/login',json={'password':c.PASSWORD}).status_code==200
+        def channel():
+            return client.get('/api/state').json()['channels']['youtube']
+        assert channel()['state']=='disconnected'
+        with connect(True) as db:
+            db.execute("INSERT INTO youtube_account VALUES(1,'test','Studio channel','')")
+            secret('youtube_oauth',json.dumps({'refresh_token':'mock-refresh'}),db=db)
+        assert channel()=={'name':'Studio channel','state':'paused'}
+        with connect(True) as db:
+            prefs = yt.Preferences(paused=False)
+            db.execute("INSERT OR REPLACE INTO runtime VALUES('youtube_preferences',?)",(prefs.model_dump_json(),))
+        assert channel()['state']=='connected'
+        with connect(True) as db:
+            db.execute("UPDATE youtube_account SET error='Sign in again' WHERE id=1")
+        assert channel()=={'name':'Studio channel','state':'reconnect'}
 
 
 def test_finished_sets_use_separate_folder_and_content_deduplication(monkeypatch):

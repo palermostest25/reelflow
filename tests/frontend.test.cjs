@@ -14,6 +14,8 @@ async function loginPage() {
       if (!elements.has(selector)) elements.set(selector, {
         hidden: false, textContent: '', listeners: {},
         addEventListener(type, listener) { this.listeners[type] = listener; },
+        setAttribute() {},
+        removeAttribute() {},
         focus() {},
       });
       return elements.get(selector);
@@ -22,7 +24,7 @@ async function loginPage() {
     addEventListener() {},
   };
   const context = vm.createContext({
-    document, window: {addEventListener() {}}, FormData: class {},
+    document, location: {hash: ''}, window: {addEventListener() {}}, FormData: class {},
     fetch: async () => ({ok: false, status: 401, json: async () => ({detail: 'Sign in to continue.'})}),
     setInterval() {}, setTimeout() {}, clearTimeout() {},
   });
@@ -108,4 +110,26 @@ test('rejected login preserves the input and allows a successful retry', async (
   assert.equal(page.error.textContent, '');
   assert.equal(page.form.resets, 1);
   assert.equal(page.starts, 1);
+});
+
+test('a failed navigation clears the previous page and offers a retry', async () => {
+  const {context} = await loginPage();
+  const result = await vm.runInContext(`
+    state = {settings:{}};
+    $('#shell').hidden = false;
+    currentPage = renderedPage = 'queue';
+    $('#content').innerHTML = 'Old schedule';
+    location.hash = '#tiktok';
+    const pending = {};
+    api = () => new Promise((resolve,reject)=>{pending.reject=reject;});
+    const request = render();
+    const loading = $('#content').innerHTML;
+    pending.reject(new Error('Queue is unavailable.'));
+    request.then(()=>[loading,$('#content').innerHTML,$('#breadcrumb').textContent]);
+  `,context);
+  assert.match(result[0],/Loading/);
+  assert.doesNotMatch(result[0],/Old schedule/);
+  assert.match(result[1],/Queue is unavailable/);
+  assert.match(result[1],/Try again/);
+  assert.equal(result[2],'Channels');
 });

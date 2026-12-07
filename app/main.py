@@ -136,14 +136,30 @@ def logout(request: Request):
 @app.get('/api/state')
 def state(request: Request):
     s = settings()
+    now = time.time()
     with connect() as db:
         from . import tiktok
         account = db.execute('SELECT username,expires_at,synced_at FROM account WHERE id=1').fetchone()
-        yt_account = db.execute("SELECT 1 FROM youtube_account WHERE id=1 AND error='' ").fetchone()
-        yt_connected = bool(yt_account and youtube.credentials(db).get('refresh_token'))
+        yt_account = db.execute('SELECT title,error FROM youtube_account WHERE id=1').fetchone()
+        yt_authorized = bool(youtube.credentials(db).get('refresh_token'))
+        yt_connected = bool(yt_account and yt_authorized and not yt_account['error'])
+        yt_paused = youtube.preferences(db).paused
         tt_prefs = tiktok.preferences(db)
-        tt_connected = bool(db.execute("SELECT 1 FROM tiktok_account WHERE id=1 AND error='' ").fetchone() if tt_prefs.backend=='direct'
-                            else db.execute("SELECT 1 FROM runtime WHERE key='zernio_tiktok_account' AND value!=''").fetchone())
+        tt_account = None
+        if tt_prefs.backend == 'direct':
+            tt_account = db.execute('SELECT display_name,refresh_expires_at,error FROM tiktok_account WHERE id=1').fetchone()
+            tt_connected = bool(tt_account and not tt_account['error'] and tt_account['refresh_expires_at']>now)
+        else:
+            tt_connected = bool(secret('zernio_api_key',db=db) and db.execute(
+                "SELECT 1 FROM runtime WHERE key='zernio_tiktok_account' AND value!=''").fetchone())
+        channels = {
+            'instagram': {'name': '@'+account['username'] if account else '',
+                          'state': channel_state(bool(account), bool(account and account['expires_at']>now), s['paused'])},
+            'youtube': {'name': yt_account['title'] if yt_account and yt_authorized else '',
+                        'state': channel_state(bool(yt_account and yt_authorized), yt_connected, yt_paused)},
+            'tiktok': {'name': (tt_account['display_name'] or '') if tt_account else ('Via Zernio' if tt_connected else ''),
+                       'state': channel_state(bool(tt_account) or tt_connected, tt_connected, tt_prefs.paused)},
+        }
         counts = {r['status']:r['n'] for r in db.execute('SELECT status,COUNT(*) n FROM clips GROUP BY status')}
         rebuilding = db.execute("SELECT COUNT(*) FROM clips WHERE media_version=? AND status!='error'",(media.REBUILD_REQUESTED,)).fetchone()[0]
         remaining = db.execute("SELECT COUNT(*) FROM jobs j JOIN clips c ON c.id=j.clip_id WHERE j.lane='main' AND j.status IN ('queued','retry') AND c.disabled=0").fetchone()[0]
@@ -153,14 +169,20 @@ def state(request: Request):
         issues = db.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('uncertain','failed')").fetchone()[0]
         next_post = db.execute("SELECT j.*,c.name FROM jobs j JOIN clips c ON c.id=j.clip_id WHERE j.status IN ('queued','retry','processing') AND j.scheduled_at IS NOT NULL AND c.disabled=0 ORDER BY j.scheduled_at LIMIT 1").fetchone()
         metric_count = db.execute("SELECT COUNT(*) FROM history WHERE origin='reelflow' AND reach>0 AND metrics_at>timestamp+86400").fetchone()[0]
-    interval = conservation(s,remaining if daily_limit(s,'main') else trial_remaining,time.time())
+    interval = conservation(s,remaining if daily_limit(s,'main') else trial_remaining,now)
     return {'settings':s,'account':dict(account) if account else None,'counts':counts,'rebuilding':rebuilding,'main_remaining':remaining,'trial_remaining':trial_remaining,
             'runway_days':runway_days(s,remaining,trial_remaining,interval),'interval':interval,'published':published,'imported':imported,'issues':issues,
             'next_post':dict(next_post) if next_post else None,'heartbeat':runtime('heartbeat'),
             'csrf':request.session.get('csrf',''),'demo':c.DEMO,'meta_configured':bool(c.META_ID and c.META_SECRET),
             'ai_configured':bool(ai.api_key()),'ai_base':c.AI_BASE,'ntfy_token_set':bool(secret('ntfy_token')),
             'metric_samples':metric_count,'public_url':c.PUBLIC_URL,'footage_path':str(c.FOOTAGE),'gpu':media.gpu(),'song_matching':songs.available(),
-            'youtube_connected':yt_connected,'tiktok_connected':tt_connected}
+            'youtube_connected':yt_connected,'tiktok_connected':tt_connected,'channels':channels}
+
+
+def channel_state(has_account, connected, paused):
+    if not connected:
+        return 'reconnect' if has_account else 'disconnected'
+    return 'paused' if paused else 'connected'
 
 @app.get('/api/schedule')
 def schedule(days: int = None):
@@ -272,11 +294,23 @@ def schedule_tray(q: str = '', offset: int = 0):
 def jobs(status: str='upcoming', lane: str='', offset: int=0, limit: int=100):
     if lane not in ('','main','trial') or offset<0 or not 1<=limit<=200:
         raise HTTPException(422,'Invalid filter.')
-    filters = {'upcoming':"j.status NOT IN ('published','rejected')",'published':"j.status='published'",'rejected':"j.status='rejected'",'all':'1=1'}
+    filters = {
+        'upcoming':"j.status NOT IN ('published','rejected')",
+        'review':"""(j.status IN ('failed','uncertain') OR (j.status IN ('queued','retry')
+            AND (j.approved=0 OR (j.scheduled_at<? AND j.held=0))))""",
+        'scheduled':"j.status IN ('queued','retry','processing','publishing') AND j.approved=1 AND j.held=0 AND j.scheduled_at IS NOT NULL",
+        'published':"j.status='published'",'rejected':"j.status='rejected'",'all':'1=1',
+    }
     if status not in filters:
         raise HTTPException(422,'Invalid status.')
+    order = 'j.published_at DESC,j.id DESC' if status=='published' else 'COALESCE(j.scheduled_at,99999999999),j.id'
     with connect() as db:
-        return [dict(r) for r in db.execute('SELECT j.*,c.name,c.duration,c.category,c.disabled,c.post_on,'+KIND_SQL+' AS kind FROM jobs j JOIN clips c ON c.id=j.clip_id LEFT JOIN intake_batches b ON b.id=c.batch WHERE '+filters[status]+(' AND j.lane=?' if lane else '')+' ORDER BY COALESCE(j.scheduled_at,99999999999),j.id LIMIT ? OFFSET ?',((lane,) if lane else ())+(limit,offset))]
+        if status=='review':
+            today = datetime.now(ZoneInfo(settings(db)['timezone'])).replace(hour=0,minute=0,second=0,microsecond=0)
+            params = (today.timestamp(),)
+        else:
+            params = ()
+        return [dict(r) for r in db.execute('SELECT j.*,c.name,c.duration,c.category,c.disabled,c.post_on,'+KIND_SQL+' AS kind FROM jobs j JOIN clips c ON c.id=j.clip_id LEFT JOIN intake_batches b ON b.id=c.batch WHERE '+filters[status]+(' AND j.lane=?' if lane else '')+' ORDER BY '+order+' LIMIT ? OFFSET ?',params+((lane,) if lane else ())+(limit,offset))]
 
 @app.get('/api/clips')
 def clips(offset: int=0, limit: int=100, view: Literal['all','unposted','posted','same_song','dated','other']='all', only: str=''):
@@ -1129,7 +1163,7 @@ def instagram_callback(request: Request, code: str='', state: str=''):
             ig.connect_account(code)
     except ig.MetaError as exc:
         raise HTTPException(502,str(exc))
-    return RedirectResponse('/#settings',303)
+    return RedirectResponse('/#connections',303)
 
 class TikTokApp(BaseModel):
     model_config = ConfigDict(extra='forbid')
@@ -1142,16 +1176,18 @@ def tiktok_state():
     return tiktok.state()
 
 @app.get('/api/tiktok/jobs')
-def tiktok_jobs(view: Literal['queue','review','posted','skipped']='queue', offset: int=0):
+def tiktok_jobs(view: Literal['queue','review','scheduled','posted','skipped']='queue', offset: int=0):
     if offset < 0:
         raise HTTPException(422,'Invalid page.')
-    where = {'queue':"status IN ('draft','queued','failed','processing')",
-             'review':"status IN ('draft','queued','failed') AND approved=0",
-             'posted':"status='published'", 'skipped':"status='skipped'"}[view]
+    where = {'queue':"t.status IN ('draft','queued','failed','processing')",
+             'review':"(t.status IN ('draft','failed') OR (t.status='queued' AND t.approved=0))",
+             'scheduled':"(t.status='processing' OR (t.status='queued' AND t.approved=1 AND t.scheduled_at IS NOT NULL))",
+             'posted':"t.status='published'", 'skipped':"t.status='skipped'"}[view]
+    order = 't.published_at DESC,t.id DESC' if view=='posted' else 't.scheduled_at IS NULL,t.scheduled_at,t.id'
     with connect() as db:
         rows = db.execute('''SELECT t.id,t.clip_id,t.caption,t.status,t.scheduled_at,t.published_at,t.approved,
             t.error,t.post_url,t.mirror_of,c.name FROM tiktok_jobs t JOIN clips c ON c.id=t.clip_id
-            WHERE '''+where+' ORDER BY t.scheduled_at IS NULL,t.scheduled_at,t.id LIMIT 51 OFFSET ?', (offset,)).fetchall()
+            WHERE '''+where+' ORDER BY '+order+' LIMIT 51 OFFSET ?', (offset,)).fetchall()
     return {'jobs':[dict(row) for row in rows[:50]], 'more':len(rows)>50}
 
 class ZernioKey(BaseModel):
@@ -1237,7 +1273,7 @@ def zernio_callback(request: Request, nonce: str='', connected: str='', accountI
     except zernio.ZernioError as exc:
         raise HTTPException(502,str(exc)) from exc
     plan()
-    return RedirectResponse('/#settings',303)
+    return RedirectResponse('/#connect-tiktok',303)
 
 @app.put('/api/tiktok/app')
 def tiktok_app(body: TikTokApp):
@@ -1294,7 +1330,7 @@ def tiktok_callback(request: Request, code: str='', state: str='', error: str=''
     except tiktok.TikTokError as exc:
         raise HTTPException(502,str(exc))
     plan()
-    return RedirectResponse('/#settings',303)
+    return RedirectResponse('/#connect-tiktok',303)
 
 @app.get('/about',response_class=HTMLResponse)
 def about_page():
@@ -1345,7 +1381,7 @@ def tiktok_pending():
     with connect() as db:
         return {'backend': tiktok.preferences(db).backend, 'posts':[dict(r) for r in db.execute("""SELECT t.id,t.clip_id,t.caption,t.scheduled_at,t.approved,t.privacy,t.allow_comment,
             t.allow_duet,t.allow_stitch,t.brand_own,t.brand_paid,c.name,c.duration FROM tiktok_jobs t JOIN clips c ON c.id=t.clip_id
-            WHERE t.status IN ('queued','failed') ORDER BY t.approved,t.scheduled_at""")]}
+            WHERE t.status IN ('draft','queued','failed') ORDER BY t.approved,t.scheduled_at""")]}
 
 @app.post('/api/tiktok/approve')
 def tiktok_approve(body: TikTokApproval):
