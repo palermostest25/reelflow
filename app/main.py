@@ -137,7 +137,13 @@ def logout(request: Request):
 def state(request: Request):
     s = settings()
     with connect() as db:
+        from . import tiktok
         account = db.execute('SELECT username,expires_at,synced_at FROM account WHERE id=1').fetchone()
+        yt_account = db.execute("SELECT 1 FROM youtube_account WHERE id=1 AND error='' ").fetchone()
+        yt_connected = bool(yt_account and youtube.credentials(db).get('refresh_token'))
+        tt_prefs = tiktok.preferences(db)
+        tt_connected = bool(db.execute("SELECT 1 FROM tiktok_account WHERE id=1 AND error='' ").fetchone() if tt_prefs.backend=='direct'
+                            else db.execute("SELECT 1 FROM runtime WHERE key='zernio_tiktok_account' AND value!=''").fetchone())
         counts = {r['status']:r['n'] for r in db.execute('SELECT status,COUNT(*) n FROM clips GROUP BY status')}
         rebuilding = db.execute("SELECT COUNT(*) FROM clips WHERE media_version=? AND status!='error'",(media.REBUILD_REQUESTED,)).fetchone()[0]
         remaining = db.execute("SELECT COUNT(*) FROM jobs j JOIN clips c ON c.id=j.clip_id WHERE j.lane='main' AND j.status IN ('queued','retry') AND c.disabled=0").fetchone()[0]
@@ -153,7 +159,8 @@ def state(request: Request):
             'next_post':dict(next_post) if next_post else None,'heartbeat':runtime('heartbeat'),
             'csrf':request.session.get('csrf',''),'demo':c.DEMO,'meta_configured':bool(c.META_ID and c.META_SECRET),
             'ai_configured':bool(ai.api_key()),'ai_base':c.AI_BASE,'ntfy_token_set':bool(secret('ntfy_token')),
-            'metric_samples':metric_count,'public_url':c.PUBLIC_URL,'footage_path':str(c.FOOTAGE),'gpu':media.gpu(),'song_matching':songs.available()}
+            'metric_samples':metric_count,'public_url':c.PUBLIC_URL,'footage_path':str(c.FOOTAGE),'gpu':media.gpu(),'song_matching':songs.available(),
+            'youtube_connected':yt_connected,'tiktok_connected':tt_connected}
 
 @app.get('/api/schedule')
 def schedule(days: int = None):
@@ -293,17 +300,19 @@ def clips(offset: int=0, limit: int=100, view: Literal['all','unposted','posted'
             where, params = 'c.id=?', (only,)
         else:
             params = ()
-        rows = [dict(r) for r in db.execute("""SELECT c.id,c.name,c.created_at,c.duration,c.status,c.error,c.notes,c.caption,c.caption_source,c.category,c.disabled,
+        rows = [dict(r) for r in db.execute("""SELECT c.id,c.name,c.created_at,c.duration,c.width,c.height,c.status,c.error,c.notes,c.caption,c.caption_source,c.category,c.disabled,
             c.cover_manual_ms,c.cover_auto_ms,c.cover_color_ms,c.song,c.audio_state,c.batch,c.edit_of,b.name AS batch_name,b.mode AS batch_mode,
             c.kind AS own_kind,COALESCE(b.kind,'performance') AS set_kind,"""+KIND_SQL+""" AS kind,c.post_on,c.post_at,c.not_before,c.not_after,
             (c.media_version=? AND c.status!='error') AS rebuilding FROM clips c LEFT JOIN intake_batches b ON b.id=c.batch
             WHERE """+where+""" ORDER BY c.created_at DESC,c.id LIMIT ? OFFSET ?""",(media.REBUILD_REQUESTED,*params,limit,offset))]
         ids = [r['id'] for r in rows]
         marks = ','.join('?'*len(ids))
+        routes = {r['clip_id']:json.loads(r['destinations']) for r in db.execute(f'SELECT * FROM clip_routes WHERE clip_id IN ({marks})',ids)} if ids else {}
         posts = db.execute(f"SELECT clip_id,lane,published_at,permalink FROM jobs WHERE status='published' AND clip_id IN ({marks}) ORDER BY published_at",ids).fetchall() if ids else []
         matches = db.execute(f"""SELECT m.a,m.b,m.score,ca.name AS a_name,cb.name AS b_name FROM song_matches m
             JOIN clips ca ON ca.id=m.a JOIN clips cb ON cb.id=m.b WHERE m.a IN ({marks}) OR m.b IN ({marks}) ORDER BY m.score DESC""",ids*2).fetchall() if ids else []
     for r in rows:
+        r['destinations'] = routes.get(r['id'])
         key = groups.get(r['id'])
         r['posts'] = [{'lane':p['lane'],'published_at':p['published_at'],'permalink':p['permalink']} for p in posts if p['clip_id']==r['id']]
         r['song_clips'] = sizes.get(key,1)-1
@@ -312,6 +321,91 @@ def clips(offset: int=0, limit: int=100, view: Literal['all','unposted','posted'
         r['top_match'] = r['similar'][0]['score'] if r['similar'] else (100 if r['song_clips'] else 0)
         r['song_named'] = bool(r['song'])
     return rows
+
+
+class ClipDestinations(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    destinations: list[Literal['instagram','youtube','tiktok']] = Field(min_length=1,max_length=3)
+    action: Literal['queue','now'] = 'queue'
+
+
+@app.post('/api/clips/{clip_id}/destinations')
+def clip_destinations(clip_id: str, body: ClipDestinations, background: BackgroundTasks):
+    """Route one prepared export to the chosen queues, keeping platform consent intact."""
+    from . import tiktok, schedule as hand
+    chosen = set(body.destinations)
+    if len(chosen) != len(body.destinations):
+        raise HTTPException(422,'Choose each destination once.')
+    if body.action=='now':
+        from .publishing import post_now as publish_selected
+        return publish_selected(clip_id,chosen,background)
+    now = time.time()
+    with connect() as db:
+        clip = db.execute('SELECT * FROM clips WHERE id=?',(clip_id,)).fetchone()
+        if not clip:
+            raise HTTPException(404,'Clip not found.')
+        if clip['status']!='ready' or clip['disabled'] or clip['media_version']<media.MEDIA_VERSION or not clip['caption'].strip():
+            raise HTTPException(409,'Finish preparing and captioning this footage before routing it.')
+        if 'instagram' in chosen:
+            existing = db.execute("SELECT status FROM jobs WHERE clip_id=? AND lane='main'",(clip_id,)).fetchone()
+            if existing and existing['status'] not in ('queued','retry','failed','rejected'):
+                raise HTTPException(409,'This clip is already posting or posted to Instagram.')
+        if 'youtube' in chosen:
+            try:
+                duration = youtube.short_info(clip)
+            except youtube.YouTubeError as exc:
+                raise HTTPException(422,str(exc)) from exc
+            existing = db.execute("SELECT status FROM youtube_jobs WHERE kind='short' AND source_key=?",(clip_id,)).fetchone()
+            if existing and existing['status'] not in ('draft','queued','skipped'):
+                raise HTTPException(409,'This Short is already uploading or uploaded to YouTube.')
+        if 'tiktok' in chosen:
+            if not 3 <= clip['duration'] <= 600:
+                raise HTTPException(422,'TikTok accepts videos from 3 seconds to 10 minutes.')
+            existing = db.execute('SELECT status FROM tiktok_jobs WHERE clip_id=?',(clip_id,)).fetchone()
+            if existing and existing['status'] not in ('draft','queued'):
+                raise HTTPException(409,'This clip is already posting or posted to TikTok.')
+    with connect(True) as db:
+        db.execute('INSERT OR REPLACE INTO clip_routes VALUES(?,?)',(clip_id,json.dumps(sorted(chosen))))
+        clip = db.execute('SELECT * FROM clips WHERE id=?',(clip_id,)).fetchone()
+        if 'youtube' not in chosen:
+            db.execute("""DELETE FROM youtube_jobs WHERE kind='short' AND source_key=? AND status IN ('draft','queued')
+                AND manual=0 AND uploaded_bytes=0 AND NOT EXISTS
+                (SELECT 1 FROM secrets WHERE name='youtube_upload:'||youtube_jobs.id)""",(clip_id,))
+        if 'tiktok' not in chosen:
+            db.execute("DELETE FROM tiktok_jobs WHERE clip_id=? AND status IN ('draft','queued') AND publish_id IS NULL",(clip_id,))
+        instagram_id = None
+        if 'instagram' in chosen:
+            try:
+                instagram_id = hand.instagram_job(db,clip,'main')
+            except hand.PlaceError as exc:
+                raise HTTPException(409,str(exc)) from exc
+            db.execute("UPDATE jobs SET status='queued',attempts=0,error='',next_attempt=0 WHERE id=? AND status='failed'",(instagram_id,))
+        if 'youtube' in chosen:
+            youtube_id = youtube.add_draft(db,youtube.preferences(db),'short',clip_id,clip['name'],duration,caption=clip['caption'])
+        else:
+            youtube_id = None
+        if 'tiktok' in chosen:
+            tiktok_id = tiktok.add_job(db,clip)
+        else:
+            tiktok_id = None
+        event('Footage routed to '+', '.join(sorted(chosen))+'.',db=db)
+    plan()
+    with connect(True) as db:
+        source = db.execute('SELECT scheduled_at FROM jobs WHERE id=?',(instagram_id,)).fetchone() if instagram_id else None
+        at = source['scheduled_at'] if source else None
+        if youtube_id:
+            db.execute("""UPDATE youtube_jobs SET scheduled_at=?,pinned=?,mirror_of=?,status='queued'
+                WHERE id=? AND status IN ('draft','queued','skipped') AND manual=0 AND uploaded_bytes=0 AND NOT EXISTS
+                (SELECT 1 FROM secrets WHERE name='youtube_upload:'||youtube_jobs.id)""",(at,int(bool(instagram_id)),instagram_id,youtube_id))
+            youtube.plan(db,youtube.preferences(db),now)
+            if not instagram_id:
+                at = db.execute('SELECT scheduled_at FROM youtube_jobs WHERE id=?',(youtube_id,)).fetchone()[0]
+        if tiktok_id:
+            db.execute("""UPDATE tiktok_jobs SET status='queued',scheduled_at=?,mirror_of=?
+                WHERE id=? AND status IN ('queued','draft') AND publish_id IS NULL""",
+                (at if instagram_id or youtube_id else now+86400,instagram_id,tiktok_id))
+    return {'instagram_id':instagram_id,'youtube_id':youtube_id,'tiktok_id':tiktok_id,
+            'tiktok_review_required':bool(tiktok_id)}
 
 @app.get('/api/batches')
 def batches():
@@ -764,6 +858,16 @@ def multicam_create(body: MulticamNew):
         raise HTTPException(409,'Turn on the multicam editor in Settings first.')
     return {'id':multicam.create(body.name)}
 
+@app.get('/api/multicam/jobs/{job_id}/inputs')
+def multicam_inputs(job_id: str):
+    from . import multicam
+    try:
+        return {'inputs': multicam.inputs(job_id)}
+    except LookupError as exc:
+        raise HTTPException(404,str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409,str(exc)) from exc
+
 @app.post('/api/multicam/jobs/{job_id}/upload')
 async def multicam_upload(job_id: str, request: Request, name: str, offset: int = 0, final: bool = False):
     from . import multicam
@@ -1033,6 +1137,19 @@ def tiktok_state():
     from . import tiktok
     return tiktok.state()
 
+@app.get('/api/tiktok/jobs')
+def tiktok_jobs(view: Literal['queue','review','posted','skipped']='queue', offset: int=0):
+    if offset < 0:
+        raise HTTPException(422,'Invalid page.')
+    where = {'queue':"status IN ('draft','queued','failed','processing')",
+             'review':"status IN ('draft','queued','failed') AND approved=0",
+             'posted':"status='published'", 'skipped':"status='skipped'"}[view]
+    with connect() as db:
+        rows = db.execute('''SELECT t.id,t.clip_id,t.caption,t.status,t.scheduled_at,t.published_at,t.approved,
+            t.error,t.post_url,t.mirror_of,c.name FROM tiktok_jobs t JOIN clips c ON c.id=t.clip_id
+            WHERE '''+where+' ORDER BY t.scheduled_at IS NULL,t.scheduled_at,t.id LIMIT 51 OFFSET ?', (offset,)).fetchall()
+    return {'jobs':[dict(row) for row in rows[:50]], 'more':len(rows)>50}
+
 class ZernioKey(BaseModel):
     model_config = ConfigDict(extra='forbid')
     api_key: str = Field(min_length=12,max_length=300)
@@ -1058,6 +1175,14 @@ def zernio_accounts():
     from . import zernio
     try:
         return {'accounts': zernio.accounts()}
+    except zernio.ZernioError as exc:
+        raise HTTPException(502,str(exc)) from exc
+
+@app.get('/api/tiktok/zernio/profiles')
+def zernio_profiles():
+    from . import zernio
+    try:
+        return {'profiles': zernio.profiles(), 'selected_id': runtime('zernio_profile_id') or ''}
     except zernio.ZernioError as exc:
         raise HTTPException(502,str(exc)) from exc
 

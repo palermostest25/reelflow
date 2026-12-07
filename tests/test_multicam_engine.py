@@ -70,6 +70,21 @@ class MusicTests(unittest.TestCase):
         self.assertEqual(music.snap(10.02, [9.5, 10.0, 10.5], 0.1), 10.0)
         self.assertEqual(music.snap(10.3, [9.5, 10.0], 0.1), 10.3)
 
+    def test_spoken_gap_candidates_leave_rhythmic_breakdowns_intact(self):
+        track = dance_track(seconds=96, breakdown=(32, 48))
+        # An interval with no steady musical pulse, surrounded by real music.
+        track[60*music.SR:82*music.SR] = 0.004*np.random.default_rng(5).normal(size=22*music.SR)
+        result = music.analyse(track)
+        self.assertTrue(any(a < 75 < b for a, b in result['nonmusic_ranges']))
+        self.assertFalse(any(a < 40 < b for a, b in result['nonmusic_ranges']))
+
+    def test_full_edit_gap_splices_picture_and_bounce_on_same_frames(self):
+        shots = [planner.Shot(0, 300, 0, 'start'), planner.Shot(300, 600, 1, 'cut')]
+        trimmed, spans = engine.trim_full_shots(shots, [(4, 12), (15, 18)], 30)
+        self.assertEqual(spans, [(0, 120), (360, 450), (540, 600)])
+        self.assertEqual(sum(s.end-s.start for s in trimmed),sum(b-a for a,b in spans))
+        self.assertEqual([s.camera for s in trimmed],[0,1,1])
+
 
 class PlannerTests(unittest.TestCase):
     fps = 30

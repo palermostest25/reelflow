@@ -61,6 +61,16 @@ def accounts():
     return result
 
 
+def profiles():
+    """Return the accessible workspaces for the account connection picker."""
+    data = request('GET', '/profiles')
+    return [{'id': item.get('_id') or item.get('id'),
+             'name': item.get('name') or 'Zernio profile',
+             'default': bool(item.get('isDefault'))}
+            for item in data.get('profiles', [])
+            if OID.fullmatch(str(item.get('_id') or item.get('id') or ''))]
+
+
 def selected():
     account_id = runtime('zernio_tiktok_account')
     if not account_id:

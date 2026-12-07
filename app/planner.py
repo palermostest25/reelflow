@@ -7,7 +7,7 @@ import time
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from . import config as c
-from .db import connect, settings, event
+from .db import connect, settings, event, route_allows
 from .songs import groups as song_groups
 
 ACTIVE = ('queued', 'retry')
@@ -170,6 +170,9 @@ def plan(now=None):
         tz = ZoneInfo(s['timezone'])
         meta = clip_meta(db)
         for r in db.execute('SELECT id,caption FROM clips WHERE status=\'ready\' AND disabled=0').fetchall():
+            if not route_allows(db, r['id'], 'instagram'):
+                db.execute("DELETE FROM jobs WHERE clip_id=? AND status IN ('queued','retry','rejected') AND attempts=0 AND container_id IS NULL AND post_now_at IS NULL", (r['id'],))
+                continue
             lanes, _ = mix_for(s, meta[r['id']]['kind'])
             for lane in lanes:
                 db.execute('INSERT OR IGNORE INTO jobs(clip_id,lane,caption,approved) VALUES(?,?,?,?)', (r['id'], lane, r['caption'], int(not s['require_approval'])))

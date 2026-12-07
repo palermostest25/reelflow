@@ -21,7 +21,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal
 from . import config as c
-from .db import connect, secret, event, settings
+from .db import connect, secret, event, settings, route_allows
 
 AUTH = 'https://www.tiktok.com/v2/auth/authorize/'
 API = 'https://open.tiktokapis.com/v2'
@@ -157,16 +157,19 @@ def mirror(db, now, horizon=30*86400):
         db.execute(stale)
         return
     grid = db.execute("""SELECT j.id,j.clip_id,j.caption,j.status,COALESCE(j.published_at,j.scheduled_at) AS at
-        FROM jobs j JOIN clips c ON c.id=j.clip_id WHERE j.lane='main' AND c.disabled=0 AND j.held=0
+        FROM jobs j JOIN clips c ON c.id=j.clip_id WHERE j.lane='main' AND c.disabled=0 AND j.held=0 AND j.post_now_at IS NULL
         AND j.status IN ('queued','retry','processing','publishing','published')
         AND COALESCE(j.published_at,j.scheduled_at) BETWEEN ? AND ?""", (now-86400, now+horizon)).fetchall()
-    keep = set()
+    keep = {row[0] for row in db.execute("""SELECT t.id FROM tiktok_jobs t JOIN jobs j ON t.mirror_of=j.id
+        WHERE j.post_now_at IS NOT NULL""")}
     for job in grid:
+        if not route_allows(db, job['clip_id'], 'tiktok'):
+            continue
         post = db.execute('SELECT * FROM tiktok_jobs WHERE clip_id=?', (job['clip_id'],)).fetchone()
         if post:
             if post['mirror_of'] == job['id']:
                 keep.add(post['id'])
-                if post['status'] in ('draft', 'queued') and not post['forced'] and post['scheduled_at'] != job['at']:
+                if post['status'] in ('draft', 'queued') and post['scheduled_at'] != job['at']:
                     db.execute("UPDATE tiktok_jobs SET scheduled_at=?,status='queued' WHERE id=?", (job['at'], post['id']))
             continue  # The clip already has its own TikTok post.
         if job['status'] == 'published' and job['at'] < now-3600:

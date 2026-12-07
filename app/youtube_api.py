@@ -18,7 +18,7 @@ from . import config as c, youtube as yt
 from .db import connect, event, secret, settings
 
 router = APIRouter()
-JOB_FIELDS = '''id,kind,source_name,duration,title,description,visibility,made_for_kids,category,status,
+JOB_FIELDS = '''id,kind,source_key,source_name,duration,title,description,visibility,made_for_kids,category,status,
     scheduled_at,pinned,manual,error,total_bytes,uploaded_bytes,video_id,uploaded_at,actual_visibility,
     EXISTS(SELECT 1 FROM secrets WHERE name='youtube_upload:'||youtube_jobs.id) AS saved_session'''
 
@@ -145,6 +145,17 @@ def disconnect():
 def scan(background: BackgroundTasks):
     background.add_task(yt.tick)
     return {'message':'Scan requested. New files must stay unchanged for 30 seconds before intake.'}
+
+
+@router.post('/api/youtube/build-shorts')
+def build_shorts():
+    """Let an operator make review drafts from existing eligible footage on demand."""
+    with connect() as db:
+        before = db.execute("SELECT COUNT(*) FROM youtube_jobs WHERE kind='short'").fetchone()[0]
+    yt.scan_shorts(force=True)
+    with connect() as db:
+        after = db.execute("SELECT COUNT(*) FROM youtube_jobs WHERE kind='short'").fetchone()[0]
+    return {'created': after-before}
 
 
 class ShortDraft(BaseModel):

@@ -32,6 +32,8 @@ def test_tab_is_off_until_enabled_and_uploads_arrive_in_resumable_chunks():
         assert up('mix.wav', 0, b'abc').json()['resend_from'] == 3
         assert up('mix.wav', 3, b'def', True).json()['complete'] is True
         assert (multicam.job_dir(job)/'inputs'/'mix.wav').read_bytes() == b'abcdef'
+        assert client.get(f'/api/multicam/jobs/{job}/inputs').json()['inputs'] == [
+            {'name':'mix.wav','size':6,'kind':'audio'}]
         assert up('evil.exe', 0, b'x').status_code == 422
         assert up('../../escape.wav', 0, b'x', True).json()['name'] == 'escape.wav'
         bad = client.post(f'/api/multicam/jobs/{job}/start', headers=h, json={'audio': {'upload': 'mix.wav'}, 'cameras': []})
@@ -91,6 +93,22 @@ def test_engine_command_carries_the_choices(tmp_path):
     assert '--clip-filters auto' in joined and '--engine 2' in joined and '--output-name Late set' in joined
     project = json.loads((tmp_path/'project.json').read_text())
     assert [cam['id'] for cam in project['cameras']] == ['A', 'B'] and project['shot_overrides'][0]['camera_id'] == 'A'
+
+def test_manual_spoken_ranges_reach_full_and_short_outputs(tmp_path):
+    job = multicam.create('Shared set')
+    inputs = multicam.job_dir(job)/'inputs'
+    (inputs/'mix.wav').write_bytes(b'mix')
+    (inputs/'wide.mp4').write_bytes(b'camera')
+    options = multicam.validate(job, {'audio':{'upload':'mix.wav'},'cameras':[{'upload':'wide.mp4'}],
+        'remove_ranges':'12:30-13:15\n1:02:00-1:03:10','trim_talk':True})
+    assert options['remove_ranges'] == [(750,795),(3720,3790)]
+    options['_audio'] = inputs/'mix.wav'
+    args = multicam.command(job,options,[{'id':'A','label':'Wide','path':str(inputs/'wide.mp4')}],{},tmp_path,'Shared set')
+    assert '--auto-trim-talk' in args
+    assert args.count('--full-exclude') == args.count('--clip-exclude') == 2
+    with pytest.raises(ValueError,match='spoken range'):
+        multicam.validate(job,{'audio':{'upload':'mix.wav'},'cameras':[{'upload':'wide.mp4'}],
+            'remove_ranges':'wrong time'})
 
 def test_progress_follows_the_engine_output():
     job = multicam.create('P')

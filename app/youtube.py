@@ -17,7 +17,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import config as c, media, notifications
-from .db import connect, event, init, secret, settings
+from .db import connect, event, init, secret, settings, route_allows
 
 GOOGLE_AUTH = 'https://accounts.google.com/o/oauth2/v2/auth'
 GOOGLE_TOKEN = 'https://oauth2.googleapis.com/token'
@@ -223,15 +223,18 @@ def scan_sets(now):
                 return
 
 
-def scan_shorts():
+def scan_shorts(force=False):
     with connect() as db:
-        if not preferences(db).auto_shorts:
+        if not force and not preferences(db).auto_shorts:
             return
         clips = db.execute("""SELECT c.* FROM clips c WHERE c.status='ready' AND c.disabled=0 AND c.media_version>=?
             AND c.duration<=180 AND c.duration>0 AND NOT EXISTS (SELECT 1 FROM youtube_short_checks WHERE clip_id=c.id)
             AND NOT EXISTS (SELECT 1 FROM youtube_jobs WHERE kind='short' AND source_key=c.id)
             ORDER BY c.created_at DESC LIMIT 12""",(media.MEDIA_VERSION,)).fetchall()
     for clip in clips:
+        with connect() as db:
+            if not route_allows(db, clip['id'], 'youtube'):
+                continue
         if not (c.DATA/'media'/(clip['id']+'.mp4')).is_file():
             continue
         try:
@@ -240,10 +243,10 @@ def scan_shorts():
             duration = None
         with connect(True) as db:
             prefs = preferences(db)
-            if not prefs.auto_shorts:
+            if not force and not prefs.auto_shorts:
                 return
             if duration is not None:
-                add_draft(db,prefs,'short',clip['id'],clip['name'],duration,caption=clip['caption'],approve=prefs.auto_approve)
+                add_draft(db,prefs,'short',clip['id'],clip['name'],duration,caption=clip['caption'],approve=prefs.auto_approve and not force)
             db.execute('INSERT OR IGNORE INTO youtube_short_checks VALUES(?)',(clip['id'],))
 
 
@@ -287,14 +290,17 @@ def mirror(db, now, horizon=30*86400):
         db.execute(stale)
         return
     grid = db.execute("""SELECT j.id,j.clip_id,j.caption,j.status,COALESCE(j.published_at,j.scheduled_at) AS at
-        FROM jobs j JOIN clips c ON c.id=j.clip_id WHERE j.lane='main' AND c.disabled=0 AND j.held=0
+        FROM jobs j JOIN clips c ON c.id=j.clip_id WHERE j.lane='main' AND c.disabled=0 AND j.held=0 AND j.post_now_at IS NULL
         AND j.status IN ('queued','retry','processing','publishing','published')
         AND COALESCE(j.published_at,j.scheduled_at) BETWEEN ? AND ?""", (now-86400, now+horizon)).fetchall()
-    keep = set()
+    keep = {row[0] for row in db.execute("""SELECT y.id FROM youtube_jobs y JOIN jobs j ON y.mirror_of=j.id
+        WHERE j.post_now_at IS NOT NULL""")}
     for job in grid:
+        if not route_allows(db, job['clip_id'], 'youtube'):
+            continue
         short = db.execute("SELECT * FROM youtube_jobs WHERE kind='short' AND source_key=?", (job['clip_id'],)).fetchone()
         if short:
-            if short['mirror_of'] == job['id'] and short['status'] in ('draft','queued') and not short['forced']:
+            if short['mirror_of'] == job['id'] and short['status'] in ('draft','queued'):
                 keep.add(short['id'])
                 if short['scheduled_at'] != job['at'] or short['status'] != 'queued':
                     db.execute("UPDATE youtube_jobs SET scheduled_at=?,status='queued',pinned=1 WHERE id=?", (job['at'], short['id']))
