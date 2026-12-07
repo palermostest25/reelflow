@@ -4,10 +4,11 @@ import importlib
 import math
 import re
 import time
+from contextlib import nullcontext
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from . import config as c
-from .db import connect, settings, event
+from .db import connect, settings, event, route_allows
 from .songs import groups as song_groups
 
 ACTIVE = ('queued', 'retry')
@@ -163,13 +164,16 @@ def clip_meta(db):
 def in_window(m, day):
     return not ((m['not_before'] and day < m['not_before']) or (m['not_after'] and day > m['not_after']))
 
-def plan(now=None):
+def plan(now=None, *, db=None):
     now = now or time.time()
-    with connect(True) as db:
+    with (connect(True) if db is None else nullcontext(db)) as db:
         s = settings(db)
         tz = ZoneInfo(s['timezone'])
         meta = clip_meta(db)
         for r in db.execute('SELECT id,caption FROM clips WHERE status=\'ready\' AND disabled=0').fetchall():
+            if not route_allows(db, r['id'], 'instagram'):
+                db.execute("DELETE FROM jobs WHERE clip_id=? AND status IN ('queued','retry','rejected') AND attempts=0 AND container_id IS NULL AND post_now_at IS NULL", (r['id'],))
+                continue
             lanes, _ = mix_for(s, meta[r['id']]['kind'])
             for lane in lanes:
                 db.execute('INSERT OR IGNORE INTO jobs(clip_id,lane,caption,approved) VALUES(?,?,?,?)', (r['id'], lane, r['caption'], int(not s['require_approval'])))
@@ -196,6 +200,12 @@ def plan(now=None):
             dated_ids = {j['id'] for j in dated}
             pending = [j for j in pending if j['id'] not in dated_ids and lane in mix_for(s,meta[j['clip_id']]['kind'])[0]]
             dated_at = []
+            song_days = {}
+            song_gap = s['song_gap_days']
+            def remember_song(clip_id, at):
+                if song_gap and at is not None and clip_id in meta:
+                    day = datetime.fromtimestamp(at, tz).date()
+                    song_days.setdefault(meta[clip_id]['song'], set()).add(day)
             by_day = {}
             for j in sorted(dated,key=lambda j:(meta[j['clip_id']]['post_at'] or '99',meta[j['clip_id']]['name'])):
                 by_day.setdefault(meta[j['clip_id']]['post_on'],[]).append(j)
@@ -212,6 +222,7 @@ def plan(now=None):
                         ts = day.replace(hour=int(hour), minute=round(hour%1*60)).timestamp()
                     db.execute('UPDATE jobs SET scheduled_at=?,reason=? WHERE id=?',(ts,'Dated · you chose '+when.strftime('%-d %b')+(' at '+at if at else ''),j['id']))
                     dated_at.append(ts)
+                    remember_song(j['clip_id'], ts)
             cap = daily_limit(s, lane, interval)
             if not cap:
                 continue
@@ -219,6 +230,13 @@ def plan(now=None):
             fixed = db.execute("SELECT clip_id,scheduled_at,published_at FROM jobs WHERE lane=? AND ((status='published' AND post_now_at IS NULL) OR (pinned=1 AND status IN ('queued','retry')) OR status IN ('processing','publishing','uncertain'))", (lane,)).fetchall()
             fixed = list(fixed) + [j for j in jobs if j['lane']==lane and j['id'] in protected and not j['pinned']]
             occupied = [r['published_at'] or r['scheduled_at'] for r in fixed if r['published_at'] or r['scheduled_at']] + dated_at
+            for row in fixed:
+                remember_song(row['clip_id'], row['published_at'] or row['scheduled_at'])
+            # Manual publishes don't occupy a slot but viewers can still hear the song again.
+            for row in db.execute("""SELECT clip_id,published_at FROM jobs
+                WHERE lane=? AND status='published' AND post_now_at IS NOT NULL AND published_at>=?""",
+                (lane, now-(song_gap+1)*86400)):
+                remember_song(row['clip_id'], row['published_at'])
             position = running_order(pending, meta, seed, lane)
             history = db.execute("""SELECT clip_id FROM jobs WHERE lane=? AND COALESCE(published_at,scheduled_at)<=?
                 AND (status IN ('published','processing','publishing','uncertain') OR id IN (%s))
@@ -244,7 +262,9 @@ def plan(now=None):
                         continue
                     if any(abs(ts-x) < 5400 for x in occupied):
                         continue
-                    for j in candidates([j for j in pending if in_window(meta[j['clip_id']], day.date())], position, meta, recent_songs, last, recent_kinds, spacing):
+                    eligible = [j for j in pending if in_window(meta[j['clip_id']], day.date()) and
+                                all(abs((day.date()-seen).days)>=song_gap for seen in song_days.get(meta[j['clip_id']]['song'], ()))]
+                    for j in candidates(eligible, position, meta, recent_songs, last, recent_kinds, spacing):
                         other = db.execute("SELECT scheduled_at,published_at FROM jobs WHERE clip_id=? AND lane!=? AND status NOT IN ('rejected','failed')", (j['clip_id'], lane)).fetchone()
                         other_at = (other['published_at'] or other['scheduled_at']) if other else None
                         other_enabled = daily_limit(s,'trial' if lane=='main' else 'main')
@@ -255,6 +275,7 @@ def plan(now=None):
                         continue
                     db.execute('UPDATE jobs SET scheduled_at=?,reason=? WHERE id=?', (ts, ('Footage conservation · every %s days. ' % interval if interval > 1 else '') + reason, j['id']))
                     occupied.append(ts)
+                    remember_song(j['clip_id'], ts)
                     recent_songs.append(meta[j['clip_id']]['song'])
                     recent_kinds.append(meta[j['clip_id']]['kind'])
                     last = {'batch':meta[j['clip_id']]['batch'],'category':j['category']}

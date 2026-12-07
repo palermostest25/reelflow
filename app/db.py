@@ -92,7 +92,12 @@ CREATE TABLE IF NOT EXISTS tiktok_jobs (
  error TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS youtube_short_checks (clip_id TEXT PRIMARY KEY REFERENCES clips(id));
+CREATE TABLE IF NOT EXISTS clip_routes (clip_id TEXT PRIMARY KEY REFERENCES clips(id), destinations TEXT NOT NULL);
 '''
+
+def route_allows(db, clip_id, platform):
+    row = db.execute('SELECT destinations FROM clip_routes WHERE clip_id=?', (clip_id,)).fetchone()
+    return row is None or platform in json.loads(row['destinations'])
 
 @contextlib.contextmanager
 def connect(write=False):

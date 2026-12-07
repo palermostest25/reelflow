@@ -38,7 +38,7 @@ DEFAULTS = {
     'conserve_every_days': 2, 'conserve_main_per_day': 1, 'conserve_trials_per_day': 1,
     'drought_until': '', 'conserve': True, 'ntfy_url': 'https://ntfy.sh',
     'ntfy_topic': '', 'ai_model': AI_MODEL, 'ai_vision': True,
-    'require_approval': False, 'min_gap_days': 1,
+    'require_approval': False, 'min_gap_days': 1, 'song_gap_days': 7,
     'schedule_hours': [18, 18, 18, 18, 18, 18, 18],
     # Non-performance clips are sprinkled in: which destinations, and at most one every N posts.
     'content_mix': {'talking': {'lanes': 'both', 'every': 3}, 'bts': {'lanes': 'both', 'every': 3},

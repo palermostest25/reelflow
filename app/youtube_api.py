@@ -18,7 +18,7 @@ from . import config as c, youtube as yt
 from .db import connect, event, secret, settings
 
 router = APIRouter()
-JOB_FIELDS = '''id,kind,source_name,duration,title,description,visibility,made_for_kids,category,status,
+JOB_FIELDS = '''id,kind,source_key,source_name,duration,title,description,visibility,made_for_kids,category,status,
     scheduled_at,pinned,manual,error,total_bytes,uploaded_bytes,video_id,uploaded_at,actual_visibility,
     EXISTS(SELECT 1 FROM secrets WHERE name='youtube_upload:'||youtube_jobs.id) AS saved_session'''
 
@@ -147,6 +147,12 @@ def scan(background: BackgroundTasks):
     return {'message':'Scan requested. New files must stay unchanged for 30 seconds before intake.'}
 
 
+@router.post('/api/youtube/build-shorts')
+def build_shorts():
+    """Let an operator make review drafts from existing eligible footage on demand."""
+    return {'created':yt.scan_shorts(force=True)}
+
+
 class ShortDraft(BaseModel):
     model_config = ConfigDict(extra='forbid')
     clip_id: str = Field(pattern=r'^[a-f0-9]{64}$')
@@ -210,6 +216,7 @@ class Edit(BaseModel):
     made_for_kids: bool
     category: Literal['10','22','24']
     scheduled_at: float | None = Field(default=None, ge=0, le=4_102_444_800)
+    sync_linked: bool = False
 
 
 @router.patch('/api/youtube/jobs/{job_id}')
@@ -225,6 +232,9 @@ def edit(job_id: int, body: Edit):
             scheduled_at=?,pinned=?,manual=0 WHERE id=?''',
             (title,body.description.strip(),body.visibility,body.made_for_kids,body.category,
              body.scheduled_at,body.scheduled_at is not None,job_id))
+        if body.sync_linked and job['mirror_of'] and body.scheduled_at and body.scheduled_at != job['scheduled_at']:
+            from .schedule import move_linked
+            move_linked(db,job['mirror_of'],body.scheduled_at)
         yt.plan(db,yt.preferences(db),time.time())
     return {'ok':True}
 

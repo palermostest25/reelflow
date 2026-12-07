@@ -990,7 +990,7 @@ def render_shot(n, count, s, cameras, work, args, size, video_args, decode_args,
 
 
 def render(shots, cameras, bounce, duration, work, output, args, size=None, window=None,
-           fade=0.0, label="", weight=None, fade_out=None, look="none"):
+           fade=0.0, label="", weight=None, fade_out=None, look="none", audio_spans=None):
     """Render shots (frames on the bounce timeline) and mux the bounce for that range."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
     size = size or args.size
@@ -998,7 +998,8 @@ def render(shots, cameras, bounce, duration, work, output, args, size=None, wind
     start_frame = shots[0].start if window is None else window[0]
     end_frame = shots[-1].end if window is None else window[1]
     start_s = start_frame / args.fps
-    length = min(duration - start_s, (end_frame - start_frame) / args.fps)
+    length = (sum((b-a)/args.fps for a, b in audio_spans) if audio_spans is not None
+              else min(duration - start_s, (end_frame - start_frame) / args.fps))
     video_args, hardware = encoder_args(args, width, height)
     decode_args = hardware_decode_args(args) if hardware else []
     extension = container_for(args)
@@ -1043,9 +1044,15 @@ def render(shots, cameras, bounce, duration, work, output, args, size=None, wind
                          f"afade=t=out:st={max(0, length - f_out):.6f}:d={f_out:.3f}")
     audio_codec = (["-c:a", "pcm_s16le"] if args.codec == "prores"
                    else ["-c:a", "aac", "-b:a", "320k"])
+    audio_options = (["-map", "1:a:0", "-af", audio_filter] if audio_spans is None else
+                     ["-filter_complex", ";".join(
+                         f"[1:a:0]atrim=start={a/args.fps:.9f}:end={b/args.fps:.9f},asetpts=PTS-STARTPTS[s{i}]"
+                         for i, (a, b) in enumerate(audio_spans)) + ";" +
+                      "".join(f"[s{i}]" for i in range(len(audio_spans))) +
+                      f"concat=n={len(audio_spans)}:v=0:a=1[aout]", "-map", "[aout]"])
     run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
          "-f", "concat", "-safe", "1", "-i", listing, "-i", bounce,
-         "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-af", audio_filter,
+         "-map", "0:v:0", *audio_options, "-c:v", "copy",
          *audio_codec, "-t", f"{length:.9f}",
          "-map_metadata", "-1", "-movflags", "+faststart", assembled])
     info = probe(assembled)
@@ -1063,6 +1070,28 @@ def render(shots, cameras, bounce, duration, work, output, args, size=None, wind
     output.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(assembled), str(output))  # old output is only replaced after successful validation
     shutil.rmtree(folder, ignore_errors=True)
+
+
+def trim_full_shots(shots, excluded, fps):
+    """Keep camera and bounce spans on the same frame clock after gap removal."""
+    if not excluded:
+        return shots, None
+    end = shots[-1].end
+    cuts = sorted((min(end, max(0, round(a*fps))), min(end, max(0, round(b*fps)))) for a, b in excluded)
+    spans = []
+    cursor = 0
+    for a, b in cuts:
+        if a > cursor:
+            spans.append((cursor, a))
+        cursor = max(cursor, b)
+    if cursor < end:
+        spans.append((cursor, end))
+    spans = [(a, b) for a, b in spans if b > a]
+    if not spans:
+        raise ValueError('Removing talk would leave no full edit. Adjust the excluded ranges.')
+    trimmed = [planner.Shot(max(s.start, a), min(s.end, b), s.camera, s.reason)
+               for a, b in spans for s in shots if s.end > a and s.start < b]
+    return trimmed, spans
 
 
 def shot_rows(shots, cameras, fps, duration, offset=0.0):
@@ -1103,7 +1132,8 @@ def write_report(path, shots, cameras, bounce, duration, args, drops, breakdowns
                    "container": container_for(args), "width": width, "height": height, "fps": args.fps},
         "sections": {"drops": drops, "breakdowns": breakdowns, "activities": args.activity,
                      "all": getattr(args, "sections", [])},
-        "music": {k: music_info.get(k) for k in ("bpm", "confidence", "drops", "sections")},
+        "music": {k: music_info.get(k) for k in ("bpm", "confidence", "drops", "sections", "nonmusic_ranges")},
+        "removed_ranges": getattr(args, "full_exclude", []),
         "beats": music_info.get("beats", []), "downbeats": music_info.get("downbeats", []),
         "planner": args.planner,
         "sync": [{"angle": c.angle, "source_path": str(c.path), "filename": c.path.name,
@@ -1205,6 +1235,10 @@ def build_parser():
     parser.add_argument("--breakdown", type=time_range, action="append", default=[])
     parser.add_argument("--clip-exclude", type=time_range, action="append", default=[],
                         help="Never take a social clip from this range (repeatable)")
+    parser.add_argument("--full-exclude", type=time_range, action="append", default=[],
+                        help="Remove this range from the full edit (repeatable)")
+    parser.add_argument("--auto-trim-talk", action="store_true",
+                        help="Conservatively remove sustained speech or silence from full edit and clips")
     parser.add_argument("--activity", type=seconds, action="append", default=[])
     parser.add_argument("--no-auto-sections", action="store_true")
     parser.add_argument("--no-drift", action="store_true")
@@ -1523,6 +1557,11 @@ def main(argv=None):
                               args.cut_scale, args.main_camera, args.main_share, args.main_hold,
                               args.cutaway_hold, args.drop_hold, args.breakdown_hold)
         shots = apply_shot_overrides(shots, cameras, shot_overrides, args.fps, duration)
+        if args.auto_trim_talk and args.music:
+            gaps = args.music.get('nonmusic_ranges', [])
+            args.full_exclude.extend(tuple(pair) for pair in gaps)
+            args.clip_exclude.extend(tuple(pair) for pair in gaps)
+            print(f"Found {len(gaps)} sustained nonmusic range(s) to remove", flush=True)
         write_cut_list(cut_list, shots, cameras, duration, args, drops, breakdowns)
         clips = []
         short = planner.Rhythm(**{**planner.SHORT_FORM.__dict__, "cut_scale": args.cut_scale, "candidates": 24})
@@ -1614,7 +1653,9 @@ def main(argv=None):
                         for s in shots if s.end > window[0] and s.start < window[1]]
                 render(part, cameras, bounce, duration, work, output, args, window=window, label="")
             elif kind == "full":
-                render(shots, cameras, bounce, duration, work, output, args, label="")
+                full_shots, audio_spans = trim_full_shots(shots, args.full_exclude, args.fps)
+                render(full_shots, cameras, bounce, duration, work, output, args, label="",
+                       audio_spans=audio_spans)
             elif kind == "clip":
                 size = output_size(frame_size(args.clip_aspect, args.clip_resolution))
                 framed = [copy.copy(c) for c in cameras]

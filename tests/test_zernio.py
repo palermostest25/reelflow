@@ -22,6 +22,8 @@ def mock_zernio(monkeypatch, *, create_status='uploading'):
         if path.endswith('/accounts'):
             return httpx.Response(200, json={'accounts': [{'_id': ACCOUNT, 'platform': 'tiktok', 'username': 'trades',
                 'displayName': 'TRADES', 'profileId': PROFILE, 'isActive': True}], 'pagination': {'nextCursor': None}})
+        if path.endswith('/profiles'):
+            return httpx.Response(200, json={'profiles': [{'_id': PROFILE, 'name': 'TRADES', 'isDefault': True}]})
         if path.endswith('/creator-info'):
             return httpx.Response(200, json={'creator': {'nickname': 'TRADES'}, 'privacyLevels': [{'value': 'PUBLIC_TO_EVERYONE'}],
                 'postingLimits': {'maxVideoDurationSec': 600, 'interactionSettings': {
@@ -68,6 +70,8 @@ def test_key_is_encrypted_and_accounts_are_explicit(monkeypatch):
             stored = db.execute("SELECT value FROM secrets WHERE name='zernio_api_key'").fetchone()[0]
         assert 'test-only-replacement-key' not in stored
         accounts = client.get('/api/tiktok/zernio/accounts').json()['accounts']
+        profiles = client.get('/api/tiktok/zernio/profiles').json()['profiles']
+        assert profiles == [{'id':PROFILE,'name':'TRADES','default':True}]
         assert accounts[0]['id'] == ACCOUNT
         assert client.put('/api/tiktok/zernio/account', headers=h, json={'account_id': 'bad'}).status_code == 422
         assert client.put('/api/tiktok/zernio/account', headers=h, json={'account_id': ACCOUNT}).status_code == 200

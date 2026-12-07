@@ -266,7 +266,7 @@ def analyse(samples, duration=None):
     samples = np.asarray(samples, dtype=np.float32)
     duration = float(duration if duration is not None else len(samples) / SR)
     empty = {'version': 1, 'bpm': None, 'confidence': 0.0, 'beats': [], 'downbeats': [],
-             'sections': [], 'drops': [], 'bar_energy': [], 'duration': duration}
+             'sections': [], 'drops': [], 'bar_energy': [], 'duration': duration, 'nonmusic_ranges': []}
     if duration < 8:
         return empty
     flux, rms, energy = band_flux(samples)
@@ -319,12 +319,53 @@ def analyse(samples, duration=None):
         lo, hi = np.percentile(x, [5, 95])
         return np.clip((x - lo) / max(1e-6, hi - lo), 0, 1)
     level = (unit(loudness) + unit(bass) + unit(busy)) / 3
+    gaps = nonmusic_ranges(flux, rms, energy, onset, duration) if confidence >= 0.35 else []
     return {'version': 1, 'bpm': round(bpm, 2), 'confidence': round(confidence, 3),
             'beats': [round(float(t), 3) for t in beat_times],
             'downbeats': [round(float(t), 3) for t in downbeats],
             'sections': sections, 'drops': [round(float(t), 3) for t in drops],
             'bar_starts': [round(float(t), 3) for t in bar_starts],
-            'bar_energy': [round(float(x), 3) for x in level], 'duration': duration}
+            'bar_energy': [round(float(x), 3) for x in level], 'duration': duration,
+            'nonmusic_ranges': gaps}
+
+
+def nonmusic_ranges(flux, rms, energy, onset, duration):
+    """Conservative candidates for long quiet or unrhythmic interludes.
+
+    A low kick-band level alone is a breakdown, not a gap. Require a weak
+    periodic onset as well, and keep two seconds at each edge. Short uncertain
+    passages are left intact for the operator to trim explicitly.
+    """
+    import numpy as np
+    width, hop = int(10*FPS), int(2*FPS)
+    if len(rms) < width*3:
+        return []
+    loud_ref = float(np.percentile(rms, 80))
+    bass_ref = float(np.percentile(energy[0], 75))
+    if loud_ref <= 1e-5 or bass_ref <= 1e-5:
+        return []
+    windows = []
+    lags = range(int(FPS*60/MAX_BPM), int(FPS*60/MIN_BPM)+1, 3)
+    for start in range(0, len(rms)-width+1, hop):
+        end = start+width
+        loud = float(np.median(rms[start:end]))
+        bass = float(np.mean(energy[0,start:end]))
+        x = onset[start:end].astype(float)
+        x -= x.mean()
+        power = float(np.dot(x,x)) + 1e-9
+        pulse = max((float(np.dot(x[:-lag],x[lag:]))/power for lag in lags), default=0.0)
+        quiet = loud < 0.07*loud_ref
+        spoken = bass < 0.62*bass_ref and pulse < 0.14 and loud < 0.9*loud_ref
+        if quiet or spoken:
+            windows.append((start/FPS,end/FPS))
+    merged = []
+    for start,end in windows:
+        if merged and start <= merged[-1][1]+0.1:
+            merged[-1] = (merged[-1][0],max(end,merged[-1][1]))
+        else:
+            merged.append((start,end))
+    return [[round(max(0,start+2),2),round(min(duration,end-2),2)] for start,end in merged
+            if end-start >= 18 and end-start-4 >= 12]
 
 
 def snap(time, grid, tolerance):

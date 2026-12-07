@@ -113,6 +113,18 @@ def jobs():
         return [public(r) for r in db.execute('SELECT * FROM multicam_jobs ORDER BY created_at DESC LIMIT 30')]
 
 
+def inputs(job_id):
+    """Completed inputs for a draft, shared by signed-in browsers."""
+    row = get(job_id)
+    if row['status'] != 'draft':
+        raise ValueError('Inputs can only be changed before the edit starts.')
+    folder = job_dir(job_id)/'inputs'
+    return [{'name': path.name, 'size': path.stat().st_size,
+             'kind': 'audio' if path.suffix.lower() in AUDIO else 'video'}
+            for path in sorted(folder.iterdir()) if path.is_file() and not path.is_symlink()
+            and not path.name.startswith('.') and path.suffix.lower() in VIDEO | AUDIO]
+
+
 def update(job_id, **values):
     values['updated_at'] = time.time()
     with connect(True) as db:
@@ -183,6 +195,22 @@ def validate(job_id, raw):
     if type(count) is not int or count not in CLIP_COUNTS:
         raise ValueError('Choose how many social clips to make.')
     full, queue = bool(raw.get('full', True)), bool(raw.get('queue', True))
+    remove_ranges = []
+    for line in str(raw.get('remove_ranges') or '').splitlines():
+        if not line.strip():
+            continue
+        match = re.fullmatch(r'\s*([0-9]+(?::[0-5]?[0-9]){0,2})\s*[-–]\s*([0-9]+(?::[0-5]?[0-9]){0,2})\s*', line)
+        if not match:
+            raise ValueError('Use one spoken range per line, such as 12:30-13:15.')
+        def seconds(value):
+            parts = [int(part) for part in value.split(':')]
+            return sum(part*60**i for i, part in enumerate(reversed(parts)))
+        a, b = map(seconds, match.groups())
+        if b <= a:
+            raise ValueError('Each spoken range must end after it starts.')
+        remove_ranges.append((a, b))
+    if len(remove_ranges) > 100:
+        raise ValueError('Use at most 100 spoken ranges.')
     options = {
         'audio': {'upload': raw['audio']['upload']} if raw['audio'].get('upload') else {'source': raw['audio']['source']},
         'cameras': clean, 'main': main, 'clips': count, 'full': full,
@@ -192,6 +220,7 @@ def validate(job_id, raw):
         'looks': raw.get('looks') if raw.get('looks') in ('auto', 'off') else 'auto',
         'quality': raw.get('quality') if raw.get('quality') in ('1080', '2160') else '1080',
         'notes': str(raw.get('notes') or '').strip()[:2000],
+        'trim_talk': bool(raw.get('trim_talk', True)), 'remove_ranges': remove_ranges,
         'seed': secrets.randbelow(10**6),
     }
     if not options['full'] and options['clips'] < 0:
@@ -370,6 +399,10 @@ def command(job_id, options, cameras, guide, workdir, name):
         args += ['--clips', '30', '--clip-count', str(options['clips'])]
     if not options['full']:
         args += ['--clips-only']
+    if options.get('trim_talk'):
+        args += ['--auto-trim-talk']
+    for a, b in options.get('remove_ranges', []):
+        args += ['--full-exclude', f'{a},{b}', '--clip-exclude', f'{a},{b}']
     for key, flag in (('drops', '--drop'), ('breakdowns', '--breakdown'), ('no_clips', '--clip-exclude')):
         for a, b in guide.get(key, []):
             args += [flag, f'{a},{b}']
@@ -480,7 +513,7 @@ def summary(result):
         n = len(result['clips'])
         bits.append(f'{n} social clip{"s" if n != 1 else ""}' + (' added to the library' if result.get('queued') else ''))
     if result.get('full'):
-        bits.append('full edit sent to YouTube' if result.get('youtube') else 'full edit ready to download')
+        bits.append('full edit added to YouTube review' if result.get('youtube') else 'full edit ready to download')
     note = ' and '.join(bits) + '.' if bits else 'Nothing was rendered.'
     if result.get('youtube_note'):
         note += ' ' + result['youtube_note']
@@ -528,14 +561,24 @@ def deliver(job_id, name, options, out, base, guide):
     full = Path(video) if video else None
     if options['full'] and full and full.is_file():
         result['full'] = full.name
-        length = report.get('duration_seconds') or 0
-        if options['youtube'] and 1200 <= length <= 1800:
-            target = c.DATA/'uploads'/media.YOUTUBE_SET_FOLDER/full.name
+        if options['youtube']:
+            from . import youtube as yt
+            length = media.video_info(full)[0]
+            target = c.DATA/'uploads'/media.YOUTUBE_SET_FOLDER/(job_id[:10]+'-'+full.name)
             target.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(full, target)
-            result['youtube'] = True
-        elif options['youtube']:
-            result['youtube_note'] = ('YouTube full sets must be 20–30 minutes, so download this one instead.')
+            if 0 < length <= 12*3600 and 0 < full.stat().st_size <= yt.MAX_SET_BYTES:
+                key = media.digest(full)
+                with connect(True) as db:
+                    existing = db.execute("SELECT id FROM youtube_jobs WHERE kind='set' AND source_key=?", (key,)).fetchone()
+                    if existing:
+                        result['youtube_job_id'] = existing['id']
+                    else:
+                        os.replace(full, target)
+                        result['youtube_job_id'] = yt.add_draft(db,yt.preferences(db),'set',key,full.name,length,
+                            path=str(target),stamp=yt.source_stamp(target.stat()))
+                result['youtube'] = True
+            else:
+                result['youtube_note'] = 'This render exceeds YouTube’s duration or file size limit. Download it from Multicam.'
     # Uploaded sources are large and no longer needed once everything is delivered.
     if (job_dir(job_id)/'inputs').is_dir():
         shutil.rmtree(job_dir(job_id)/'inputs', ignore_errors=True)

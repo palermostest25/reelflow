@@ -61,13 +61,28 @@ def test_keep_together_set_posts_next_in_filename_order():
 def test_same_song_is_never_back_to_back_when_there_is_an_alternative():
     # Seven clips of one track, five other tracks, all from one set.
     ids = add_clips('upload:night',12,song=lambda i:'Big Tune' if i<7 else '')
-    set_settings(conserve=False,min_gap_days=0,trials_per_day=3)
+    set_settings(conserve=False,min_gap_days=0,song_gap_days=0,trials_per_day=3)
     plan(NOW)
     for lane in ('main','trial'):
         order = ['big' if ids.index(cid)<7 else cid for cid in lane_order(lane)]
         # 7 of 12 cannot all be separated; it must alternate as far as the stock allows.
         repeats = sum(a==b=='big' for a,b in zip(order,order[1:]))
         assert repeats<=2, order
+
+def test_automatic_slots_leave_a_week_between_matching_songs():
+    a,b,other = add_clips('upload:week',3,song=lambda i:'Big Tune' if i<2 else 'Different track')
+    set_settings(conserve=False,min_gap_days=0,trials_enabled=False,main_per_day=3)
+    plan(NOW)
+    with connect(True) as db:
+        db.execute("UPDATE jobs SET status='published',published_at=?,post_now_at=? WHERE clip_id=? AND lane='main'",
+                   (NOW,NOW,a))
+    plan(NOW)
+    zone = ZoneInfo('Australia/Perth')
+    with connect() as db:
+        scheduled = dict(db.execute("SELECT clip_id,scheduled_at FROM jobs WHERE lane='main'"))
+    day = lambda ts:datetime.fromtimestamp(ts,zone).date()
+    assert (day(scheduled[b])-day(NOW)).days>=7
+    assert (day(scheduled[other])-day(NOW)).days<7
 
 def test_audio_matches_group_songs_but_operator_names_win():
     a,b,d = add_clips('upload:x',3)
