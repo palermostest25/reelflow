@@ -56,6 +56,20 @@ def test_chunk_rules():
     assert tiktok.chunks(3*MB) == (3*MB, 1) and tiktok.chunks(64*MB) == (64*MB, 1)
     assert tiktok.chunks(200*MB) == (64*MB, 3)  # The last piece takes the remaining 8 MB too.
 
+def test_workspace_lists_tiktok_jobs_by_their_own_status():
+    queued, published = seed(2)
+    with connect(True) as db:
+        db.execute("INSERT INTO tiktok_jobs(clip_id,status,created_at) VALUES(?,'queued',?)",(queued,time.time()))
+        db.execute("INSERT INTO tiktok_jobs(clip_id,status,created_at,published_at) VALUES(?,'published',?,?)",
+                   (published,time.time(),time.time()))
+    with TestClient(app) as client:
+        assert client.post('/api/login',json={'password':c.PASSWORD}).status_code==200
+        for view, expected in [('queue',[queued]),('review',[queued]),('posted',[published]),('skipped',[])]:
+            response = client.get('/api/tiktok/jobs',params={'view':view})
+            assert response.status_code==200,response.text
+            assert [job['clip_id'] for job in response.json()['jobs']]==expected
+
+
 def test_sign_in_uses_pkce_and_stores_the_account(monkeypatch):
     with TestClient(app) as client:
         assert client.post('/api/login', json={'password': c.PASSWORD}).status_code == 200

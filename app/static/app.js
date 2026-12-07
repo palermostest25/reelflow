@@ -4,11 +4,11 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;',
 const paths={camera:'M3 7h3l2-3h8l2 3h3v13H3zM12 17a4 4 0 1 0 0-8 4 4 0 0 0 0 8',list:'M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01',film:'M4 3h16v18H4zM4 7h16M4 17h16M8 3v4M16 3v4M8 17v4M16 17v4',check:'m5 12 4 4L19 6',chart:'M4 20V4M4 20h17M8 16v-4M13 16V8M18 16V5',activity:'M2 12h4l3-8 5 16 3-8h5',settings:'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8M10 2h4l1 3 3 1 3 2-1 4 1 4-3 2-3 1-1 3h-4l-1-3-3-1-3-2 1-4-1-4 3-2 3-1z',pause:'M8 5v14M16 5v14',play:'m8 4 12 8-12 8z',plus:'M12 4v16M4 12h16',upload:'M12 16V3m-5 5 5-5 5 5M4 16v5h16v-5',arrow:'M4 12h16m-6-6 6 6-6 6',refresh:'M20 7a9 9 0 1 0 1 8M20 2v5h-5',x:'M6 6l12 12M18 6 6 18',edit:'m4 16 12-12 4 4L8 20H4zM13 7l4 4',instagram:'M7 3h10a4 4 0 0 1 4 4v10a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4V7a4 4 0 0 1 4-4M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8M17 7h.01',clock:'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18M12 7v5l3 2',spark:'m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5z',external:'M14 3h7v7M21 3 10 14M10 3H3v18h18v-7'};
 const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[name]||paths.film}"/></svg>`;
 function icons(){document.querySelectorAll('[data-icon]').forEach(el=>el.innerHTML=icon(el.dataset.icon));}
-let state, currentPage='', filter='all', libraryView='all', setsOpen=false, offset=0, toastTimer, toastTarget, records=[], renderVersion=0, queueView='schedule', scheduleDraft=null;
+let state, currentPage='', filter='all', libraryView='all', setsOpen=false, offset=0, toastTimer, toastTarget, records=[], renderVersion=0, queueView='agenda', scheduleFilter='all', scheduleDraft=null, renderedPage='', libraryToolsOpen=false;
 const selectedClips=new Map();
 let guidanceDraft=null, guidanceOpen=false, batchGuidance='', captionBusy=false, captionProgress='', captionFailed=false;
-let youtubeData, youtubeView='queue', youtubeOffset=0, youtubeFocus=null, tiktokView='queue', tiktokOffset=0;
-const titles={queue:'Instagram',youtube:'YouTube',tiktok:'TikTok',multicam:'Multicam',library:'Footage library',history:'Published',insights:'Audience & voice',activity:'Activity log',settings:'Settings'};
+let instagramView='upcoming', youtubeData, youtubeView='queue', youtubeOffset=0, youtubeFocus=null, tiktokView='queue', tiktokOffset=0;
+const titles={queue:'Schedule',instagram:'Instagram',youtube:'YouTube',tiktok:'TikTok',multicam:'Multicam',library:'Footage library',history:'Published',insights:'Audience & voice',activity:'Activity log',settings:'Settings',connections:'Connections','connect-youtube':'Connections','connect-tiktok':'Connections'};
 async function api(path, method='GET', data){
  const headers={}; if(state?.csrf)headers['X-CSRF-Token']=state.csrf;
  if(data && !(data instanceof FormData))headers['Content-Type']='application/json';
@@ -38,60 +38,106 @@ const uploadButton=`<button class="primary" data-action="upload">${icon('plus')}
 const empty=(title,body,action='',ico='film')=>`<div class="empty-state">${icon(ico)}<h2>${title}</h2><p>${body}</p>${action}</div>`;
 const pager=length=>`<div class="pager"><button class="button small" data-action="previous" ${offset===0?'disabled':''}>Previous</button><span>${offset+1}–${offset+length}</span><button class="button small" data-action="next" ${length<50?'disabled':''}>Next</button></div>`;
 function showLogin(){$('#shell').hidden=true;$('#login').hidden=false;$('#login input').focus();}
-async function loadState(){state=await api('/api/state');$('#brand-label').textContent=state.settings.brand_name;$('.avatar').textContent=state.settings.brand_name.slice(0,1).toUpperCase();const accountLabel=$('#account-label');accountLabel.textContent=state.account?'@'+state.account.username:'Your workspace';accountLabel.title=accountLabel.textContent;$('#mode-badge').textContent=state.demo?'Local preview':state.settings.dry_run?'Dry run':'Live publishing';$('#mode-badge').className='badge '+(state.settings.dry_run?'':'green');$('#pause-button').innerHTML=icon(state.settings.paused?'play':'pause')+(state.settings.paused?'Resume':'Pause');$('#timezone-label').textContent=state.settings.timezone;$('#queue-count').textContent=state.main_remaining;$('#nav-multicam').hidden=!state.settings.multicam_enabled;const alive=state.heartbeat&&Date.now()/1000-Number(state.heartbeat)<180;$('#worker-label').textContent=alive?'Worker is running':'Worker is offline';$('.worker-indicator').className='worker-indicator'+(alive?' online':'');}
+async function loadState(){state=await api('/api/state');$('#brand-label').textContent=state.settings.brand_name;$('.avatar').textContent=state.settings.brand_name.slice(0,1).toUpperCase();const accountLabel=$('#account-label');accountLabel.textContent=state.account?'@'+state.account.username:'Your workspace';accountLabel.title=accountLabel.textContent;$('#mode-badge').textContent=state.demo?'Local preview':state.settings.dry_run?'Dry run':'Live publishing';$('#mode-badge').className='badge '+(state.settings.dry_run?'':'green');$('#pause-button').innerHTML=icon(state.settings.paused?'play':'pause')+(state.settings.paused?'Resume Instagram':'Pause Instagram');$('#timezone-label').textContent=state.settings.timezone;$('#nav-multicam').hidden=!state.settings.multicam_enabled;const alive=state.heartbeat&&Date.now()/1000-Number(state.heartbeat)<180;$('#worker-label').textContent=alive?'Worker is running':'Worker is offline';$('.worker-indicator').className='worker-indicator'+(alive?' online':'');}
 async function refresh(){await loadState();if(!$('#editor').open)await render();}
 async function render(){
- const version=++renderVersion;const page=location.hash.slice(1)||'queue';currentPage=titles[page]?page:'queue';
- document.querySelectorAll('nav a').forEach(a=>{a.classList.toggle('active',a.dataset.page===currentPage);if(a.dataset.page===currentPage)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');});
- $('#breadcrumb').textContent=titles[currentPage];
- const youtubePage=currentPage==='youtube';
- $('#mode-badge').hidden=youtubePage;$('#pause-button').hidden=youtubePage;document.title=titles[currentPage]+' — Reelflow';
- let html='';const s=state.settings;
- if(currentPage==='queue'){
-  let calendar;
-  if(queueView==='schedule'){
-   calendar=await api('/api/schedule');
-   records=calendar.days.flatMap(d=>[...d.main,...d.trial]);
-  }else records=await api(`/api/jobs?lane=${filter==='all'?'':filter}&offset=${offset}&limit=50`);
-  html=header('Instagram schedule','See what goes out each day, before you let it run.',uploadButton);
-  if(state.demo)html+=`<div class="notice"><p>Local preview. No Instagram account is connected and nothing can publish here.</p></div>`;
-  else if(s.paused)html+=`<div class="notice"><p><strong>Publishing is paused.</strong> Build and review your schedule here, then use Resume when you’re ready.${s.dry_run?' Dry run is also on.':''}</p></div>`;
-  else if(s.dry_run)html+=`<div class="notice"><p><strong>Dry run is on.</strong> Footage and captions are prepared, but nothing is published.</p><a href="#settings">Review setup →</a></div>`;
-  html+=scheduleControls();
-  if(s.trials_blocked)html+=`<div class="notice trial-blocked"><p><strong>Trial Reels are paused.</strong> Instagram refused to post a Trial for this account, so Reelflow stopped sending them. Regular Reels keep posting.</p><p class="help">${esc(s.trials_blocked)}</p><p class="help">Check in the Instagram app that this account can share a Reel as a Trial. Then try again.</p><button type="button" class="button small" data-action="unblock-trials">Try Trial Reels again</button></div>`;
-  html+=`<div class="run-strip"><div><strong>${s.paused?'Posting is paused':s.dry_run?'Preparing your queue':'Autopilot is running'}</strong><span>${s.require_approval?'Approval required for new posts':'New posts are automatically approved'}</span></div><div><strong>${s.main_per_day?`${s.main_per_day} grid Reel${s.main_per_day===1?'':'s'} / day`:'Grid posts are off'}</strong><span>${state.interval>1?`Conservation: up to ${Math.min(s.main_per_day,s.conserve_main_per_day)} every ${state.interval} days`:'Shared to your grid, Reels and feed'}</span></div><div><strong>${s.trials_enabled&&s.trials_per_day?`Up to ${s.trials_per_day} Trials / day`:'Trials are off'}</strong><span>${state.interval>1&&s.trials_enabled?`Conservation: up to ${Math.min(s.trials_per_day,s.conserve_trials_per_day)} every ${state.interval} days`:'Non-followers first · off the grid'}</span></div><div><strong>${state.account?'@'+esc(state.account.username):'Instagram not connected'}</strong><span>${esc(s.timezone)} · ${s.learn_timing?'Learning posting times':'Your posting times'}</span></div></div>`;
-  html+=`<div class="two-column"><section><div class="section-head"><h2>${queueView==='schedule'?'The daily schedule':'The running order'}</h2><div class="tabs" role="group" aria-label="Queue view"><button class="tab ${queueView==='schedule'?'active':''}" data-queue-view="schedule" aria-pressed="${queueView==='schedule'}">By day</button><button class="tab ${queueView==='list'?'active':''}" data-queue-view="list" aria-pressed="${queueView==='list'}">Post list</button></div></div>`;
-  if(calendar)html+=scheduleView(calendar);
-  else{
-   html+=`<div class="list-filters tabs" role="group" aria-label="Filter destination">${['all','main','trial'].map(x=>`<button class="tab ${filter===x?'active':''}" data-filter="${x}">${{all:'All Reels',main:'Grid',trial:'Trials'}[x]}</button>`).join('')}</div>`;
-   html+=records.length?records.map(jobRow).join('')+pager(records.length):setupStages();
-  }
-  html+=`<p class="queue-note">New footage mixes into flexible slots. Pinned times and edited captions stay in place. Trials stay Trials; automatic sharing to followers is off.</p></section><aside class="operating-summary">${queueView==='schedule'?scheduleTray():''}<section class="side-section"><h3>Footage runway</h3><div class="runway-figure">${state.runway_days}<span>days, approximately</span></div><p>${s.main_per_day?state.main_remaining:state.trial_remaining} unposted ${s.main_per_day?'grid':'Trial'} Reels. ${state.interval>1?'The conservation pace is active.':'At your configured posting pace.'}</p><div class="stock-track">${Array.from({length:14},(_,i)=>`<b class="${i<state.runway_days?'':'empty'}"></b>`).join('')}</div><a href="#settings" class="button small">Change the posting rhythm ${icon('arrow')}</a></section><section class="side-section"><h3>Two different audiences</h3><p><strong>Trials:</strong> Instagram tests these with non-followers first. They stay off your profile grid unless you share them to everyone in Instagram.</p><p class="help"><strong>Grid:</strong> regular Reels shared to your profile and feed, visible to followers and discovery audiences.</p><p class="help">A follower can still encounter a Trial through a direct share or an audio page.</p></section><section class="side-section"><h3>Make the captions yours</h3><p>Set tone, phrases to avoid, hashtags and other instructions for your caption model.</p><a href="#settings" class="button small">Edit caption instructions ${icon('arrow')}</a></section></aside></div>`;
+ const version=++renderVersion;
+ const route=location.hash.slice(1)||'queue';
+ const page=Object.hasOwn(titles,route)?route:'queue';
+ const changed=page!==currentPage;
+ currentPage=page;
+ const content=$('#content');
+ document.querySelectorAll('.sidebar nav a').forEach(link=>{
+  const active=(link.dataset.views||link.dataset.page).split(' ').includes(page);
+  link.classList.toggle('active',active);
+  if(active)link.setAttribute('aria-current','page');else link.removeAttribute('aria-current');
+ });
+ $('#breadcrumb').textContent=['instagram','youtube','tiktok'].includes(page)?'Channels':titles[page];
+ $('#mode-badge').hidden=page!=='queue'&&page!=='instagram';
+ $('#pause-button').hidden=page!=='queue'&&page!=='instagram';
+ document.title=titles[page]+' — Reelflow';
+ if(changed){
+  renderedPage='';
+  records=[];
+  content.innerHTML=pageFrame(page,header(titles[page],'')+'<p class="loading" role="status">Loading…</p>');
+  content.setAttribute('aria-busy','true');
+  window.scrollTo?.(0,0);
  }
- if(currentPage==='library'){
+ try{
+  await renderPage(page,version);
+  if(version===renderVersion&&changed)content.focus({preventScroll:true});
+ }catch(error){
+  if(version!==renderVersion||$('#shell').hidden)return;
+  if(renderedPage===page){
+   toast('Could not refresh '+titles[page]+'. '+error.message,true);
+   return;
+  }
+  content.innerHTML=pageFrame(page,header(titles[page],'')+
+   empty('Couldn’t load '+titles[page],esc(error.message),'<button type="button" class="button" data-action="retry-view">Try again</button>','refresh'));
+  if(changed)content.focus({preventScroll:true});
+ }finally{
+  if(version===renderVersion)content.removeAttribute('aria-busy');
+ }
+}
+function pageFrame(page,html){
+ const channels=[['instagram','Instagram'],['youtube','YouTube'],['tiktok','TikTok']];
+ const logs=[['history','Published'],['insights','Audience & voice'],['activity','Activity log']];
+ const settingsViews=['settings','connections','connect-youtube','connect-tiktok'];
+ const subnav=channels.some(([id])=>id===page)?['Channels',channels]:logs.some(([id])=>id===page)?['Records',logs]:
+  settingsViews.includes(page)?['Settings',[['settings','Workspace'],['connections','Connections']]]:null;
+ if(!subnav)return html;
+ const [label,links]=subnav;
+ return `<nav class="workspace-tabs" aria-label="${label}">${links.map(([id,name])=>`<a href="#${id}" ${(id===page||(id==='connections'&&page.startsWith('connect-')))?'aria-current="page"':''}>${name}</a>`).join('')}</nav>`+html;
+}
+async function renderPage(page,version){
+ const youtubePage=page==='youtube';
+ const youtubeSettings=page==='connect-youtube';
+ const s=state.settings;
+ let html='', nextRecords=[];
+ if(page==='queue'){
+  const calendar=await api('/api/schedule');
+  if(version!==renderVersion)return;
+  nextRecords=calendar.days.flatMap(d=>[...d.main,...d.trial]);
+  html=scheduleWorkspace(calendar);
+ }
+ if(page==='instagram'){
+  nextRecords=await api(`/api/jobs?status=${instagramView}&lane=${filter==='all'?'':filter}&offset=${offset}&limit=50`);
+  if(version!==renderVersion)return;
+  const filters=[['all','All Reels'],['main','Grid'],['trial','Trials']];
+  html=channelHeader('Instagram','instagram','');
+  if(s.trials_blocked)html+=`<aside class="notice trial-blocked"><p><strong>Trial Reels need attention.</strong> ${esc(s.trials_blocked)}</p><button type="button" class="button small" data-action="unblock-trials">Try again</button></aside>`;
+  html+=channelQueueHeader('instagram',instagramView,[['upcoming','Queue'],['review','Review'],['scheduled','Scheduled'],['published','History'],['rejected','Rejected']]);
+  html+=`<div class="channel-subfilter"><label>Reel type <select id="instagram-lane">${filters.map(([id,label])=>`<option value="${id}" ${filter===id?'selected':''}>${label}</option>`).join('')}</select></label></div>`;
+  html+=nextRecords.length?nextRecords.map(jobRow).join('')+pager(nextRecords.length):
+   instagramView==='upcoming'?setupStages():empty('Nothing in this view','Switch to Queue to see upcoming Reels.','','film');
+ }
+ if(page==='library'){
   const [clips,sets]=await Promise.all([api(`/api/clips?offset=${offset}&limit=50&view=${libraryView}`),api('/api/batches')]);
   if(version!==renderVersion)return;
-  records=clips;html=header('Footage library','Drop footage in your watched folder, or upload it here. We’ll take it from there.',`<button class="button" data-action="scan">${icon('refresh')}Scan folder</button>${uploadButton}`);
-  html+=`<div class="notice"><p>Watching <code>${esc(state.footage_path)}</code>. Files are deduplicated by content. Originals in this folder are never modified.</p></div>`;
-  html+=`<div class="rebuild-tools"><button type="button" class="button" data-action="rebuild-clips">${icon('refresh')}Rebuild all videos</button><p class="help">${state.rebuilding?`${state.rebuilding} video${state.rebuilding===1?'':'s'} waiting to rebuild or being rebuilt. Check Activity for results.`:'Recreate the exports from the originals. Captions and posting history stay in place.'}</p></div>`;
-  html+=captionTools();
-  html+=setsPanel(sets);
+  nextRecords=clips;
+  html=header('Footage','',uploadButton);
+  const rebuilding=state.rebuilding?`<p class="help">${state.rebuilding} exports rebuilding. <a href="#activity">See activity</a></p>`:'';
+  html+=`<details id="library-tools" class="workspace-tools" ${libraryToolsOpen||selectedClips.size||captionBusy?'open':''}>
+    <summary>Library tools${selectedClips.size?` <span class="badge">${selectedClips.size} selected</span>`:''}</summary>
+    <div class="library-maintenance"><div class="inline-actions"><button class="button small" data-action="scan">${icon('refresh')}Scan folder</button><button type="button" class="button small" data-action="rebuild-clips">Rebuild exports</button></div>
+    <p class="help">Watched folder <code>${esc(state.footage_path)}</code></p>${rebuilding}</div>
+    ${captionTools()}${setsPanel(sets)}</details>`;
   html+=`<div class="list-filters tabs" role="group" aria-label="Filter footage">${[['all','All footage'],['unposted','Not posted yet'],['posted','Already posted'],['same_song','Same song'],['dated','Dated & windows'],['other','Talking & extras']].map(([x,label])=>`<button class="tab ${libraryView===x?'active':''}" data-library-view="${x}" aria-pressed="${libraryView===x}">${label}</button>`).join('')}</div>`;
-  html+=records.length?`<div class="footage-grid">${records.map(clipCard).join('')}</div>`+pager(records.length):libraryView!=='all'?`<p class="empty-filter">${{unposted:'Every clip on this page has been posted at least once.',posted:'Nothing from the library has been posted yet.',same_song:'No repeated songs found yet. Reelflow listens to each prepared clip; matches appear here as they are found.',dated:'No clips have a date or posting window. Open a clip to set one.',other:'No talking, behind-the-scenes or promo clips yet. Choose the type when you upload, or open a clip to change it.'}[libraryView]}</p>`:empty('Start with the good stuff.','Set your watched folder in Docker, then drop in your clips. Or upload a few here to try the workflow.',uploadButton);
+  html+=nextRecords.length?`<div class="footage-grid">${nextRecords.map(clipCard).join('')}</div>`+pager(nextRecords.length):libraryView!=='all'?`<p class="empty-filter">${{unposted:'Every clip on this page has been posted at least once.',posted:'Nothing from the library has been posted yet.',same_song:'No repeated songs found yet. Reelflow listens to each prepared clip; matches appear here as they are found.',dated:'No clips have a date or posting window. Open a clip to set one.',other:'No talking, behind-the-scenes or promo clips yet. Choose the type when you upload, or open a clip to change it.'}[libraryView]}</p>`:empty('Start with the good stuff.','Set your watched folder in Docker, then drop in your clips. Or upload a few here to try the workflow.',uploadButton);
   html+=`<div id="drop-zone" class="drop-zone">${icon('upload')}<strong>Drop footage here</strong><p>MP4, MOV, M4V, MKV or WebM · up to 5 GB per input</p><button class="button small" data-action="upload">Browse files</button><p id="upload-progress" role="status"></p></div>`;
  }
- if(currentPage==='history'){
-  records=await api(`/api/jobs?status=${filter==='rejected'?'rejected':'published'}&offset=${offset}&limit=50`);html=header('Published Reels','A lasting record of what went out, when, and where.',`<div class="tabs"><button class="tab ${filter!=='rejected'?'active':''}" data-filter="all">Published</button><button class="tab ${filter==='rejected'?'active':''}" data-filter="rejected">Rejected</button></div>`);
-  html+=records.length?records.map(jobRow).join('')+pager(records.length):empty(filter==='rejected'?'Nothing rejected.':'Your first Reel starts here.',filter==='rejected'?'Clips you reject from the queue will stay here for reference or restoration.':'Once a Reel publishes, its caption, destination and posting time will appear here.','<a class="button" href="#queue">See upcoming Reels</a>','check');
+ if(page==='history'){
+  nextRecords=await api(`/api/jobs?status=${filter==='rejected'?'rejected':'published'}&offset=${offset}&limit=50`);html=header('Published','Instagram posting history.',`<div class="tabs"><button class="tab ${filter!=='rejected'?'active':''}" data-filter="all">Published</button><button class="tab ${filter==='rejected'?'active':''}" data-filter="rejected">Rejected</button></div>`);
+  html+=nextRecords.length?nextRecords.map(jobRow).join('')+pager(nextRecords.length):empty(filter==='rejected'?'Nothing rejected.':'Your first Reel starts here.',filter==='rejected'?'Clips you reject from the queue will stay here for reference or restoration.':'Once a Reel publishes, its caption, destination and posting time will appear here.','<a class="button" href="#queue">See upcoming Reels</a>','check');
  }
- if(currentPage==='activity'){
-  records=await api(`/api/events?offset=${offset}&limit=50`);html=header('Activity log','Intake, captions, queue changes, notifications, and publishing outcomes.');
-  html+=records.length?records.map(r=>`<div class="log-row"><time>${day(r.at)}<br>${clock(r.at)}</time><span>${badge(r.level,r.level==='error'?'rust':r.level==='warning'?'rust':'')}</span><p>${esc(r.message)}${r.job_id?' · Post #'+r.job_id:''}</p></div>`).join('')+pager(records.length):empty('Quiet for now.','Your activity log fills automatically as footage arrives and the worker runs.','','activity');
+ if(page==='activity'){
+  nextRecords=await api(`/api/events?offset=${offset}&limit=50`);html=header('Activity log','');
+  html+=nextRecords.length?nextRecords.map(r=>`<div class="log-row"><time>${day(r.at)}<br>${clock(r.at)}</time><span>${badge(r.level,r.level==='error'?'rust':r.level==='warning'?'rust':'')}</span><p>${esc(r.message)}${r.job_id?' · Post #'+r.job_id:''}</p></div>`).join('')+pager(nextRecords.length):empty('Quiet for now.','Your activity log fills automatically as footage arrives and the worker runs.','','activity');
  }
- if(currentPage==='insights'){
-  const data=await api('/api/insights');records=data.posts;html=header('Audience & captions','Your account’s voice and audience, learned from actual posts.');
-  html+=`<div class="insights-summary">${icon('spark')}<div><strong>${records.length?records.length+' recent posts in your voice reference':'Your account sets the tone.'}</strong><p>${esc(data.note)} Captions use recent posts, available engagement, three silent frames and your notes. No invented crowd, track or venue claims.</p></div>${badge(state.metric_samples+' mature samples',state.metric_samples?'green':'')}</div>`;
-  html+=records.length?`<div class="table-wrap"><table><thead><tr><th>Post / caption</th><th>Date</th><th>Views</th><th>Reach</th><th>Likes</th><th>Saves</th><th>Shares</th></tr></thead><tbody>${records.map(r=>`<tr><td><span class="caption-cell">${esc(r.caption||'No caption')}${r.permalink?` <a href="${safeLink(r.permalink)}" target="_blank" rel="noopener noreferrer" aria-label="Open Instagram post">↗</a>`:''}</span>${r.metrics_error?'<span class="help">Insights unavailable; check permissions.</span>':''}</td><td>${day(r.timestamp)}</td>${['views','reach','likes','saves','shares'].map(k=>`<td>${r[k]===null?'—':Number(r[k]).toLocaleString()}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`:empty('Let your past posts do the talking.','Connect Instagram in Settings. The next worker pass imports recent captions and available performance, so your next post sounds like you.','<a class="button" href="#settings">Connect Instagram</a>','instagram');
+ if(page==='insights'){
+  const data=await api('/api/insights');nextRecords=data.posts;html=header('Audience & voice','');
+  html+=`<div class="insights-summary">${icon('spark')}<div><strong>${nextRecords.length?nextRecords.length+' recent posts in your voice reference':'Your account sets the tone.'}</strong><p>${esc(data.note)} Captions use recent posts, available engagement, three silent frames and your notes. No invented crowd, track or venue claims.</p></div>${badge(state.metric_samples+' mature samples',state.metric_samples?'green':'')}</div>`;
+  html+=nextRecords.length?`<div class="table-wrap"><table><thead><tr><th>Post / caption</th><th>Date</th><th>Views</th><th>Reach</th><th>Likes</th><th>Saves</th><th>Shares</th></tr></thead><tbody>${nextRecords.map(r=>`<tr><td><span class="caption-cell">${esc(r.caption||'No caption')}${r.permalink?` <a href="${safeLink(r.permalink)}" target="_blank" rel="noopener noreferrer" aria-label="Open Instagram post">↗</a>`:''}</span>${r.metrics_error?'<span class="help">Insights unavailable; check permissions.</span>':''}</td><td>${day(r.timestamp)}</td>${['views','reach','likes','saves','shares'].map(k=>`<td>${r[k]===null?'—':Number(r[k]).toLocaleString()}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`:empty('Let your past posts do the talking.','Connect Instagram in Settings. The next worker pass imports recent captions and available performance, so your next post sounds like you.','<a class="button" href="#settings">Connect Instagram</a>','instagram');
  }
  if(youtubePage){
   const data=await api(`/api/youtube?view=${youtubeView}&offset=${youtubeOffset}`);
@@ -99,25 +145,34 @@ async function render(){
   youtubeData=data;
   html=youtubeWorkspace(data);
  }
- if(currentPage==='tiktok'){
+ if(page==='tiktok'){
   const data=await api(`/api/tiktok/jobs?view=${tiktokView}&offset=${tiktokOffset}`);
   if(version!==renderVersion)return;
   html=tiktokWorkspace(data);
  }
- if(currentPage==='settings')html=settingsView();
- if(currentPage==='multicam'){
+ if(page==='settings')html=settingsView();
+ if(['connections','connect-youtube','connect-tiktok'].includes(page)){
+  if(youtubeSettings){
+   const data=await api('/api/youtube');
+   if(version!==renderVersion)return;
+   youtubeData=data;
+  }
+  html=connectionWorkspace(page);
+ }
+ if(page==='multicam'){
   if(!s.multicam_enabled)html=header('Multicam editor','Turn it on in Settings to sync camera angles to a mix and cut a full edit plus social clips.')+empty('The multicam editor is off.','Turn it on under Settings → Multicam editor.',`<a href="#settings" class="button">Open Settings ${icon('arrow')}</a>`,'camera');
   else{const data=await api('/api/multicam');if(version!==renderVersion)return;mcData=data;html=multicamView(data);}
  }
  if(version!==renderVersion)return;
- $('#content').innerHTML=html;icons();bindForms();
- if(currentPage==='tiktok'){
+ records=nextRecords;renderedPage=page;
+ $('#content').innerHTML=pageFrame(page,html);icons();bindForms();
+ if(page==='tiktok'){
   $('#content').querySelectorAll('[data-tiktok-view]').forEach(button=>button.addEventListener('click',()=>{tiktokView=button.dataset.tiktokView;tiktokOffset=0;render().catch(e=>toast(e.message,true));}));
   $('#content').querySelectorAll('[data-tiktok-page]').forEach(button=>button.addEventListener('click',()=>{tiktokOffset=Math.max(0,tiktokOffset+(button.dataset.tiktokPage==='next'?50:-50));render().catch(e=>toast(e.message,true));}));
  }
- if(youtubePage){
+ if(youtubePage||youtubeSettings){
   bindYoutube();
-  if(youtubeFocus){const id=youtubeFocus;youtubeFocus=null;await openYoutubeJob(id);}
+  if(youtubePage&&youtubeFocus){const id=youtubeFocus;youtubeFocus=null;await openYoutubeJob(id);}
  }
 }
 const youtubeOptions={
@@ -137,23 +192,26 @@ function youtubeNumber(name,label,value,max){
 }
 function youtubeSetup(data){
  const account=data.account;
- return `<section class="youtube-panel youtube-channel" aria-labelledby="youtube-channel-title">
-   <div class="youtube-panel-heading"><div class="youtube-platform-icon">${icon('play')}</div><div><h2 id="youtube-channel-title">${account?esc(account.title):'Connect YouTube'}</h2><p>${data.connected?'Uploads go to this channel.':account?'Reconnect to resume uploads.':'Link the channel that should receive your uploads.'}</p></div>
-   ${badge(data.connected?'Connected':'Setup needed',data.connected?'green':'')}</div>
-   ${account?.error?`<p class="editor-error">${esc(account.error)}</p>`:''}
-   <details id="youtube-connection" ${!data.connected?'open':''}><summary>${data.connected?'Connection settings':'Set up Google sign-in'}</summary>
+ return `<section class="youtube-panel" aria-labelledby="youtube-channel-title">
+   <h2 id="youtube-channel-title">Account setup</h2>
+   ${account?.error&&!data.connected?`<p class="editor-error">${esc(account.error)}</p>`:''}
+   ${data.client_id?`<div class="inline-actions"><button type="button" class="button" data-yt-control="reconnect">${data.connected||account?.error?'Reconnect Google':'Sign in with Google'}</button>
+     ${data.connected?`<button class="text-button" type="button" data-yt-control="disconnect">Disconnect</button>`:''}</div>`:''}
+   <details id="youtube-connection" ${data.client_id?'':'open'}><summary>Google app credentials</summary>
+    <details class="connection-help"><summary>How to set up Google Cloud</summary>
     <ol class="youtube-steps">
      <li>In <a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com" target="_blank" rel="noopener noreferrer">Google Cloud</a>, select or create a project and enable <strong>YouTube Data API v3</strong>.</li>
      <li>Set up the <a href="https://console.cloud.google.com/auth/overview" target="_blank" rel="noopener noreferrer">Google Auth Platform</a>. If the app is in Testing, add your Google account under <strong>Audience → Test users</strong>.</li>
      <li>Under <strong>Clients</strong>, create a <strong>Web application</strong> and add this authorized redirect URI.</li>
     </ol>
+    </details>
     <label class="field">Authorized redirect URI<input id="youtube-callback" value="${esc(data.callback)}" readonly></label>
     <button type="button" class="button small" data-yt-control="copy">Copy redirect URI</button>
     <form id="youtube-credentials">
      <label class="field">Client ID<input name="client_id" value="${esc(data.client_id)}" required maxlength="300" autocomplete="off" placeholder="….apps.googleusercontent.com"></label>
      <label class="field">Client secret<input name="client_secret" type="password" maxlength="1000" autocomplete="new-password" ${data.client_id?'':'required'} placeholder="${data.client_id?'Leave blank to keep the saved secret':'Paste the secret from Google Cloud'}"></label>
      <div class="inline-actions"><button class="primary" type="submit">${data.connected?'Reconnect Google':'Save & connect Google'} ${icon('arrow')}</button>
-     ${data.connected?`<button class="text-button" type="button" data-yt-control="disconnect">Disconnect</button>`:''}</div>
+     </div>
     </form>
    </details>
   </section>`;
@@ -177,22 +235,30 @@ function youtubePreferences(data){
   <button class="primary" type="submit">Save preferences</button>
  </form></details></section>`;
 }
-function youtubeQueueRow(job){
- const when=job.uploaded_at||job.scheduled_at;
- const visibility=job.actual_visibility||job.visibility;
- const status=job.status==='queued'&&!job.scheduled_at?'Awaiting a slot':job.manual&&job.status==='queued'?'Upload requested':youtubeStates[job.status];
- const percent=job.total_bytes?Math.round(100*job.uploaded_bytes/job.total_bytes):0;
- return `<article class="youtube-row">
-  <div class="youtube-format">${icon(job.kind==='short'?'play':'film')}<span>${youtubeKind(job.kind)}</span></div>
-  <div class="youtube-row-title"><h3>${esc(job.title)}</h3><p title="${esc(job.source_name)}">${esc(job.source_name)}${job.duration?` · ${Math.floor(job.duration/60)}:${String(Math.floor(job.duration)%60).padStart(2,'0')}`:''}</p>${job.status==='uploading'&&job.total_bytes?`<progress max="100" value="${percent}" aria-label="Upload progress"></progress>`:''}</div>
-  <div class="youtube-row-time">${when?`<strong>${day(when)}</strong><span>${clock(when)}${job.pinned?' · Pinned':''}</span>`:'<span>Unscheduled</span>'}</div>
-  <div class="youtube-row-state">${badge(status,job.status==='uploaded'?'green':job.error?'rust':'')}<span>${esc(visibility)}</span></div>
-  <button type="button" class="button small" data-youtube-job="${job.id}" aria-label="Review ${esc(job.title)}">${job.status==='uploaded'?'Details':'Review'}</button>
+function channelPostRow({name,caption='',clipId=null,format,when,status,tone='',detail='',progress=null,actions}){
+ return `<article class="channel-post">
+  ${clipId?`<img src="/api/preview/${esc(clipId)}" alt="" loading="lazy">`:`<span class="channel-post-placeholder">${icon('film')}</span>`}
+  <div class="channel-post-copy"><h3 title="${esc(name)}">${esc(agendaTitle(name))}</h3>
+   <p><span>${format}</span>${caption?` · ${esc(caption)}`:''}</p>
+   ${progress===null?'':`<progress max="100" value="${progress}" aria-label="Upload progress"></progress>`}</div>
+  <div class="channel-post-time">${when?`<strong>${day(when)}</strong><span>${clock(when)}</span>`:'<span>Unscheduled</span>'}</div>
+  <div class="channel-post-state">${badge(status,tone)}${detail?`<span>${esc(detail)}</span>`:''}</div>
+  <div class="channel-post-actions">${actions||''}</div>
  </article>`;
 }
+function youtubeQueueRow(job){
+ const when=job.uploaded_at||job.scheduled_at;
+ const status=job.status==='queued'&&!job.scheduled_at?'Awaiting a slot':job.manual&&job.status==='queued'?'Upload requested':youtubeStates[job.status];
+ return channelPostRow({
+  name:job.title,caption:job.source_name,clipId:job.kind==='short'?job.source_key:null,format:youtubeKind(job.kind),when,status,
+  tone:job.status==='uploaded'?'green':job.error?'rust':'',detail:job.actual_visibility||job.visibility,
+  progress:job.status==='uploading'&&job.total_bytes?Math.round(100*job.uploaded_bytes/job.total_bytes):null,
+  actions:`<button type="button" class="button small" data-youtube-job="${job.id}" aria-label="Review ${esc(job.title)}">${job.status==='uploaded'?'Details':'Review'}</button>`,
+ });
+}
 function youtubeWorkspace(data){
- const controls=`<a class="button" href="#queue">Shared schedule</a><button class="button" type="button" data-yt-control="build-shorts">${icon('film')}Build Short drafts</button><button class="button" type="button" data-yt-control="scan">${icon('refresh')}Scan sets</button><button class="primary" type="button" data-yt-control="upload">${icon('plus')}Add full set</button>`;
- const tabs=[['queue','All'],['drafts','Review'],['scheduled','Scheduled'],['uploaded','Uploaded'],['skipped','Skipped']];
+ const controls=`<button class="button" type="button" data-yt-control="build-shorts">Build Short drafts</button><button class="primary" type="button" data-yt-control="upload">${icon('plus')}Add full set</button>`;
+ const tabs=[['queue','Queue'],['drafts','Review'],['scheduled','Scheduled'],['uploaded','History'],['skipped','Skipped']];
  const emptyCopy={
   queue:['No uploads in the queue','Add a finished set or open a square or vertical clip in the Footage library to create a Short.'],
   drafts:['Nothing to review','New drafts and uploads that need attention will appear here.'],
@@ -200,23 +266,13 @@ function youtubeWorkspace(data){
   uploaded:['No uploads yet','Finished uploads will appear here with their visibility and a link to YouTube Studio.'],
   skipped:['No skipped uploads','You can restore skipped drafts when you’re ready.'],
  }[youtubeView];
- return header('YouTube','Review and schedule Shorts and full sets.',controls)+`
-  <div class="youtube-status-strip"><div><span class="worker-indicator ${data.connected&&!data.preferences.paused?'online':''}"></span><div>
-    <strong>${data.preferences.paused?'Automatic uploads paused':data.connected?'Automatic uploads enabled':'Waiting for channel connection'}</strong>
-    <p>${data.preferences.auto_approve?'New automatic drafts are scheduled.':'Review new drafts before scheduling.'} ${data.queue_count} in queue.</p>
-  </div></div><button type="button" class="button small" data-yt-control="${data.connected?'pause':'setup'}">${!data.connected?'Connect channel':data.preferences.paused?'Resume automatic uploads':'Pause automatic uploads'}</button></div>
-  <div class="youtube-layout">
-   <section class="youtube-queue" aria-labelledby="youtube-queue-title"><div class="section-head"><h2 id="youtube-queue-title">Upload queue</h2>
-    <div class="tabs" role="group" aria-label="YouTube queue view">${tabs.map(([key,text])=>`<button type="button" class="tab ${youtubeView===key?'active':''}" data-youtube-view="${key}" aria-pressed="${youtubeView===key}">${text}</button>`).join('')}</div></div>
+ return channelHeader('YouTube','youtube',controls)+`
+   <section class="youtube-queue" aria-label="YouTube posts">
+    ${channelQueueHeader('youtube',youtubeView,tabs)}
     ${data.jobs.length?data.jobs.map(youtubeQueueRow).join(''):empty(emptyCopy[0],emptyCopy[1],youtubeView==='queue'?'<a class="button" href="#library">Open footage library</a>':'','film')}
     ${youtubeOffset||data.more?`<div class="pager"><button class="button small" data-yt-control="previous" ${youtubeOffset?'':'disabled'}>Previous</button><span>${youtubeOffset+1}–${youtubeOffset+data.jobs.length}</span><button class="button small" data-yt-control="next" ${data.more?'':'disabled'}>Next</button></div>`:''}
    </section>
-   <aside aria-label="YouTube setup">
-    ${youtubeSetup(data)}
-    <section class="youtube-panel youtube-folder"><h2>Watched set folder</h2><p>Drop a finished 20–30 minute video here. Reelflow waits for the copy to finish and adds it to the queue.</p><code>${esc(data.folder)}</code><p class="help">For large files, use this folder or open Reelflow directly on your network. Your tunnel may limit browser uploads.</p></section>
-    ${youtubePreferences(data)}
-   </aside>
-  </div>`;
+`;
 }
 function youtubeEditForm(job){
  const timezone=Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -295,7 +351,7 @@ async function openYoutubeJob(id){
 }
 function bindYoutube(){
  const prefs=$('#youtube-preferences-form');
- prefs.addEventListener('submit',async e=>{
+ prefs?.addEventListener('submit',async e=>{
   e.preventDefault();
   const elements=e.currentTarget.elements;
   await busy(e.submitter,async()=>{
@@ -305,10 +361,10 @@ function bindYoutube(){
     if(el)values[key]=typeof values[key]==='boolean'?el.checked:typeof values[key]==='number'?Number(el.value):el.value;
    });
    await api('/api/youtube/preferences','PUT',values);
-   await render();$('#youtube-preferences').open=true;toast('YouTube preferences saved.');
+   await refresh();const settings=$('#youtube-preferences');if(settings)settings.open=true;toast('YouTube preferences saved.');
   });
  });
- $('#youtube-credentials').addEventListener('submit',async e=>{
+ $('#youtube-credentials')?.addEventListener('submit',async e=>{
   e.preventDefault();
   const el=e.currentTarget.elements;
   await busy(e.submitter,async()=>{
@@ -332,7 +388,7 @@ function bindYoutube(){
   }
   case 'disconnect':
    if(!window.confirm('Disconnect the channel and pause automatic YouTube uploads?'))return;
-   await api('/api/youtube/disconnect','POST');await render();toast('YouTube disconnected.');break;
+   await api('/api/youtube/disconnect','POST');await refresh();toast('YouTube disconnected.');break;
   case 'upload': chooseUpload('youtube');break;
   case 'build-shorts': {
    const result=await api('/api/youtube/build-shorts','POST');
@@ -340,15 +396,15 @@ function bindYoutube(){
    toast(result.created?`${result.created} Short draft${result.created===1?'':'s'} added for review.`:'No new eligible Shorts. Footage must be ready, square or vertical, and at most 3 minutes.');break;
   }
   case 'scan': toast((await api('/api/youtube/scan','POST')).message);break;
-  case 'setup':
-   $('#youtube-connection').open=true;
-   $('#youtube-connection summary').focus();
-   break;
+  case 'reconnect': {
+   const connection=await api('/api/youtube/connect','POST');
+   window.location.assign(connection.url);break;
+  }
   case 'pause': {
    const paused=!youtubeData.preferences.paused;
    if(!paused&&!window.confirm('Resume scheduled YouTube uploads with their saved visibility?'))return;
    await api('/api/youtube/preferences','PUT',{...youtubeData.preferences,paused});
-   await render();break;
+   await refresh();break;
   }
   case 'next': youtubeOffset+=50;await render();break;
   case 'previous': youtubeOffset=Math.max(0,youtubeOffset-50);await render();break;
@@ -358,7 +414,91 @@ function bindYoutube(){
  if(error){history.replaceState(null,'',location.pathname+'#youtube');toast(error,true);}
 }
 
-function scheduleControls(){const s={...state.settings,...scheduleDraft};return `<form id="schedule-form" class="schedule-controls"><label>Preview days<input name="preview_days" type="number" min="1" max="90" required value="${s.preview_days}"></label><label>Trial Reels / day<input name="trials_per_day" type="number" min="0" max="10" required value="${s.trials_per_day}"></label><label>Grid Reels / day<input name="main_per_day" type="number" min="0" max="10" required value="${s.main_per_day}"></label><button class="primary" type="submit">${icon('clock')}Save & build schedule</button><a href="#settings" class="text-button">Timing & caption options</a><p>Set either daily count to 0 to stop that destination. Building the schedule does not resume publishing.${state.settings.trials_enabled?'':' Trial publishing is also switched off in Settings.'}</p></form>`;}
+const channelNames={instagram:'Instagram',youtube:'YouTube',tiktok:'TikTok'};
+const channelLinks={instagram:'#connections',youtube:'#connect-youtube',tiktok:'#connect-tiktok'};
+const channelStates={connected:'Connected',paused:'Paused',disconnected:'Sign-in needed',reconnect:'Reconnect required'};
+function channelStatus(id){
+ return state.channels?.[id]||{name:'',state:'disconnected'};
+}
+function channelQueueHeader(id,view,tabs){
+ return `<div class="section-head channel-queue-head"><div class="tabs" role="group" aria-label="${channelNames[id]} post view">${tabs.map(([key,label])=>`<button type="button" class="tab ${view===key?'active':''}" data-${id}-view="${key}" aria-pressed="${view===key}">${label}</button>`).join('')}</div></div>`;
+}
+function channelHeader(title,id,actions){
+ const {name,state:status}=channelStatus(id);
+ return header(title,'',actions)+`<div class="channel-status-line"><strong>${esc(name||title)}</strong>
+  ${badge(channelStates[status],status==='connected'?'green':status==='reconnect'?'rust':'')}
+  <a class="text-button" href="${channelLinks[id]}">${status==='reconnect'?'Reconnect':status==='disconnected'?'Connect':'Settings'}</a></div>`;
+}
+function connectionNotices(){
+ const issues=Object.keys(channelNames).filter(id=>['disconnected','reconnect'].includes(channelStatus(id).state));
+ if(state.demo||!issues.length)return '';
+ return `<aside class="schedule-connection-notices" aria-label="Channel connections"><strong>Sign-in needed</strong><div class="inline-actions">${issues.map(id=>`<a href="${channelLinks[id]}">${channelStatus(id).state==='reconnect'?'Reconnect':'Connect'} ${channelNames[id]}</a>`).join('')}</div></aside>`;
+}
+function scheduleControls(){
+ const s={...state.settings,...scheduleDraft};
+ return `<form id="schedule-form" class="schedule-controls"><label>Preview days<input name="preview_days" type="number" min="1" max="90" required value="${s.preview_days}"></label><label>Trials per day<input name="trials_per_day" type="number" min="0" max="10" required value="${s.trials_per_day}"></label><label>Grid Reels per day<input name="main_per_day" type="number" min="0" max="10" required value="${s.main_per_day}"></label><button class="primary" type="submit">Save & build</button><a href="#settings" class="button">Posting rules</a><p>Use 0 to turn off a lane. Saving keeps your publishing controls as they are.</p></form>`;
+}
+function scheduleWorkspace(data){
+ const arranging=queueView==='arrange';
+ const platforms=[['all','All platforms'],['instagram','Instagram'],['youtube','YouTube'],['tiktok','TikTok']];
+ const choices=platforms.filter(([id])=>id==='all'||id==='instagram'||data[id].connected||data.totals[id]);
+ if(!choices.some(([id])=>id===scheduleFilter))scheduleFilter='all';
+ const total=Object.values(data.totals).reduce((sum,n)=>sum+n,0);
+ const holds=data.unscheduled?'<button class="text-button" type="button" data-open-held>On hold &amp; unscheduled</button>':'';
+ return header('Schedule','',uploadButton)+connectionNotices()+`
+ <div class="schedule-toolbar">
+  <p class="schedule-count"><strong>${total} planned</strong> <span>· ${data.days.length} days · ${esc(data.timezone)}</span></p>
+  <div class="inline-actions">
+   ${!arranging?`<label class="schedule-filter">Platform <select id="schedule-filter">${choices.map(([id,label])=>`<option value="${id}" ${scheduleFilter===id?'selected':''}>${label}</option>`).join('')}</select></label>`:''}
+   <button class="button" type="button" data-queue-view="${arranging?'agenda':'arrange'}">${arranging?'Done arranging':icon('edit')+'Arrange posts'}</button>
+  </div>
+ </div>
+ ${data.overdue||data.unscheduled?`<div class="schedule-issues">${data.overdue?`<a href="#instagram" data-open-review>${data.overdue} overdue</a>`:''}${holds}</div>`:''}
+ <details class="schedule-rules" ${scheduleDraft?'open':''}><summary>Schedule settings</summary>${scheduleControls()}</details>
+ ${arranging?`<div class="schedule-arrange"><section>${scheduleView(data)}</section><aside aria-label="Footage and held posts">${scheduleTray()}</aside></div>`:scheduleAgenda(data)}`;
+}
+function agendaGroups(entry,platform){
+ const groups=new Map();
+ for(const lane of ['main','trial','youtube','tiktok']){
+  if(platform!=='all'&&platform!==(lane==='main'||lane==='trial'?'instagram':lane))continue;
+  for(const job of entry[lane]){
+   const at=job.at||job.published_at||job.scheduled_at;
+   const clip=job.clip_id||(lane==='youtube'&&job.kind==='short'?job.source_key:null);
+   const parent=job.mirror_of&&groups.get('main:'+job.mirror_of);
+   const item={lane,job,at};
+   if(parent&&Math.abs(parent.at-at)<300)parent.items.push(item);
+   else groups.set(lane+':'+job.id,{at,clip,title:job.name||job.title,items:[item]});
+  }
+ }
+ return [...groups.values()].sort((a,b)=>a.at-b.at);
+}
+function agendaDestination({lane,job}){
+ const label={main:'Grid Reel',trial:'Trial Reel',youtube:job.kind==='set'?'YouTube set':'YouTube Short',tiktok:'TikTok'}[lane];
+ const posted=['published','uploaded'].includes(job.status);
+ const attention=job.error||['failed','uncertain'].includes(job.status);
+ const review=!job.approved&&lane!=='youtube'&&!posted&&job.status!=='processing';
+ const status=attention?'Needs attention':review?'Review':posted?'Published':['uploading','processing','publishing'].includes(job.status)?'Sending':postingNow(job)||job.manual?'Requested':'';
+ const name=status?label+' · '+status:label;
+ const cls='agenda-destination'+(attention?' attention':'');
+ const action=lane==='youtube'?'data-schedule-youtube':lane==='tiktok'?'data-tiktok-review':'data-job';
+ if(lane==='tiktok'&&posted)return job.post_url?`<a class="${cls}" href="${safeLink(job.post_url)}" target="_blank" rel="noopener noreferrer">${name}</a>`:`<span class="${cls}">${name}</span>`;
+ if(lane==='tiktok'&&job.status==='processing')return `<span class="${cls}">${name}</span>`;
+ return `<button class="${cls}" type="button" ${action}="${job.id}">${name}</button>`;
+}
+function agendaTitle(title){
+ return title.replace(/\.[a-z\d]{2,5}$/i,'').replace(/_/g,' ');
+}
+function scheduleAgenda(data){
+ return `<div class="agenda" aria-label="Upcoming schedule">${data.days.map(entry=>{
+  const groups=agendaGroups(entry,scheduleFilter);
+  return `<section class="agenda-day"><header class="agenda-heading"><h2>${entry.number===1?'Today':entry.number===2?'Tomorrow':day(entry.timestamp)}</h2>${entry.number<3?`<span>${day(entry.timestamp)}</span>`:''}</header>
+   ${groups.length?`<ol class="agenda-list">${groups.map(group=>`<li class="agenda-row">
+    <time datetime="${new Date(group.at*1000).toISOString()}">${clock(group.at)}</time>
+    ${group.clip?`<img src="/api/preview/${esc(group.clip)}" alt="" loading="lazy">`:`<span class="agenda-placeholder">${icon('film')}</span>`}
+    <div class="agenda-copy"><h3 title="${esc(group.title)}">${esc(agendaTitle(group.title))}</h3><div class="agenda-destinations">${group.items.map(agendaDestination).join('')}</div></div>
+   </li>`).join('')}</ol>`:'<p class="agenda-empty">Nothing scheduled</p>'}</section>`;
+ }).join('')}</div>`;
+}
 function schedulePost(j){const off=j.lane==='main'?!state.settings.main_per_day:!state.settings.trials_enabled||!state.settings.trials_per_day;const status=j.status==='published'?'Published':postingNow(j)?'Post now requested':off?'Destination switched off':!j.approved?'Needs approval':({queued:'Ready',retry:'Retry pending',processing:'Preparing to publish',publishing:'Publishing',uncertain:'Check Instagram',failed:'Needs attention'}[j.status]||j.status);const movable=['queued','retry','failed'].includes(j.status)&&!postingNow(j);return `<button type="button" class="schedule-post${movable?' draggable':''}" data-job="${j.id}" data-at="${j.published_at||j.scheduled_at}" ${movable?`data-drag-kind="job" data-drag-id="${j.id}"`:''} aria-label="Review ${esc(j.name)}, ${j.lane==='main'?'grid':'Trial'} Reel at ${clock(j.published_at||j.scheduled_at)}"><time>${clock(j.published_at||j.scheduled_at)}</time><img src="/api/preview/${j.clip_id}" alt="" loading="lazy"><span class="schedule-post-copy"><strong>${esc(j.name)}</strong><span class="schedule-caption">${esc(j.caption)}</span><span class="schedule-status ${j.error||!j.approved?'attention':''}">${esc(status)}${j.forced?' · Placed by you':j.pinned?' · Time pinned':''}</span>${KIND_SHORT[j.kind]||(j.post_on&&!j.pinned)?`<span class="clip-flags">${KIND_SHORT[j.kind]?`<span class="flag kind">${esc(KIND_SHORT[j.kind])}</span>`:''}${j.post_on&&!j.pinned?'<span class="flag dated">Dated</span>':''}</span>`:''}</span>${icon('edit')}</button>`;}
 const LANE_INFO={trial:['Non-followers first','Trial'],main:['Profile grid + feed','grid'],youtube:['YouTube Shorts','YouTube'],tiktok:['TikTok','TikTok']};
 function tiktokPost(t){
@@ -369,7 +509,7 @@ function tiktokPost(t){
 function youtubePost(y){
  const movable=['queued','failed'].includes(y.status);
  const status=y.status==='uploaded'?'On YouTube':y.status==='uploading'?'Uploading':y.status==='failed'?'Needs attention':'Ready';
- return `<a class="schedule-post youtube-post${movable?' draggable':''}" href="#youtube" data-at="${y.at}" ${movable?`data-drag-kind="youtube" data-drag-id="${y.id}"`:''}><time>${clock(y.at)}</time>${y.kind==='short'?`<img src="/api/preview/${esc(y.source_key)}" alt="" loading="lazy">`:`<span class="set-thumb">${icon('play')}</span>`}<span class="schedule-post-copy"><strong>${esc(y.title)}</strong><span class="schedule-status ${y.error?'attention':''}">${esc(status)}${y.mirror_of?' · Follows its grid Reel':y.forced?' · Placed by you':''}</span></span>${icon('external')}</a>`;
+ return `<a class="schedule-post youtube-post${movable?' draggable':''}" href="#youtube" data-schedule-youtube="${y.id}" data-at="${y.at}" ${movable?`data-drag-kind="youtube" data-drag-id="${y.id}"`:''}><time>${clock(y.at)}</time>${y.kind==='short'?`<img src="/api/preview/${esc(y.source_key)}" alt="" loading="lazy">`:`<span class="set-thumb">${icon('play')}</span>`}<span class="schedule-post-copy"><strong>${esc(y.title)}</strong><span class="schedule-status ${y.error?'attention':''}">${esc(status)}${y.mirror_of?' · Follows its grid Reel':y.forced?' · Placed by you':''}</span></span>${icon('external')}</a>`;
 }
 function scheduleView(data){
  const lanes=['trial','main',...(data.youtube?.connected?['youtube']:[]),...(data.tiktok?.connected?['tiktok']:[])];
@@ -618,7 +758,13 @@ function bindCaptionTools(){
 }
 function safeLink(url){try{const u=new URL(url);return ['https:','http:'].includes(u.protocol)?esc(u.href):'#';}catch{return '#';}}
 function postingNow(j){return j.post_now_at&&['queued','retry','processing','publishing'].includes(j.status);}
-function jobRow(j){return `<article class="queue-row"><img class="thumb" src="/api/preview/${j.clip_id}" alt="" loading="lazy"><div class="row-info"><h3>${esc(j.name)}</h3><p>${esc(j.caption)}</p><div class="row-meta">${laneTag(j.lane)}${KIND_SHORT[j.kind]?`<span class="flag kind">${esc(KIND_SHORT[j.kind])}</span>`:''}${j.post_on&&!j.pinned?'<span class="flag dated">Dated</span>':''}<span>${j.status==='published'?'Published':j.status==='rejected'?'Rejected':postingNow(j)?'Post now requested':j.disabled?'Clip excluded':!j.approved?'Awaiting approval':j.status==='queued'?'Ready to post':esc(j.status)}</span>${j.pinned?'<span>Time pinned</span>':''}${j.error?badge('Needs attention','rust'):''}</div></div><div class="post-time"><strong>${clock(j.published_at||j.scheduled_at)}</strong><span>${j.scheduled_at||j.published_at?day(j.published_at||j.scheduled_at):'Awaiting a slot'}</span></div><button class="icon-button" data-job="${j.id}" aria-label="Review post ${j.id}">${icon(j.status==='published'?'external':'edit')}</button></article>`;}
+function jobRow(j){
+ const status=j.status==='published'?'Published':j.status==='rejected'?'Rejected':postingNow(j)?'Post now requested':j.disabled?'Clip excluded':
+  j.error?'Needs attention':!j.approved?'Needs review':j.status==='queued'?(j.scheduled_at?'Scheduled':'Unscheduled'):j.status;
+ return channelPostRow({name:j.name,caption:j.caption,clipId:j.clip_id,format:laneTag(j.lane),
+  when:j.published_at||j.scheduled_at,status,tone:j.error?'rust':j.status==='published'?'green':'',detail:j.pinned?'Time pinned':'',
+  actions:`<button class="button small" data-job="${j.id}" aria-label="Review ${esc(j.name)}">${j.status==='published'?'Details':'Review'}</button>`});
+}
 function setupStages(){return `<div class="setup-stage"><span class="stage-circle ${state.account?'done':''}">${state.account?icon('check'):'1'}</span><div><h3>Connect your Instagram</h3><p>Bring your account, previous captions and audience insights.</p></div><a href="#settings" class="button small">${state.account?'Connected':'Connect account'} ${icon('arrow')}</a></div><div class="setup-stage"><span class="stage-circle ${state.ai_configured?'done':''}">${state.ai_configured?icon('check'):'2'}</span><div><h3>Give the desk a voice</h3><p>Sign in with OpenRouter or connect an AI provider for short, footage-aware captions.</p></div><a href="#settings" class="button small">${state.ai_configured?'Configure model':'Set up captions'} ${icon('arrow')}</a></div><div class="setup-stage"><span class="stage-circle">3</span><div><h3>Add your source material</h3><p>Clips become regular and Trial Reels, mixed into a flexible running order.</p></div><button class="button small" data-action="upload">Add footage ${icon('arrow')}</button></div>`;}
 function field(name,title,type='text',help='',attrs=''){const val=state.settings[name];return `<label>${title}<input name="${name}" type="${type}" value="${esc(val)}" ${attrs}>${help?`<span>${help}</span>`:''}</label>`;}
 function toggle(name,title,help=''){return `<label class="toggle"><div>${title}${help?`<span>${help}</span>`:''}</div><input type="checkbox" name="${name}" ${state.settings[name]?'checked':''}></label>`;}
@@ -757,28 +903,39 @@ function bindCollaborators(){
  });
 }
 function tiktokWorkspace(data){
- const tabs=[['queue','All'],['review','Review'],['posted','Posted'],['skipped','Skipped']];
- return header('TikTok','Review and schedule clips from the same footage library.',`<a class="button" href="#queue">Shared schedule</a><a class="button" href="#library">${icon('film')}Choose footage</a>`)+`
- <div class="tiktok-layout"><section class="youtube-queue"><div class="section-head"><h2>Publishing queue</h2><div class="tabs" role="group" aria-label="TikTok queue view">${tabs.map(([key,label])=>`<button type="button" class="tab ${tiktokView===key?'active':''}" data-tiktok-view="${key}" aria-pressed="${tiktokView===key}">${label}</button>`).join('')}</div></div>
- ${data.jobs.length?data.jobs.map(j=>`<article class="youtube-row"><div class="youtube-format">${icon('play')}<span>TikTok</span></div><div class="youtube-row-title"><h3>${esc(j.name)}</h3><p>${esc(j.caption)}</p></div><div class="youtube-row-time">${j.scheduled_at?`<strong>${day(j.scheduled_at)}</strong><span>${clock(j.scheduled_at)}</span>`:'<span>Awaiting schedule</span>'}</div><div class="youtube-row-state">${badge(j.status==='published'?'Posted':j.status==='processing'?'Publishing':j.approved?'Approved':'Needs review',j.error?'rust':'')} ${j.error?`<span>${esc(j.error)}</span>`:''}</div>${j.status==='published'&&j.post_url?`<a class="button small" href="${safeLink(j.post_url)}" target="_blank" rel="noopener noreferrer">Open</a>`:!j.approved?`<button type="button" class="button small" data-tiktok-review="${j.id}">Review</button>`:''}${j.status==='queued'?`<button type="button" class="button small" data-route="now" data-clip="${j.clip_id}" data-platform="tiktok">Post now…</button>`:''}</article>`).join(''):`${empty(tiktokView==='review'?'Nothing to review':'No TikTok posts yet','Choose footage from the library. Grid Reels can mirror here automatically.',`<a class="button" href="#library">Open footage library</a>`,'play')}`}
+ const tabs=[['queue','Queue'],['review','Review'],['scheduled','Scheduled'],['posted','History']];
+ return channelHeader('TikTok','tiktok','<a class="primary" href="#library">Choose footage</a>')+`
+ <section class="youtube-queue" aria-label="TikTok posts">
+ ${channelQueueHeader('tiktok',tiktokView,tabs)}
+ ${data.jobs.length?data.jobs.map(job=>{
+  const status=job.status==='published'?'Published':job.status==='processing'?'Sending':job.error?'Needs attention':
+   !job.approved?'Needs review':job.scheduled_at?'Scheduled':'Unscheduled';
+  const review=['draft','queued','failed'].includes(job.status);
+  const details=job.status==='published'&&job.post_url?`<a class="button small" href="${safeLink(job.post_url)}" target="_blank" rel="noopener noreferrer">Open</a>`:'';
+  return channelPostRow({name:job.name,caption:job.caption,clipId:job.clip_id,format:'Video',
+   when:job.published_at||job.scheduled_at,status,tone:job.error?'rust':job.status==='published'?'green':'',
+   actions:details+(review?`<button type="button" class="button small" data-tiktok-review="${job.id}">Review</button>`:'')+
+    (job.status==='queued'?`<button type="button" class="text-button" data-route="now" data-clip="${job.clip_id}" data-platform="tiktok">Post now…</button>`:'')});
+ }).join(''):empty(tiktokView==='review'?'Nothing to review':'No TikTok posts here','Choose footage or let grid Reels mirror into this queue.','','play')}
  ${tiktokOffset||data.more?`<div class="pager"><button class="button small" data-tiktok-page="previous" ${tiktokOffset?'':'disabled'}>Previous</button><span>${tiktokOffset+1}–${tiktokOffset+data.jobs.length}</span><button class="button small" data-tiktok-page="next" ${data.more?'':'disabled'}>Next</button></div>`:''}</section>
- <aside><section class="youtube-panel" id="tiktok-settings"><h2>Connection & defaults</h2><p class="help">Loading…</p></section></aside></div>`;
+ `;
 }
 function tiktokSettingsBody(t){
  const p=t.preferences,acct=t.active_account;
  const tog=(name,label,help='')=>`<label class="toggle"><div>${label}${help?`<span>${help}</span>`:''}</div><input type="checkbox" name="${name}" ${p[name]?'checked':''}></label>`;
- return `<h2>TikTok</h2><p>Post to TikTok alongside Instagram. Every grid Reel can go to TikTok at the same time, and TikTok gets its own column in the schedule.</p>
+ return `<h2>Account setup</h2><details class="platform-credentials" ${acct?'':'open'}><summary>Publishing method and credentials</summary>
  <form id="tiktok-backend-form"><label>Publishing connection<select name="backend"><option value="direct" ${p.backend==='direct'?'selected':''}>My TikTok developer app</option><option value="zernio" ${p.backend==='zernio'?'selected':''}>Zernio</option></select></label><button class="button small" type="submit">Use this connection</button></form>
- ${p.backend==='zernio'?`<div class="connection"><div><strong>${t.zernio.key_set?'Zernio key saved securely':'Add a replacement Zernio key'}</strong><p>The key shared in chat should be rotated in Zernio. Save the replacement here.</p></div></div>
+ ${p.backend==='zernio'?`<div class="connection"><div><strong>${t.zernio.key_set?'Zernio key saved':'Add a Zernio key'}</strong><p>The key is stored encrypted.</p></div></div>
  <form id="zernio-key-form"><label>Zernio API key<input name="api_key" type="password" autocomplete="new-password" required></label><button class="button small" type="submit">Save Zernio key</button></form>
  ${t.zernio.key_set?`<form id="zernio-profile-form"><label>Zernio profile <select name="profile_id" id="zernio-profiles" required><option value="">Load profiles to choose</option></select></label><button class="button small" type="button" data-zernio-profiles>Load profiles</button><button class="button small" type="submit">Use selected profile</button><p class="help">A profile is your Zernio workspace. Choose the one that should hold your TikTok connection; it is separate from your TikTok account.</p></form>
- <div class="inline-actions"><a class="button" href="/auth/zernio/start">Connect TikTok through Zernio ${icon('arrow')}</a><button class="button small" type="button" data-zernio-refresh>Refresh accounts</button></div>
- <label>TikTok account<select id="zernio-accounts"><option value="">Refresh accounts to choose</option></select></label><button class="button small" type="button" data-zernio-select>Use selected account</button><p class="help">Selected account: ${esc(t.zernio.selected_id||'None')}</p>`:''}`:`<details class="tiktok-app" ${t.app?'':'open'}><summary>${t.app?'TikTok app saved':'1. Add your TikTok app'}</summary>
+ <div class="inline-actions">${t.zernio.profile_id?`<a class="button" href="/auth/zernio/start">Connect TikTok through Zernio ${icon('arrow')}</a>`:'<span class="help">Choose a profile to connect TikTok.</span>'}<button class="button small" type="button" data-zernio-refresh>Refresh accounts</button></div>
+ <label>TikTok account<select id="zernio-accounts"><option value="">Refresh accounts to choose</option></select></label><button class="button small" type="button" data-zernio-select>Use selected account</button><p class="help">${t.zernio.selected_id?'A TikTok account is selected.':'Choose a connected TikTok account.'}</p>`:''}`:`<details class="tiktok-app" ${t.app?'':'open'}><summary>${t.app?'TikTok app saved':'1. Add your TikTok app'}</summary>
  <form id="tiktok-app-form"><p class="help">Create an app at developers.tiktok.com with <strong>Login Kit</strong> and the <strong>Content Posting API</strong> (Direct Post), scopes <code>user.info.basic</code> and <code>video.publish</code>. Set its redirect URI to <code>${esc(t.redirect_uri)}</code>.</p>
  <div class="form-row"><label>Client key<input name="client_key" autocomplete="off" required></label><label>Client secret<input name="client_secret" type="password" autocomplete="new-password" required></label></div>
  <button class="button small" type="submit">Save TikTok app</button></form></details>
  <div class="connection">${icon('play')}<div><strong>${acct?esc(acct.display_name||'TikTok account'):'No TikTok account connected'}</strong><p>${acct?(acct.error?esc(acct.error):'Connected'):'Connect after saving the app.'}</p></div><div class="inline-actions">${t.app?`<a href="/auth/tiktok/start" class="button">${acct?'Reconnect TikTok':'Connect TikTok'} ${icon('arrow')}</a>`:''}${acct?'<button type="button" class="text-button" data-tiktok-disconnect>Disconnect</button>':''}</div></div>`}
- ${acct?`<form id="tiktok-prefs-form">
+ </details>
+ ${acct?`<form id="tiktok-prefs-form" class="channel-defaults"><h2>Posting defaults</h2>
  ${tog('paused','Pause TikTok posting','Nothing goes to TikTok while paused, except posts you drag in yourself.')}
  ${tog('mirror_grid','Post every grid Reel to TikTok too','At the same time as Instagram, with its caption. Move the Reel and the TikTok post follows.')}
  <label>Add to every TikTok caption<textarea name="caption_suffix" rows="2" maxlength="300" placeholder="Optional, e.g. a link-in-bio line">${esc(p.caption_suffix)}</textarea></label>
@@ -800,6 +957,7 @@ async function openTikTokReview(focusId){
   return;
  }
  const single=focusId?pending.find(p=>p.id===focusId):null;
+ if(focusId&&!single){$('#editor-body').innerHTML='<p class="help">This video is no longer in the review queue.</p>';return;}
  const list=single?[single]:pending.filter(p=>!p.approved);
  if(!list.length){$('#editor-body').innerHTML='<p class="help">Nothing is waiting for TikTok approval.</p>';return;}
  const tooLong=p=>p.duration>info.max_seconds;
@@ -880,7 +1038,41 @@ function reelPresentation(){
  ${settingSelect('export_quality','Export quality',[['standard','Standard'],['detail','Higher detail']],'Higher detail uses more storage and bandwidth. Use Rebuild all videos to apply it to existing exports. Both profiles preserve the source framing.')}
  </section>`;
 }
-function settingsView(){const s=state.settings;return header('Workspace settings','Set it up once. Come back when you want to change the mix.')+`<form id="settings-form"><div class="settings-grid"><div><section class="settings-section"><h2>Instagram</h2><div class="connection">${icon('instagram')}<div><strong>${state.account?'@'+esc(state.account.username):'No account connected'}</strong><p>${state.account?'Connection expires '+day(state.account.expires_at):'Business or Creator account required'}</p>${badge(state.account?'Connected':'Setup needed',state.account?'green':'')}</div><div class="inline-actions"><a href="/auth/instagram/start" class="button">${state.account?'Reconnect Instagram':'Connect Instagram'} ${icon('arrow')}</a>${state.account?'<button type="button" data-action="disconnect" class="text-button">Disconnect</button>':''}</div><p class="help">${state.meta_configured?'Meta app is configured. Login imports your recent posts on the next worker pass.':'Add META_APP_ID and META_APP_SECRET to compose.yaml, set your public HTTPS URL, and restart Docker. The deployment guide covers the exact redirect URL and permissions.'}</p><p class="help">Redirect URL: <code>${esc(state.public_url)}/auth/instagram/callback</code></p></section><section class="settings-section"><h2>Captions & voice</h2><p>The account’s previous posts lead. These notes steer the result for any artist, business or creator.</p>${field('brand_name','Account / brand name') }<label>What is this account about?<textarea name="business_context">${esc(s.business_context)}</textarea></label><label>Voice & factual guardrails<textarea name="voice_notes" maxlength="4000">${esc(s.voice_notes)}</textarea></label><label>Custom caption instructions<textarea name="caption_instructions" maxlength="4000" placeholder="e.g. Write like us: dry humour, lowercase, no emojis. One short sentence. Never say ‘big things coming’.">${esc(s.caption_instructions)}</textarea><span>Sent to the caption model with every new caption and rewrite. Set tone, wording, hashtags or phrases to avoid. Existing captions stay as they are until you choose Rewrite caption. Factual accuracy and the caption format still apply.</span></label>${captionRules(s)}<div class="connection">${icon('spark')}<div><strong>${state.ai_configured?'AI provider connected':'Connect a caption provider'}</strong><p>${esc(state.ai_base)}</p></div></div><div class="inline-actions"><a href="/auth/openrouter/start" class="button">Sign in with OpenRouter ${icon('arrow')}</a><button type="button" class="button" data-action="models">Load model catalog</button></div><label>Model ID<input name="ai_model" list="model-options" value="${esc(s.ai_model)}" placeholder="Choose a model from the live catalog"><datalist id="model-options"></datalist><span>Use a model that accepts images with visual captions enabled. Model names come from the provider; no assumed model alias.</span></label><label>Or paste an API key<input name="ai_key" type="password" autocomplete="new-password" placeholder="${state.ai_configured?'A key is stored securely. Leave blank to keep it.':'OpenRouter or configured provider API key'}"><span>Encrypted on the server. Never returned to your browser.</span></label>${toggle('ai_vision','Use sampled footage frames','Three silent frames go to your selected AI provider. Disable for text and operator notes only.')}<p class="help">OpenRouter sign-in uses your OpenRouter credit. To use another OpenAI-compatible provider, change AI_BASE_URL in compose.yaml. A missing provider or failed caption holds the clip for review.</p></section>${reelPresentation()}${contentMix()}${hashtagLibrary()}${collaboratorSettings()}${multicamSettings()}${publicPagesSettings()}</div><div><section class="settings-section"><h2>The posting rhythm</h2>${field('timezone','Audience timezone','text','Editable until you know where your audience is. Use an IANA name, e.g. Europe/London.')}${toggle('paused','Pause all publishing')}${toggle('dry_run','Dry run','Prepare and review the queue without posting to Instagram.')}${toggle('require_approval','Require approval for new posts','Off means fully automatic. Existing approvals stay as they are.')}${toggle('trials_enabled','Publish Trial Reels','Every clip once. Trials stay Trials; automatic graduation is off.')}<div class="form-row">${field('trials_per_day','Trial Reels per day','number','0 switches Trials off.','min="0" max="10"')}${field('main_per_day','Grid Reels per day','number','0 switches grid posts off.','min="0" max="10"')}</div><div class="form-row">${field('preview_days','Schedule preview (days)','number','','min="1" max="90"')}${field('min_gap_days','Same clip, lane gap (days)','number','','min="0" max="90"')}</div>${field('song_gap_days','Days between clips of the same song','number','Applies to automatic scheduling. Manual slots and specific dates can override it.','min="0" max="30"')}<p class="help">Grid Reels are shared to your profile and feed. Trials reach non-followers first and stay off your grid. Trial eligibility is checked by Instagram when publishing. There is no fallback that silently publishes a Trial to your main feed.</p><h3>Posting times</h3><div class="form-row">${field('posting_start_hour','First posting hour','number','24-hour time, in the audience timezone.','min="0" max="22"')}${field('posting_end_hour','Last posting hour','number','Allow at least 90 minutes between posts to the same destination.','min="1" max="23"')}</div>${toggle('learn_timing','Learn posting times from engagement','Off uses your preferred weekday hour and spreads extra posts across your window.')}<h3>Preferred hour by weekday</h3><div class="week-hours">${['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map((d,i)=>`<label>${d}<input type="number" name="hour_${i}" min="0" max="23" value="${s.schedule_hours[i]}" aria-label="${d} starting hour"></label>`).join('')}</div><p class="help">24-hour format. One grid slot favours this hour, within your posting window; extra posts and Trials spread across that window. When timing learning is on, five mature same-weekday observations unlock timing choices; every fifth date explores another hour.</p></section><section class="settings-section"><h2>Keep the footage going</h2>${toggle('conserve','Automatically conserve footage','Use the lighter rhythm below when stock is low or a footage break would exhaust the library.')}<div class="form-row">${field('conserve_every_days','Conservation: post every N days','number','','min="2" max="14"')}${field('conserve_main_per_day','Grid Reels per active day','number','Never exceeds your normal daily count.','min="1" max="10"')}</div>${field('conserve_trials_per_day','Trial Reels per active day','number','Never exceeds your normal daily count.','min="1" max="10"')}${field('low_watermark','Low-footage threshold (clips)','number','','min="0" max="365"')}${field('drought_until','No new footage until','date','Clear this date when you are filming again. If your conservation pace still cannot cover the gap, you get an alert.')}<div class="form-row">${field('ntfy_url','ntfy server','url')}${field('ntfy_topic','ntfy topic','text','Use a private topic or an authenticated server.')}</div><label>ntfy access token<input name="ntfy_token" type="password" autocomplete="new-password" placeholder="${state.ntfy_token_set?'Token stored. Leave blank to keep it.':'Optional bearer token'}"></label><button type="button" class="button small" data-action="notify">Send a test notification</button><p class="help">Save changes before testing. Low stock alerts are limited to once per day, failures have durable delivery retries, and post problems include a recovery prompt.</p></section></div></div><div class="save-bar"><button class="primary" type="submit">Save settings ${icon('check')}</button><span>Changes apply to the future queue. Pinned times stay in place.</span></div></form>`;}
+let settingsTopic='schedule';
+function settingsView(){
+ const s=state.settings;
+ const topics=[
+  ['schedule','Schedule',`<section class="settings-section"><h2>Posting rules</h2>${field('timezone','Audience timezone','text','Editable until you know where your audience is. Use an IANA name, e.g. Europe/London.')}${toggle('paused','Pause automatic Instagram posting')}${toggle('dry_run','Dry run','Prepare and review the queue without posting to Instagram.')}${toggle('require_approval','Require approval for new posts','Off means fully automatic. Existing approvals stay as they are.')}${toggle('trials_enabled','Publish Trial Reels','Every clip once. Trials stay Trials; automatic graduation is off.')}<div class="form-row">${field('trials_per_day','Trial Reels per day','number','0 switches Trials off.','min="0" max="10"')}${field('main_per_day','Grid Reels per day','number','0 switches grid posts off.','min="0" max="10"')}</div><div class="form-row">${field('preview_days','Schedule preview (days)','number','','min="1" max="90"')}${field('min_gap_days','Same clip, lane gap (days)','number','','min="0" max="90"')}</div>${field('song_gap_days','Days between clips of the same song','number','Applies to automatic scheduling. Manual slots and specific dates can override it.','min="0" max="30"')}<p class="help">Grid Reels are shared to your profile and feed. Trials reach non-followers first and stay off your grid. Trial eligibility is checked by Instagram when publishing. There is no fallback that silently publishes a Trial to your main feed.</p><h3>Posting times</h3><div class="form-row">${field('posting_start_hour','First posting hour','number','24-hour time, in the audience timezone.','min="0" max="22"')}${field('posting_end_hour','Last posting hour','number','Allow at least 90 minutes between posts to the same destination.','min="1" max="23"')}</div>${toggle('learn_timing','Learn posting times from engagement','Off uses your preferred weekday hour and spreads extra posts across your window.')}<h3>Preferred hour by weekday</h3><div class="week-hours">${['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map((d,i)=>`<label>${d}<input type="number" name="hour_${i}" min="0" max="23" value="${s.schedule_hours[i]}" aria-label="${d} starting hour"></label>`).join('')}</div><p class="help">24-hour format. One grid slot favours this hour, within your posting window; extra posts and Trials spread across that window. When timing learning is on, five mature same-weekday observations unlock timing choices; every fifth date explores another hour.</p></section>`],
+  ['captions','Captions',`<section class="settings-section"><h2>Captions & voice</h2><p>The account’s previous posts lead. These notes steer the result for any artist, business or creator.</p>${field('brand_name','Account / brand name') }<label>What is this account about?<textarea name="business_context">${esc(s.business_context)}</textarea></label><label>Voice & factual guardrails<textarea name="voice_notes" maxlength="4000">${esc(s.voice_notes)}</textarea></label><label>Custom caption instructions<textarea name="caption_instructions" maxlength="4000" placeholder="e.g. Write like us: dry humour, lowercase, no emojis. One short sentence. Never say ‘big things coming’.">${esc(s.caption_instructions)}</textarea><span>Sent to the caption model with every new caption and rewrite. Set tone, wording, hashtags or phrases to avoid. Existing captions stay as they are until you choose Rewrite caption. Factual accuracy and the caption format still apply.</span></label>${captionRules(s)}<div class="connection">${icon('spark')}<div><strong>${state.ai_configured?'AI provider connected':'Connect a caption provider'}</strong><p>${esc(state.ai_base)}</p></div></div><div class="inline-actions"><a href="/auth/openrouter/start" class="button">Sign in with OpenRouter ${icon('arrow')}</a><button type="button" class="button" data-action="models">Load model catalog</button></div><label>Model ID<input name="ai_model" list="model-options" value="${esc(s.ai_model)}" placeholder="Choose a model from the live catalog"><datalist id="model-options"></datalist><span>Use a model that accepts images with visual captions enabled. Model names come from the provider; no assumed model alias.</span></label><label>Or paste an API key<input name="ai_key" type="password" autocomplete="new-password" placeholder="${state.ai_configured?'A key is stored securely. Leave blank to keep it.':'OpenRouter or configured provider API key'}"><span>Encrypted on the server. Never returned to your browser.</span></label>${toggle('ai_vision','Use sampled footage frames','Three silent frames go to your selected AI provider. Disable for text and operator notes only.')}<p class="help">OpenRouter sign-in uses your OpenRouter credit. To use another OpenAI-compatible provider, change AI_BASE_URL in compose.yaml. A missing provider or failed caption holds the clip for review.</p></section>${hashtagLibrary()}`],
+  ['instagram','Reels',`${collaboratorSettings()}`],
+  ['footage','Footage',`${reelPresentation()}${contentMix()}${multicamSettings()}`],
+  ['system','System',`<section class="settings-section"><h2>Keep the footage going</h2>${toggle('conserve','Automatically conserve footage','Use the lighter rhythm below when stock is low or a footage break would exhaust the library.')}<div class="form-row">${field('conserve_every_days','Conservation: post every N days','number','','min="2" max="14"')}${field('conserve_main_per_day','Grid Reels per active day','number','Never exceeds your normal daily count.','min="1" max="10"')}</div>${field('conserve_trials_per_day','Trial Reels per active day','number','Never exceeds your normal daily count.','min="1" max="10"')}${field('low_watermark','Low-footage threshold (clips)','number','','min="0" max="365"')}${field('drought_until','No new footage until','date','Clear this date when you are filming again. If your conservation pace still cannot cover the gap, you get an alert.')}<div class="form-row">${field('ntfy_url','ntfy server','url')}${field('ntfy_topic','ntfy topic','text','Use a private topic or an authenticated server.')}</div><label>ntfy access token<input name="ntfy_token" type="password" autocomplete="new-password" placeholder="${state.ntfy_token_set?'Token stored. Leave blank to keep it.':'Optional bearer token'}"></label><button type="button" class="button small" data-action="notify">Send a test notification</button><p class="help">Save changes before testing. Low stock alerts are limited to once per day, failures have durable delivery retries, and post problems include a recovery prompt.</p></section>${publicPagesSettings()}`]
+ ];
+ return header('Settings','')+`<form id="settings-form" class="workspace-settings">
+  <div class="settings-topics" role="group" aria-label="Settings section">${topics.map(([id,label])=>`<button type="button" class="tab" data-settings-topic="${id}" aria-pressed="${settingsTopic===id}">${label}</button>`).join('')}</div>
+  ${topics.map(([id,label,content])=>`<section class="settings-topic" aria-label="${label}" data-topic-panel="${id}" ${settingsTopic===id?'':'hidden'}>${content}</section>`).join('')}
+  <div class="save-bar"><button class="primary" type="submit">Save settings</button></div>
+ </form>`;
+}
+function instagramConnection(){
+ return `<section class="settings-section"><h2>Account setup</h2><div class="inline-actions"><a href="/auth/instagram/start" class="button">${state.account?'Reconnect Instagram':'Connect Instagram'} ${icon('arrow')}</a>${state.account?'<button type="button" data-action="disconnect" class="text-button">Disconnect</button>':''}</div><p class="help">${state.meta_configured?'The Meta app is configured.':'Add META_APP_ID and META_APP_SECRET to compose.yaml, set your public HTTPS URL, and restart Docker. The deployment guide covers the exact redirect URL and permissions.'}</p><p class="help">Redirect URL: <code>${esc(state.public_url)}/auth/instagram/callback</code></p></section>`;
+}
+function connectionWorkspace(page){
+ const id=page==='connect-youtube'?'youtube':page==='connect-tiktok'?'tiktok':'instagram';
+ const panels={
+  instagram:()=>instagramConnection(),
+  youtube:()=>youtubeSetup(youtubeData)+youtubePreferences(youtubeData)+`<section class="youtube-panel youtube-folder"><h2>Watched set folder</h2><code>${esc(youtubeData.folder)}</code><p class="help">Use this folder for large finished sets.</p><div class="inline-actions"><button class="button small" type="button" data-yt-control="scan">Scan sets</button>${youtubeData.connected?`<button type="button" class="button small" data-yt-control="pause">${youtubeData.preferences.paused?'Resume':'Pause'} automatic uploads</button>`:''}</div></section>`,
+  tiktok:()=>'<section id="tiktok-settings" class="settings-section"><p class="help">Loading TikTok settings…</p></section>',
+ };
+ return header('Connections','')+`<div class="connections-list" role="group" aria-label="Channel settings">
+ ${Object.entries(channelNames).map(([key,label])=>{const item=channelStatus(key);return `<a href="${channelLinks[key]}" ${id===key?'aria-current="true"':''}><strong>${label}</strong><span>${esc(item.name||channelStates[item.state])}</span>${item.name?badge(channelStates[item.state],item.state==='connected'?'green':item.state==='reconnect'?'rust':''):''}</a>`;}).join('')}
+ </div><div class="connection-content" aria-label="${channelNames[id]} settings">${panels[id]()}</div>`;
+}
+function openSettingsTopic(id){
+ settingsTopic=id;
+ document.querySelectorAll('[data-settings-topic]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.settingsTopic===id)));
+ document.querySelectorAll('[data-topic-panel]').forEach(section=>section.hidden=section.dataset.topicPanel!==id);
+}
 function bindTray(){
  const tray=$('.schedule-tray');if(!tray)return;
  loadTray();
@@ -899,6 +1091,17 @@ function bindForms(){
  bindTray();
  bindMulticam();
  bindTagLibrary();
+ $('#instagram-lane')?.addEventListener('change',e=>{filter=e.currentTarget.value;offset=0;render();});
+ $('#schedule-filter')?.addEventListener('change',e=>{scheduleFilter=e.currentTarget.value;render();});
+ const libraryTools=$('#library-tools');
+ libraryTools?.addEventListener('toggle',e=>{
+  libraryToolsOpen=e.currentTarget.open;
+  $('.footage-grid')?.classList.toggle('show-selection',libraryToolsOpen);
+ });
+ $('#settings-form')?.addEventListener('invalid',e=>{
+  const panel=e.target.closest('[data-topic-panel]');
+  if(panel?.hidden)openSettingsTopic(panel.dataset.topicPanel);
+ },true);
  $('.sets-panel')?.addEventListener('toggle',e=>{setsOpen=e.currentTarget.open;});
  document.querySelectorAll('[data-set-kind]').forEach(select=>select.addEventListener('change',async()=>{select.disabled=true;try{await api('/api/batches/'+encodeURIComponent(select.dataset.setKind),'PATCH',{kind:select.value});toast(`Set marked as ${KINDS[select.value]}. The queue has been rebuilt.`);await refresh();}catch(e){toast(e.message,true);select.disabled=false;}}));
  document.querySelectorAll('[data-set-mode]').forEach(select=>select.addEventListener('change',async()=>{select.disabled=true;try{await api('/api/batches/'+encodeURIComponent(select.dataset.setMode),'PATCH',{mode:select.value});toast(select.value==='next'?'This set posts next, in order. The queue has been rebuilt.':'This set is mixed into the queue.');await refresh();}catch(e){toast(e.message,true);select.disabled=false;}}));
@@ -999,7 +1202,7 @@ function mcJobs(data){return data.jobs.length?data.jobs.map(mcJob).join(''):'<p 
 function multicamView(data){
  const sources=data.sources||[];
  const choice=(name,options,checked)=>options.map(([v,l,h])=>`<label><input type="radio" name="${name}" value="${v}" ${v===checked?'checked':''}><span><strong>${l}</strong>${h?esc(h):''}</span></label>`).join('');
- return header('Multicam editor','Upload the mix and your camera angles. Reelflow syncs them, cuts on the music, and hands you a full edit plus social clips.')+`<div class="mc-layout">
+ return header('Multicam','Sync camera angles to a mix and create a full set and clips.')+`<div class="mc-layout">
  <form id="mc-form" class="mc-form">
  <section class="mc-step"><h2><span>1</span>The set</h2><label class="field">Name<input name="name" maxlength="80" placeholder="e.g. Mojo’s · 14 Nov" value="${esc(mcData?.draftName||'')}"></label></section>
  <section class="mc-step"><h2><span>2</span>Mix and cameras</h2>
@@ -1305,12 +1508,23 @@ async function openClip(id){let clip=records.find(r=>r.id===id);if(!clip){[clip]
  if(!$('#editor').open)$('#editor').showModal();}
 $('#close-editor').addEventListener('click',()=>{$('#editor video')?.pause();$('#editor').close();});
 $('#editor').addEventListener('close',()=>$('#editor video')?.pause());
-$('#pause-button').addEventListener('click',e=>busy(e.currentTarget,async()=>{await api('/api/settings','PATCH',{values:{paused:!state.settings.paused}});await refresh();toast(state.settings.paused?'Publishing paused.':'Queue resumed'+(state.settings.dry_run?' in dry-run mode.':'.'));}));
+$('#pause-button').addEventListener('click',e=>busy(e.currentTarget,async()=>{await api('/api/settings','PATCH',{values:{paused:!state.settings.paused}});await refresh();toast(state.settings.paused?'Instagram paused.':'Instagram resumed'+(state.settings.dry_run?' in dry-run mode.':'.'));}));
 $('#logout').addEventListener('click',()=>busy($('#logout'),async()=>{if(state.demo){toast('This is a local preview. No account is signed in.');return;}await api('/api/logout','POST');selectedClips.clear();guidanceDraft=null;guidanceOpen=false;batchGuidance='';captionProgress='';state=null;showLogin();}));
 $('#login-form').addEventListener('submit',async e=>{e.preventDefault();const form=e.currentTarget;$('#login-error').textContent='';try{await api('/api/login','POST',{password:form.elements.password.value});form.reset();await start();}catch(err){$('#login-error').textContent=err.message;}});
 window.addEventListener('hashchange',()=>{offset=0;filter='all';if(state)render().catch(e=>toast(e.message,true));});
 document.addEventListener('click',async e=>{
+ if(e.target.closest('[data-open-review]'))instagramView='review';
+ const settingsLink=e.target.closest('[data-settings-link]');
+ if(settingsLink){settingsTopic=settingsLink.dataset.settingsLink;return;}
+ const scheduledVideo=e.target.closest('[data-schedule-youtube]');
+ if(scheduledVideo&&!suppressClick){
+  e.preventDefault();youtubeFocus=Number(scheduledVideo.dataset.scheduleYoutube);
+  youtubeView='queue';youtubeOffset=0;location.hash='youtube';return;
+ }
  const target=e.target.closest('button');if(!target)return;
+ if(target.dataset.instagramView){instagramView=target.dataset.instagramView;offset=0;await render();return;}
+ if(target.dataset.settingsTopic){openSettingsTopic(target.dataset.settingsTopic);return;}
+ if(target.hasAttribute('data-open-held')){trayTab='held';queueView='arrange';await render();$('#tray-search')?.focus();return;}
  if(target.dataset.queueView){queueView=target.dataset.queueView;offset=0;await render();return;}
  if(target.dataset.route){await busy(target,async()=>{
   const id=target.dataset.clip,caption=$('#clip-form textarea[name="caption"]');
@@ -1347,7 +1561,7 @@ document.addEventListener('click',async e=>{
   });
   return;
  }
- if(target.dataset.jobAction){await busy(target,async()=>{await api('/api/jobs/'+target.dataset.id+'/action','POST',{action:target.dataset.jobAction,media_id:$('#resolved-media-id')?.value||''});$('#editor').close();if(target.dataset.jobAction==='confirm_removed'){queueView='list';location.hash='queue';toast('Reel requeued for review. Use Post now when you’re ready.');}else toast('Post state updated.');await refresh();});return;}
+ if(target.dataset.jobAction){await busy(target,async()=>{await api('/api/jobs/'+target.dataset.id+'/action','POST',{action:target.dataset.jobAction,media_id:$('#resolved-media-id')?.value||''});$('#editor').close();if(target.dataset.jobAction==='confirm_removed'){location.hash='instagram';await render();toast('Reel requeued for review. Use Post now when you’re ready.');}else toast('Post state updated.');await refresh();});return;}
  const a=target.dataset.action;if(!a)return;
  if(a==='unblock-trials'){await busy(target,async()=>{const r=await api('/api/trials/unblock','POST');toast(`Trial Reels resumed. ${r.requeued} refused Trial${r.requeued===1?'':'s'} queued again.`);await refresh();});return;}
  if(a==='suggest-tags'){await busy(target,async()=>{const {hashtags}=await api('/api/hashtags/suggest','POST',{count:Number($('#suggest-count')?.value||12)});tagSuggestions=hashtags;renderSuggestions();if(!hashtags.length)$('#tag-suggestions').innerHTML='<p class="help">No new suggestions. Add more context about the account, then try again.</p>';});return;}
@@ -1377,6 +1591,7 @@ document.addEventListener('click',async e=>{
   return;
  }
  if(a==='regenerate-clips'){await regenerateSelected();return;}
+ if(a==='retry-view'){await render();return;}
  if(a==='upload'){chooseUpload();return;}
  if(a==='next'||a==='previous'){offset=Math.max(0,offset+(a==='next'?50:-50));await render();return;}
  await busy(target,async()=>{
@@ -1394,8 +1609,7 @@ icons();start();setInterval(()=>{if(!state||$('#editor').open||dragState)return;
   $('#caption-selection')?.contains(document.activeElement)||document.activeElement?.matches('[data-caption-select]')))return;
  if(currentPage==='youtube'&&($('#content').contains(document.activeElement)||$('#youtube-preferences')?.open||
   (youtubeData?.connected&&$('#youtube-connection')?.open)))return;
- if(currentPage==='tiktok'&&$('#tiktok-settings')?.contains(document.activeElement))return;
- if(['queue','library','activity','youtube','tiktok'].includes(currentPage))refresh().catch(e=>toast(e.message,true));},30000);
+ if(['queue','instagram','library','activity','youtube','tiktok'].includes(currentPage))refresh().catch(e=>toast(e.message,true));},30000);
 
 window.addEventListener('unhandledrejection',event=>{event.preventDefault();toast(event.reason?.message||'The request could not finish. Check the connection and try again.',true);});
 
