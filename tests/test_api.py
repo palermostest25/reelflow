@@ -237,3 +237,23 @@ def test_rewrite_failures_return_readable_json(client,monkeypatch):
     monkeypatch.setattr(ai,'generate',crash)
     r=client.post('/api/clips/'+cid+'/regenerate',headers=h)
     assert r.status_code==500 and 'Retry this clip' in r.json()['detail']
+
+
+def test_job_detail_endpoint_thumbnail_caching_and_state_attention(client):
+    h = auth(client)
+    ready_id = seed(1)[0]
+    need_cap_id = seed(1, status='needs_caption', prefix='needcap')[0]
+    plan()
+    jobs_list = client.get('/api/jobs').json()
+    job_id = jobs_list[0]['id']
+    detail = client.get(f'/api/jobs/{job_id}')
+    assert detail.status_code == 200 and detail.json()['id'] == job_id and detail.json()['clip_id'] == ready_id
+    assert client.get('/api/jobs/999999').status_code == 404
+    thumb = c.DATA / 'thumbs' / f'{ready_id}.jpg'
+    thumb.write_bytes(b'\xff\xd8\xffdemo')
+    r = client.get(f'/api/preview/{ready_id}')
+    assert r.status_code == 200 and 'max-age=86400' in r.headers.get('cache-control', '')
+    st = client.get('/api/state').json()
+    assert st['attention']['needs_caption'] == 1
+    assert 'youtube_paused' in st and 'tiktok_paused' in st
+

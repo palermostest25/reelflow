@@ -82,10 +82,13 @@ def selected():
 def select(account_id):
     if account_id and not OID.fullmatch(account_id):
         raise ZernioError('Choose a TikTok account from the list.')
-    if account_id and not any(a['id'] == account_id and a['active'] for a in accounts()):
+    match = next((a for a in accounts() if a['id'] == account_id and a['active']), None) if account_id else None
+    if account_id and not match:
         raise ZernioError('That TikTok account is not connected to this Zernio key.')
+    label = (('@' + match['username']) if match and match['username'] else (match['display_name'] if match else ''))
     with connect(True) as db:
         db.execute("INSERT OR REPLACE INTO runtime VALUES('zernio_tiktok_account',?)", (account_id,))
+        db.execute("INSERT OR REPLACE INTO runtime VALUES('zernio_tiktok_label',?)", (label,))
         db.execute("UPDATE tiktok_jobs SET approved=0,approved_at=NULL WHERE status IN ('queued','failed','draft')")
     return account_id
 

@@ -30,11 +30,12 @@ def daily_limit(s, lane, interval=1):
     cap = s['main_per_day'] if lane == 'main' else s['trials_per_day']
     return min(cap, s['conserve_main_per_day'] if lane == 'main' else s['conserve_trials_per_day']) if interval > 1 else cap
 
-def hours_for(db, s, day, lane, limit=None):
+def hours_for(db, s, day, lane, limit=None, *, scores=None):
     count = daily_limit(s, lane) if limit is None else limit
     if not count:
         return [], 'This destination is switched off'
-    scores = window_scores(db, ZoneInfo(s['timezone']), lane)
+    if scores is None:
+        scores = window_scores(db, ZoneInfo(s['timezone']), lane)
     start, end = s['posting_start_hour'], s['posting_end_hour']
     baseline = max(start, min(end, int(s['schedule_hours'][day.weekday()])))
     candidates = list(range(start, end+1))
@@ -165,13 +166,16 @@ def in_window(m, day):
     return not ((m['not_before'] and day < m['not_before']) or (m['not_after'] and day > m['not_after']))
 
 def plan(now=None, *, db=None):
+    import json
     now = now or time.time()
     with (connect(True) if db is None else nullcontext(db)) as db:
         s = settings(db)
         tz = ZoneInfo(s['timezone'])
         meta = clip_meta(db)
+        routes = {r['clip_id']: set(json.loads(r['destinations'])) for r in db.execute('SELECT clip_id,destinations FROM clip_routes')}
         for r in db.execute('SELECT id,caption FROM clips WHERE status=\'ready\' AND disabled=0').fetchall():
-            if not route_allows(db, r['id'], 'instagram'):
+            allowed = routes.get(r['id'])
+            if allowed is not None and 'instagram' not in allowed:
                 db.execute("DELETE FROM jobs WHERE clip_id=? AND status IN ('queued','retry','rejected') AND attempts=0 AND container_id IS NULL AND post_now_at IS NULL", (r['id'],))
                 continue
             lanes, _ = mix_for(s, meta[r['id']]['kind'])
@@ -189,12 +193,22 @@ def plan(now=None, *, db=None):
         run_day = datetime.fromtimestamp(now, tz).date()
         seed = run_day.isoformat()
         spacing = {kind:mix_for(s,kind)[1] for kind in c.KINDS}
+        # Track active/published timestamps per (clip_id, lane) in memory instead of querying inside the inner loop.
+        lane_times = {}
+        for r in db.execute("SELECT clip_id,lane,COALESCE(published_at,scheduled_at) AS at FROM jobs WHERE status NOT IN ('rejected','failed')"):
+            lane_times[(r['clip_id'], r['lane'])] = r['at']
         # Recompute all flexible jobs so a new intake batch is mingled, never just appended.
         for lane in ('main', 'trial'):
+            other_lane = 'trial' if lane == 'main' else 'main'
+            other_enabled = daily_limit(s, other_lane)
+            min_gap_sec = s['min_gap_days'] * 86400
+            scores = window_scores(db, tz, lane)
             protected = {j['id'] for j in jobs if j['post_now_at'] or (j['scheduled_at'] and now-1800 <= j['scheduled_at'] <= now+1800)}
             pending = [j for j in jobs if j['lane'] == lane and not j['pinned'] and not j['held'] and j['id'] not in protected]
-            for j in pending:
-                db.execute('UPDATE jobs SET scheduled_at=NULL WHERE id=?',(j['id'],))
+            if pending:
+                db.executemany('UPDATE jobs SET scheduled_at=NULL WHERE id=?', [(j['id'],) for j in pending])
+                for j in pending:
+                    lane_times[(j['clip_id'], lane)] = None
             # Dated clips take their day first; everything else fills in around them.
             dated = [j for j in pending if meta[j['clip_id']]['post_on'] and lane in mix_for(s,meta[j['clip_id']]['kind'])[0]]
             dated_ids = {j['id'] for j in dated}
@@ -204,14 +218,14 @@ def plan(now=None, *, db=None):
             song_gap = s['song_gap_days']
             def remember_song(clip_id, at):
                 if song_gap and at is not None and clip_id in meta:
-                    day = datetime.fromtimestamp(at, tz).date()
-                    song_days.setdefault(meta[clip_id]['song'], set()).add(day)
+                    d = datetime.fromtimestamp(at, tz).date()
+                    song_days.setdefault(meta[clip_id]['song'], set()).add(d)
             by_day = {}
             for j in sorted(dated,key=lambda j:(meta[j['clip_id']]['post_at'] or '99',meta[j['clip_id']]['name'])):
                 by_day.setdefault(meta[j['clip_id']]['post_on'],[]).append(j)
             for when,group in by_day.items():
                 day = datetime.combine(when, datetime.min.time(), tz)
-                slots = hours_for(db, s, day, lane, max(len(group), daily_limit(s, lane) or 1))[0] or [s['schedule_hours'][when.weekday()]]
+                slots = hours_for(db, s, day, lane, max(len(group), daily_limit(s, lane) or 1), scores=scores)[0] or [s['schedule_hours'][when.weekday()]]
                 free = iter(sorted(slots))
                 for j in group:
                     at = meta[j['clip_id']]['post_at']
@@ -221,6 +235,7 @@ def plan(now=None, *, db=None):
                         hour = next(free, slots[-1])
                         ts = day.replace(hour=int(hour), minute=round(hour%1*60)).timestamp()
                     db.execute('UPDATE jobs SET scheduled_at=?,reason=? WHERE id=?',(ts,'Dated · you chose '+when.strftime('%-d %b')+(' at '+at if at else ''),j['id']))
+                    lane_times[(j['clip_id'], lane)] = ts
                     dated_at.append(ts)
                     remember_song(j['clip_id'], ts)
             cap = daily_limit(s, lane, interval)
@@ -230,6 +245,9 @@ def plan(now=None, *, db=None):
             fixed = db.execute("SELECT clip_id,scheduled_at,published_at FROM jobs WHERE lane=? AND ((status='published' AND post_now_at IS NULL) OR (pinned=1 AND status IN ('queued','retry')) OR status IN ('processing','publishing','uncertain'))", (lane,)).fetchall()
             fixed = list(fixed) + [j for j in jobs if j['lane']==lane and j['id'] in protected and not j['pinned']]
             occupied = [r['published_at'] or r['scheduled_at'] for r in fixed if r['published_at'] or r['scheduled_at']] + dated_at
+            occupied_by_day = {}
+            for x in occupied:
+                occupied_by_day.setdefault(datetime.fromtimestamp(x, tz).date(), []).append(x)
             for row in fixed:
                 remember_song(row['clip_id'], row['published_at'] or row['scheduled_at'])
             # Manual publishes don't occupy a slot but viewers can still hear the song again.
@@ -248,33 +266,40 @@ def plan(now=None, *, db=None):
             for offset in range(366):
                 if not pending:
                     break
-                day = datetime.combine(run_day + timedelta(days=offset), datetime.min.time(), tz)
-                hours, reason = hours_for(db, s, day, lane, cap)
+                cur_date = run_day + timedelta(days=offset)
+                if len(occupied_by_day.get(cur_date, ())) >= cap:
+                    continue
+                if interval > 1 and any(0 < abs((cur_date - d).days) < interval for d in occupied_by_day):
+                    continue
+                day = datetime.combine(cur_date, datetime.min.time(), tz)
+                hours, reason = hours_for(db, s, day, lane, cap, scores=scores)
+                near_ts = (occupied_by_day.get(cur_date - timedelta(days=1), [])
+                           + occupied_by_day.get(cur_date, [])
+                           + occupied_by_day.get(cur_date + timedelta(days=1), []))
                 for hour in hours:
                     minute = round(hour*60)
                     ts = day.replace(hour=minute//60, minute=minute%60).timestamp()
                     if ts < now + 300 or not pending:
                         continue
-                    same_day = [x for x in occupied if datetime.fromtimestamp(x, tz).date() == day.date()]
-                    if len(same_day) >= cap:
+                    if len(occupied_by_day.get(cur_date, ())) >= cap:
+                        break
+                    if any(abs(ts - x) < 5400 for x in near_ts):
                         continue
-                    if interval > 1 and any(0 < abs((day.date()-datetime.fromtimestamp(x, tz).date()).days) < interval for x in occupied):
-                        continue
-                    if any(abs(ts-x) < 5400 for x in occupied):
-                        continue
-                    eligible = [j for j in pending if in_window(meta[j['clip_id']], day.date()) and
-                                all(abs((day.date()-seen).days)>=song_gap for seen in song_days.get(meta[j['clip_id']]['song'], ()))]
+                    eligible = [j for j in pending if in_window(meta[j['clip_id']], cur_date) and
+                                all(abs((cur_date-seen).days)>=song_gap for seen in song_days.get(meta[j['clip_id']]['song'], ()))]
                     for j in candidates(eligible, position, meta, recent_songs, last, recent_kinds, spacing):
-                        other = db.execute("SELECT scheduled_at,published_at FROM jobs WHERE clip_id=? AND lane!=? AND status NOT IN ('rejected','failed')", (j['clip_id'], lane)).fetchone()
-                        other_at = (other['published_at'] or other['scheduled_at']) if other else None
-                        other_enabled = daily_limit(s,'trial' if lane=='main' else 'main')
-                        if other_enabled and other_at and abs(ts-other_at) < s['min_gap_days'] * 86400:
-                            continue
+                        if other_enabled:
+                            other_at = lane_times.get((j['clip_id'], other_lane))
+                            if other_at is not None and abs(ts - other_at) < min_gap_sec:
+                                continue
                         break
                     else:
                         continue
                     db.execute('UPDATE jobs SET scheduled_at=?,reason=? WHERE id=?', (ts, ('Footage conservation · every %s days. ' % interval if interval > 1 else '') + reason, j['id']))
+                    lane_times[(j['clip_id'], lane)] = ts
                     occupied.append(ts)
+                    occupied_by_day.setdefault(cur_date, []).append(ts)
+                    near_ts.append(ts)
                     remember_song(j['clip_id'], ts)
                     recent_songs.append(meta[j['clip_id']]['song'])
                     recent_kinds.append(meta[j['clip_id']]['kind'])

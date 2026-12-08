@@ -151,21 +151,26 @@ def add_job(db, clip, at=None, mirror_of=None, forced=False):
 def mirror(db, now, horizon=30*86400):
     """A TikTok post beside every scheduled Instagram grid Reel, at the same time."""
     stale = "DELETE FROM tiktok_jobs WHERE mirror_of IS NOT NULL AND forced=0 AND status IN ('draft','queued')"
-    connected = (db.execute("SELECT 1 FROM tiktok_account WHERE id=1 AND error=''").fetchone() if preferences(db).backend == 'direct'
+    prefs = preferences(db)
+    connected = (db.execute("SELECT 1 FROM tiktok_account WHERE id=1 AND error=''").fetchone() if prefs.backend == 'direct'
                  else db.execute("SELECT 1 FROM runtime WHERE key='zernio_tiktok_account' AND value!=''").fetchone())
-    if not preferences(db).mirror_grid or not connected:
+    if not prefs.mirror_grid or not connected:
         db.execute(stale)
         return
-    grid = db.execute("""SELECT j.id,j.clip_id,j.caption,j.status,COALESCE(j.published_at,j.scheduled_at) AS at
+    grid = db.execute("""SELECT j.id,j.clip_id,j.caption,j.status,COALESCE(j.published_at,j.scheduled_at) AS at,
+        c.duration,c.caption AS clip_caption
         FROM jobs j JOIN clips c ON c.id=j.clip_id WHERE j.lane='main' AND c.disabled=0 AND j.held=0 AND j.post_now_at IS NULL
         AND j.status IN ('queued','retry','processing','publishing','published')
         AND COALESCE(j.published_at,j.scheduled_at) BETWEEN ? AND ?""", (now-86400, now+horizon)).fetchall()
     keep = {row[0] for row in db.execute("""SELECT t.id FROM tiktok_jobs t JOIN jobs j ON t.mirror_of=j.id
         WHERE j.post_now_at IS NOT NULL""")}
+    routes = {r['clip_id']: set(json.loads(r['destinations'])) for r in db.execute('SELECT clip_id,destinations FROM clip_routes')}
+    posts = {r['clip_id']: r for r in db.execute('SELECT id,clip_id,mirror_of,status,scheduled_at FROM tiktok_jobs')}
     for job in grid:
-        if not route_allows(db, job['clip_id'], 'tiktok'):
+        allowed = routes.get(job['clip_id'])
+        if allowed is not None and 'tiktok' not in allowed:
             continue
-        post = db.execute('SELECT * FROM tiktok_jobs WHERE clip_id=?', (job['clip_id'],)).fetchone()
+        post = posts.get(job['clip_id'])
         if post:
             if post['mirror_of'] == job['id']:
                 keep.add(post['id'])
@@ -174,10 +179,11 @@ def mirror(db, now, horizon=30*86400):
             continue  # The clip already has its own TikTok post.
         if job['status'] == 'published' and job['at'] < now-3600:
             continue
-        clip = db.execute('SELECT * FROM clips WHERE id=?', (job['clip_id'],)).fetchone()
-        if not clip or not 3 <= clip['duration'] <= 600:
+        if not 3 <= (job['duration'] or 0) <= 600:
             continue
-        keep.add(add_job(db, {**dict(clip), 'caption': job['caption'] or clip['caption']}, job['at'], job['id']))
+        post_id = add_job(db, {'id': job['clip_id'], 'caption': job['caption'] or job['clip_caption']}, job['at'], job['id'])
+        posts[job['clip_id']] = {'id': post_id, 'clip_id': job['clip_id'], 'mirror_of': job['id'], 'status': 'queued', 'scheduled_at': job['at']}
+        keep.add(post_id)
     marks = ','.join('?'*len(keep))
     db.execute(stale + (f' AND id NOT IN ({marks})' if keep else ''), tuple(keep))
 
@@ -381,9 +387,11 @@ def state():
         prefs = preferences(db)
         zernio_set = bool(secret('zernio_api_key', db=db))
         selected = db.execute("SELECT value FROM runtime WHERE key='zernio_tiktok_account'").fetchone()
-        zernio_account = {'display_name': selected[0], 'error': ''} if selected and selected[0] else None
+        label_row = db.execute("SELECT value FROM runtime WHERE key='zernio_tiktok_label'").fetchone()
+        label = (label_row[0] if label_row and label_row[0] else None) or (selected[0] if selected and selected[0] else '')
+        zernio_account = {'display_name': label, 'error': ''} if selected and selected[0] else None
         return {'app': bool(app_keys(db).get('client_key')), 'account': dict(account) if account else None,
-                'zernio': {'key_set': zernio_set, 'selected_id': selected[0] if selected else '', 'profile_id':
+                'zernio': {'key_set': zernio_set, 'selected_id': selected[0] if selected else '', 'label': label, 'profile_id':
                            (db.execute("SELECT value FROM runtime WHERE key='zernio_profile_id'").fetchone() or [''])[0]},
                 'active_account': zernio_account if prefs.backend == 'zernio' else dict(account) if account else None,
                 'preferences': prefs.model_dump(), 'counts': counts, 'redirect_uri': redirect_uri()}

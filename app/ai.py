@@ -501,18 +501,51 @@ def caption_pending():
         return
     s = settings()
     with connect() as db:
-        clips = db.execute("SELECT * FROM clips WHERE status IN ('captioning','needs_caption') AND media_version!=? LIMIT 6",(REBUILD_REQUESTED,)).fetchall()
+        clips = [dict(r) for r in db.execute(
+            "SELECT * FROM clips WHERE status IN ('captioning','needs_caption') AND media_version!=? ORDER BY created_at LIMIT 10",
+            (REBUILD_REQUESTED,)).fetchall()]
+    if not clips:
+        return
+    by_kind = {}
     for clip in clips:
-        try:
-            caption, category = generate(clip,s)
-            with connect(True) as db:
-                db.execute("UPDATE clips SET caption=?,category=?,status='ready',caption_source=?,error='' WHERE id=? AND status IN ('captioning','needs_caption')",(caption,category,s['ai_model'],clip['id']))
-            event('Caption ready: '+clip['name'])
-        except CaptionError as exc:
-            with connect(True) as db:
-                db.execute("UPDATE clips SET status='needs_caption',error=? WHERE id=?",(str(exc),clip['id']))
-            runtime('caption_retry_at',time.time()+exc.retry_after)
-            event(str(exc),'warning')
-            from .notifications import enqueue
-            enqueue('caption:'+time.strftime('%Y-%m-%d'),str(exc)+' Open Reelflow Settings or the footage library.')
-            break
+        by_kind.setdefault(clip_kind(clip['id']), []).append(clip)
+
+    def save_caption(clip, caption, category):
+        with connect(True) as db:
+            db.execute("UPDATE clips SET caption=?,category=?,status='ready',caption_source=?,error='' WHERE id=? AND status IN ('captioning','needs_caption')",
+                       (caption, category, s['ai_model'], clip['id']))
+            event('Caption ready: '+clip['name'], db=db)
+
+    def handle_error(clip, exc):
+        with connect(True) as db:
+            db.execute("UPDATE clips SET status='needs_caption',error=? WHERE id=?", (str(exc), clip['id']))
+        runtime('caption_retry_at', time.time()+exc.retry_after)
+        event(str(exc), 'warning')
+        from .notifications import enqueue
+        enqueue('caption:'+time.strftime('%Y-%m-%d'), str(exc)+' Open Reelflow Settings or the footage library.')
+
+    for group in by_kind.values():
+        idx = 0
+        while idx < len(group):
+            chunk = group[idx:idx+BATCH_SIZE]
+            idx += BATCH_SIZE
+            if len(chunk) > 1:
+                try:
+                    results = generate_many(chunk, s)
+                except CaptionError as exc:
+                    handle_error(chunk[0], exc)
+                    return
+                missed = []
+                for clip in chunk:
+                    if clip['id'] in results:
+                        save_caption(clip, *results[clip['id']])
+                    else:
+                        missed.append(clip)
+                chunk = missed
+            for clip in chunk:
+                try:
+                    caption, category = generate(clip, s)
+                    save_caption(clip, caption, category)
+                except CaptionError as exc:
+                    handle_error(clip, exc)
+                    return

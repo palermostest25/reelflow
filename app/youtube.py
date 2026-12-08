@@ -353,12 +353,14 @@ def grid_reels(db, start, end):
 
 def mirror_status(db, now):
     counts = Counter()
+    routes = {r['clip_id']: set(json.loads(r['destinations'])) for r in db.execute('SELECT clip_id,destinations FROM clip_routes')}
+    shorts = {r['source_key']: r for r in db.execute("SELECT source_key,mirror_of,status FROM youtube_jobs WHERE kind='short'")}
     for clip in grid_reels(db, now, now+30*86400):
-        if not route_allows(db, clip['id'], 'youtube'):
+        allowed = routes.get(clip['id'])
+        if allowed is not None and 'youtube' not in allowed:
             counts['excluded'] += 1
             continue
-        short = db.execute("SELECT mirror_of,status FROM youtube_jobs WHERE kind='short' AND source_key=?",
-                           (clip['id'],)).fetchone()
+        short = shorts.get(clip['id'])
         if short:
             if short['mirror_of'] == clip['grid_id'] and short['status'] in ('queued','uploading'):
                 counts['linked'] += 1
@@ -393,10 +395,13 @@ def mirror(db, now, horizon=30*86400):
         return
     keep = {row[0] for row in db.execute("""SELECT y.id FROM youtube_jobs y JOIN jobs j ON y.mirror_of=j.id
         WHERE j.post_now_at IS NOT NULL""")}
+    routes = {r['clip_id']: set(json.loads(r['destinations'])) for r in db.execute('SELECT clip_id,destinations FROM clip_routes')}
+    shorts = {r['source_key']: r for r in db.execute("SELECT * FROM youtube_jobs WHERE kind='short'")}
     for clip in grid_reels(db, now-86400, now+horizon):
-        if not route_allows(db, clip['id'], 'youtube'):
+        allowed = routes.get(clip['id'])
+        if allowed is not None and 'youtube' not in allowed:
             continue
-        short = db.execute("SELECT * FROM youtube_jobs WHERE kind='short' AND source_key=?", (clip['id'],)).fetchone()
+        short = shorts.get(clip['id'])
         if short:
             if short['mirror_of'] == clip['grid_id']:
                 keep.add(short['id'])
@@ -405,15 +410,17 @@ def mirror(db, now, horizon=30*86400):
             continue  # The clip already has its own YouTube post: never upload it twice.
         if clip['grid_status'] == 'published' and clip['at'] < now-3600:
             continue  # Too late to go out together.
+        if clip['status'] != 'ready' or clip['media_version'] < media.MEDIA_VERSION:
+            continue
         if not short_format(clip['duration'], clip['width'], clip['height']):
             continue
-        try:
-            duration = short_info(clip)
-        except YouTubeError:
+        if not (c.DATA/'media'/(clip['id']+'.mp4')).is_file():
             continue
+        duration = clip['duration']
         short_id = add_draft(db, prefs, 'short', clip['id'], clip['name'], duration,
                              caption=clip['grid_caption'] or clip['caption'], approve=True)
         db.execute('UPDATE youtube_jobs SET mirror_of=?,pinned=1,scheduled_at=? WHERE id=?', (clip['grid_id'], clip['at'], short_id))
+        shorts[clip['id']] = {'id': short_id, 'mirror_of': clip['grid_id'], 'status': 'queued', 'manual': 0, 'scheduled_at': clip['at']}
         keep.add(short_id)
     # Shorts whose Reel was rejected, held or removed stop too (unless already uploading).
     marks = ','.join('?'*len(keep))

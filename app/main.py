@@ -72,7 +72,7 @@ async def guard(request: Request, call_next):
     response.headers['Referrer-Policy'] = 'no-referrer'
     response.headers['X-Frame-Options'] = 'DENY'
     response.headers['Content-Security-Policy'] = "default-src 'self'; img-src 'self' data:; media-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
-    if not path.startswith('/static/') or path in ('/static/app.js','/static/style.css'):
+    if 'cache-control' not in response.headers and (not path.startswith('/static/') or path in ('/static/app.js','/static/style.css')):
         response.headers['Cache-Control'] = 'no-store'
     return response
 
@@ -135,10 +135,12 @@ def logout(request: Request):
 
 @app.get('/api/state')
 def state(request: Request):
-    s = settings()
     now = time.time()
     with connect() as db:
         from . import tiktok
+        s = settings(db)
+        rt = {r['key']: r['value'] for r in db.execute(
+            "SELECT key,value FROM runtime WHERE key IN ('heartbeat','zernio_tiktok_account','zernio_tiktok_label')")}
         account = db.execute('SELECT username,expires_at,synced_at FROM account WHERE id=1').fetchone()
         yt_account = db.execute('SELECT title,error FROM youtube_account WHERE id=1').fetchone()
         yt_authorized = bool(youtube.credentials(db).get('refresh_token'))
@@ -149,15 +151,16 @@ def state(request: Request):
         if tt_prefs.backend == 'direct':
             tt_account = db.execute('SELECT display_name,refresh_expires_at,error FROM tiktok_account WHERE id=1').fetchone()
             tt_connected = bool(tt_account and not tt_account['error'] and tt_account['refresh_expires_at']>now)
+            tt_name = (tt_account['display_name'] or '') if tt_account else ''
         else:
-            tt_connected = bool(secret('zernio_api_key',db=db) and db.execute(
-                "SELECT 1 FROM runtime WHERE key='zernio_tiktok_account' AND value!=''").fetchone())
+            tt_connected = bool(secret('zernio_api_key',db=db) and rt.get('zernio_tiktok_account'))
+            tt_name = (rt.get('zernio_tiktok_label') or 'Via Zernio') if tt_connected else ''
         channels = {
             'instagram': {'name': '@'+account['username'] if account else '',
                           'state': channel_state(bool(account), bool(account and account['expires_at']>now), s['paused'])},
             'youtube': {'name': yt_account['title'] if yt_account and yt_authorized else '',
                         'state': channel_state(bool(yt_account and yt_authorized), yt_connected, yt_paused)},
-            'tiktok': {'name': (tt_account['display_name'] or '') if tt_account else ('Via Zernio' if tt_connected else ''),
+            'tiktok': {'name': tt_name,
                        'state': channel_state(bool(tt_account) or tt_connected, tt_connected, tt_prefs.paused)},
         }
         counts = {r['status']:r['n'] for r in db.execute('SELECT status,COUNT(*) n FROM clips GROUP BY status')}
@@ -167,20 +170,34 @@ def state(request: Request):
         published = db.execute("SELECT COUNT(*) FROM jobs WHERE status='published'").fetchone()[0]
         imported = db.execute('SELECT COUNT(*) FROM history').fetchone()[0]
         issues = db.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('uncertain','failed')").fetchone()[0]
+        today_start = datetime.fromtimestamp(now, ZoneInfo(s['timezone'])).replace(hour=0,minute=0,second=0,microsecond=0).timestamp()
+        ig_review = db.execute("""SELECT COUNT(*) FROM jobs j JOIN clips c ON c.id=j.clip_id WHERE c.disabled=0 AND (
+            j.status IN ('failed','uncertain') OR (j.status IN ('queued','retry') AND (j.approved=0 OR (j.scheduled_at<? AND j.held=0))))""", (today_start,)).fetchone()[0]
+        yt_drafts = db.execute("SELECT COUNT(*) FROM youtube_jobs WHERE status IN ('draft','failed','uncertain','invalid')").fetchone()[0]
+        tt_waiting = db.execute("SELECT COUNT(*) FROM tiktok_jobs WHERE status IN ('draft','failed') OR (status='queued' AND approved=0)").fetchone()[0]
         next_post = db.execute("SELECT j.*,c.name FROM jobs j JOIN clips c ON c.id=j.clip_id WHERE j.status IN ('queued','retry','processing') AND j.scheduled_at IS NOT NULL AND c.disabled=0 ORDER BY j.scheduled_at LIMIT 1").fetchone()
         metric_count = db.execute("SELECT COUNT(*) FROM history WHERE origin='reelflow' AND reach>0 AND metrics_at>timestamp+86400").fetchone()[0]
         provider = ai.provider(db)
+        ntfy_set = bool(secret('ntfy_token', db=db))
     interval = conservation(s,remaining if daily_limit(s,'main') else trial_remaining,now)
+    attention = {
+        'ig_review': ig_review,
+        'yt_drafts': yt_drafts,
+        'tt_waiting': tt_waiting,
+        'needs_caption': counts.get('needs_caption', 0),
+        'processing': counts.get('processing', 0) + counts.get('captioning', 0),
+        'clip_errors': counts.get('error', 0),
+    }
     return {'settings':s,'account':dict(account) if account else None,'counts':counts,'rebuilding':rebuilding,'main_remaining':remaining,'trial_remaining':trial_remaining,
             'runway_days':runway_days(s,remaining,trial_remaining,interval),'interval':interval,'published':published,'imported':imported,'issues':issues,
-            'next_post':dict(next_post) if next_post else None,'heartbeat':runtime('heartbeat'),
+            'attention':attention,'next_post':dict(next_post) if next_post else None,'heartbeat':rt.get('heartbeat'),
             'csrf':request.session.get('csrf',''),'demo':c.DEMO,'meta_configured':bool(c.META_ID and c.META_SECRET),
             'ai_configured':bool(provider.key),'ai_base':provider.base_url,
             'ai_provider':{'configured':bool(provider.key),'base_url':provider.base_url,
                            'custom':provider.custom,'openrouter_login':not provider.custom and provider.base_url==ai.OPENROUTER_BASE},
-            'ntfy_token_set':bool(secret('ntfy_token')),
+            'ntfy_token_set':ntfy_set,
             'metric_samples':metric_count,'public_url':c.PUBLIC_URL,'footage_path':str(c.FOOTAGE),'gpu':media.gpu(),'song_matching':songs.available(),
-            'youtube_connected':yt_connected,'tiktok_connected':tt_connected,'channels':channels}
+            'youtube_connected':yt_connected,'youtube_paused':yt_paused,'tiktok_connected':tt_connected,'tiktok_paused':tt_prefs.paused,'channels':channels}
 
 
 def channel_state(has_account, connected, paused):
@@ -316,6 +333,15 @@ def jobs(status: str='upcoming', lane: str='', offset: int=0, limit: int=100):
             params = ()
         return [dict(r) for r in db.execute('SELECT j.*,c.name,c.duration,c.category,c.disabled,c.post_on,'+KIND_SQL+' AS kind FROM jobs j JOIN clips c ON c.id=j.clip_id LEFT JOIN intake_batches b ON b.id=c.batch WHERE '+filters[status]+(' AND j.lane=?' if lane else '')+' ORDER BY '+order+' LIMIT ? OFFSET ?',params+((lane,) if lane else ())+(limit,offset))]
 
+@app.get('/api/jobs/{job_id}')
+def job_detail(job_id: int):
+    with connect() as db:
+        row = db.execute('SELECT j.*,c.name,c.duration,c.category,c.disabled,c.post_on,'+KIND_SQL+
+                         ' AS kind FROM jobs j JOIN clips c ON c.id=j.clip_id LEFT JOIN intake_batches b ON b.id=c.batch WHERE j.id=?', (job_id,)).fetchone()
+    if not row:
+        raise HTTPException(404,'Post not found.')
+    return dict(row)
+
 @app.get('/api/clips')
 def clips(offset: int=0, limit: int=100, view: Literal['all','unposted','posted','same_song','dated','other']='all', only: str=''):
     if offset<0 or not 1<=limit<=200:
@@ -347,16 +373,25 @@ def clips(offset: int=0, limit: int=100, view: Literal['all','unposted','posted'
         ids = [r['id'] for r in rows]
         marks = ','.join('?'*len(ids))
         routes = {r['clip_id']:json.loads(r['destinations']) for r in db.execute(f'SELECT * FROM clip_routes WHERE clip_id IN ({marks})',ids)} if ids else {}
-        posts = db.execute(f"SELECT clip_id,lane,published_at,permalink FROM jobs WHERE status='published' AND clip_id IN ({marks}) ORDER BY published_at",ids).fetchall() if ids else []
-        matches = db.execute(f"""SELECT m.a,m.b,m.score,ca.name AS a_name,cb.name AS b_name FROM song_matches m
-            JOIN clips ca ON ca.id=m.a JOIN clips cb ON cb.id=m.b WHERE m.a IN ({marks}) OR m.b IN ({marks}) ORDER BY m.score DESC""",ids*2).fetchall() if ids else []
+        posts_by_clip = {}
+        if ids:
+            for p in db.execute(f"SELECT clip_id,lane,published_at,permalink FROM jobs WHERE status='published' AND clip_id IN ({marks}) ORDER BY published_at",ids):
+                posts_by_clip.setdefault(p['clip_id'], []).append({'lane':p['lane'],'published_at':p['published_at'],'permalink':p['permalink']})
+        matches_by_clip = {}
+        if ids:
+            id_set = set(ids)
+            for m in db.execute(f"""SELECT m.a,m.b,m.score,ca.name AS a_name,cb.name AS b_name FROM song_matches m
+                JOIN clips ca ON ca.id=m.a JOIN clips cb ON cb.id=m.b WHERE m.a IN ({marks}) OR m.b IN ({marks}) ORDER BY m.score DESC""",ids*2):
+                if m['a'] in id_set:
+                    matches_by_clip.setdefault(m['a'], []).append({'id':m['b'],'name':m['b_name'],'score':m['score']})
+                if m['b'] in id_set:
+                    matches_by_clip.setdefault(m['b'], []).append({'id':m['a'],'name':m['a_name'],'score':m['score']})
     for r in rows:
         r['destinations'] = routes.get(r['id'])
         key = groups.get(r['id'])
-        r['posts'] = [{'lane':p['lane'],'published_at':p['published_at'],'permalink':p['permalink']} for p in posts if p['clip_id']==r['id']]
+        r['posts'] = posts_by_clip.get(r['id'], [])
         r['song_clips'] = sizes.get(key,1)-1
-        r['similar'] = [{'id':m['b'] if m['a']==r['id'] else m['a'],'name':m['b_name'] if m['a']==r['id'] else m['a_name'],'score':m['score']}
-                        for m in matches if r['id'] in (m['a'],m['b'])][:12]
+        r['similar'] = matches_by_clip.get(r['id'], [])[:12]
         r['top_match'] = r['similar'][0]['score'] if r['similar'] else (100 if r['song_clips'] else 0)
         r['song_named'] = bool(r['song'])
     return rows
@@ -651,7 +686,7 @@ def notification_test(background: BackgroundTasks):
     return {'ok':True,'message':'Test notification queued. Delivery appears in Activity.'}
 
 @app.post('/api/upload')
-async def upload(file: UploadFile, destination: Literal['instagram','youtube']='instagram', batch: str='', batch_name: str='', mode: Literal['mix','next']='mix', kind: Literal['performance','talking','bts','promo']='performance'):
+async def upload(file: UploadFile, background: BackgroundTasks, destination: Literal['instagram','youtube']='instagram', batch: str='', batch_name: str='', mode: Literal['mix','next']='mix', kind: Literal['performance','talking','bts','promo']='performance'):
     from .media import EXTENSIONS
     suffix = Path(file.filename or '').suffix.lower()
     if suffix not in EXTENSIONS:
@@ -687,7 +722,9 @@ async def upload(file: UploadFile, destination: Literal['instagram','youtube']='
     finally:
         temp.unlink(missing_ok=True)
         await file.close()
-    event('Uploaded '+name+'. Waiting for intake.')
+    event('Uploaded '+name+'. Preparing now.')
+    if not c.DEMO:
+        background.add_task(youtube.tick if destination=='youtube' else tick)
     return {'ok':True}
 
 class JobEdit(BaseModel):
@@ -1131,7 +1168,8 @@ def preview(clip_id: str, video: bool=False):
     path = c.DATA/('media' if video else 'thumbs')/(clip_id+('.mp4' if video else '.jpg'))
     if not path.is_file():
         raise HTTPException(404,'Preview is not ready.')
-    return FileResponse(path,media_type='video/mp4' if video else 'image/jpeg')
+    headers = {'Cache-Control': 'private, max-age=86400'} if not video else {'Cache-Control': 'private, max-age=300'}
+    return FileResponse(path,media_type='video/mp4' if video else 'image/jpeg',headers=headers)
 
 @app.get('/api/clips/{clip_id}/cover')
 def cover_preview(clip_id: str):
@@ -1144,12 +1182,12 @@ def cover_preview(clip_id: str):
     if offset is None:
         raise HTTPException(404,'No cover frame is available yet.')
     try:
-        jpeg = media.cover_jpeg(c.DATA/'media'/(clip_id+'.mp4'),offset)
+        jpeg = media.cover_jpeg_cached(clip_id,offset)
     except (ValueError, subprocess.TimeoutExpired):
         raise HTTPException(404,'Could not read the cover frame.') from None
     if not jpeg:
         raise HTTPException(404,'Could not read the cover frame.')
-    return Response(jpeg,media_type='image/jpeg')
+    return Response(jpeg,media_type='image/jpeg',headers={'Cache-Control':'private, max-age=3600'})
 
 @app.get('/media/{clip_id}')
 def public_media(clip_id: str, expires: int, signature: str):
@@ -1228,6 +1266,7 @@ def zernio_key(body: ZernioKey):
     secret('zernio_api_key', value)
     with connect(True) as db:
         db.execute("INSERT OR REPLACE INTO runtime VALUES('zernio_tiktok_account','')")
+        db.execute("INSERT OR REPLACE INTO runtime VALUES('zernio_tiktok_label','')")
         db.execute("UPDATE tiktok_jobs SET approved=0,approved_at=NULL WHERE status IN ('queued','failed','draft')")
     return tiktok.state()
 

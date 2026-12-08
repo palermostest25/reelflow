@@ -127,6 +127,20 @@ def cover_offset(clip, mode):
 def cover_jpeg(path, offset):
     return frame_at(path,offset,fit_frame(720),['-c:v','mjpeg','-q:v','3','-f','image2pipe'])
 
+def cover_jpeg_cached(clip_id, offset):
+    cache = c.DATA/'thumbs'/f'{clip_id}-cover-{int(offset)}.jpg'
+    if cache.is_file():
+        return cache.read_bytes()
+    jpeg = cover_jpeg(c.DATA/'media'/(clip_id+'.mp4'), offset)
+    if jpeg:
+        tmp = cache.with_suffix('.part')
+        try:
+            tmp.write_bytes(jpeg)
+            tmp.replace(cache)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+    return jpeg
+
 def prepare_cover(clip_id, duration):
     path = c.DATA/'media'/(clip_id+'.mp4')
     if not path.is_file():
@@ -188,16 +202,21 @@ def process(path, clip_id):
         db.execute("UPDATE jobs SET container_id=NULL WHERE clip_id=? AND status IN ('queued','retry','processing')",(clip_id,))
         event('Footage prepared in its original aspect ratio: '+path.name,db=db)
 
-def settled_file(path, now, *, intake_key=None):
+def settled_file(path, now, *, intake_key=None, settle=30):
     stat = path.stat()
     key = intake_key or str(path)
     # Observe size and modification time twice so a NAS copy can finish.
     with connect(True) as db:
         row = db.execute('SELECT * FROM files WHERE path=?',(key,)).fetchone()
+        if settle <= 0:
+            if row and row['done']:
+                return None
+            db.execute('INSERT OR REPLACE INTO files VALUES(?,?,?,?,0)',(key,stat.st_size,stat.st_mtime,now))
+            return stat
         if not row or row['size']!=stat.st_size or row['mtime']!=stat.st_mtime:
             db.execute('INSERT OR REPLACE INTO files VALUES(?,?,?,?,0)',(key,stat.st_size,stat.st_mtime,now))
             return None
-        if not row['done'] and now-row['seen_at']>=30:
+        if not row['done'] and now-row['seen_at']>=settle:
             return stat
 
 def local_day(ts, db=None):
@@ -244,13 +263,15 @@ def assign_legacy_batches(db):
 def scan(now=None):
     now = now or time.time()
     imported = 0
-    roots = (c.FOOTAGE, c.DATA/'uploads')
+    uploads_root = c.DATA/'uploads'
+    roots = (c.FOOTAGE, uploads_root)
     for root in roots:
+        settle = 0 if root == uploads_root else 30
         for path in sorted(root.rglob('*')):
             relative = path.relative_to(root)
             if relative.parts[0] in (YOUTUBE_SET_FOLDER, MULTICAM_FOLDER) or path.is_symlink() or not path.is_file() or path.suffix.lower() not in EXTENSIONS or any(x.startswith('.') for x in relative.parts):
                 continue
-            stat = settled_file(path,now)
+            stat = settled_file(path,now,settle=settle)
             if stat is None or stat.st_size > 5_000_000_000:
                 continue
             clip_id = digest(path)

@@ -133,3 +133,35 @@ test('a failed navigation clears the previous page and offers a retry', async ()
   assert.match(result[1],/Try again/);
   assert.equal(result[2],'Channels');
 });
+
+test('schedule arrange mode focuses on lanes and library select mode keeps checkboxes visible', async () => {
+  const {context} = await loginPage();
+  const out = await vm.runInContext(`
+    state = {
+      settings: {timezone:'Australia/Perth', preview_days:7, trials_per_day:3, main_per_day:1, trials_enabled:true, low_watermark:5},
+      channels: {instagram:{name:'@trades',state:'connected'}, youtube:{name:'',state:'disconnected'}, tiktok:{name:'',state:'disconnected'}},
+      attention: {needs_caption:1, tt_waiting:0, yt_drafts:0, ig_review:0, processing:0},
+      counts: {ready:2}, runway_days:14, interval:1, main_remaining:2, trial_remaining:2, footage_path:'/footage', demo:true,
+    };
+    const cal = {
+      days:[{date:'2026-12-08', timestamp:1796688000, number:1, main:[], trial:[], youtube:[], tiktok:[]}],
+      timezone:'Australia/Perth', limits:{main:1, trial:3},
+      youtube:{connected:false, mirror:false}, tiktok:{connected:false},
+      unscheduled:0, overdue:0, preparing:0, totals:{main:0, trial:0, youtube:0, tiktok:0},
+    };
+    queueView = 'agenda';
+    const agendaHtml = scheduleWorkspace(cal);
+    queueView = 'arrange';
+    const arrangeHtml = scheduleWorkspace(cal);
+    selectMode = true;
+    const libHtml = libraryHtml([{id:'a'.repeat(64), name:'Clip_1.mp4', duration:12, status:'ready', caption:'Hello'}], []);
+    ({agendaHtml, arrangeHtml, libHtml});
+  `, context);
+  assert.match(out.agendaHtml, /desk-strip/);
+  assert.match(out.agendaHtml, /1 clip needs caption/);
+  assert.doesNotMatch(out.arrangeHtml, /desk-strip/);
+  assert.match(out.arrangeHtml, /aria-expanded="false"/);
+  assert.match(out.libHtml, /footage-grid show-selection/);
+  assert.match(out.libHtml, /selection-bar/);
+});
+

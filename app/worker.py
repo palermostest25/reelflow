@@ -242,10 +242,16 @@ def tick():
         try:
             collab.accept_due()
             collab.refresh_tokens()
-            stories.share_due()
-            tiktok.publish_due()
         except Exception:
             log.warning('Collaborator acceptance skipped this pass.')
+        try:
+            stories.share_due()
+        except Exception:
+            log.warning('Story sharing skipped this pass.')
+        try:
+            tiktok.publish_due()
+        except Exception:
+            log.warning('TikTok publishing skipped this pass.')
         media.scan()
         if settings()['cover_mode']!='instagram':
             media.backfill_covers()

@@ -22,7 +22,8 @@ from .media import video_encoder
 
 EFFECTS = ('arrow', 'circle', 'spotlight', 'zoom')
 RED, WHITE = (43, 56, 232), (255, 255, 255)  # BGR
-TRACK_SIZE = 480  # Track on a small copy: fast, and steadier than full resolution.
+TRACK_SIZE = 360  # Track on a small copy: fast, and steadier than full resolution.
+TRACK_FPS = 15    # Track keyframes at ~15fps and interpolate in-between frames.
 FONT = Path(__file__).parent/'static'/'fonts'/'Barlow-Condensed.ttf'
 RENDER_LOCK = threading.Lock()
 
@@ -32,7 +33,20 @@ class EditError(ValueError):
 
 
 def new_tracker():
-    for name in ('TrackerCSRT_create', 'TrackerKCF_create', 'TrackerMIL_create'):
+    params_cls = getattr(cv2, 'TrackerCSRT_Params', None)
+    csrt = getattr(cv2, 'TrackerCSRT_create', None) or getattr(getattr(cv2, 'legacy', None), 'TrackerCSRT_create', None)
+    if csrt:
+        if params_cls:
+            try:
+                params = params_cls()
+                params.use_segmentation = False
+                params.use_color_names = False
+                params.template_size = 100
+                return csrt(params)
+            except Exception:
+                pass
+        return csrt()
+    for name in ('TrackerKCF_create', 'TrackerMIL_create'):
         factory = getattr(cv2, name, None) or getattr(getattr(cv2, 'legacy', None), name, None)
         if factory:
             return factory()
@@ -107,6 +121,8 @@ def track(path, spec, fps, size, progress=lambda f: None):
     """Smoothed box per frame index between start and end, in full-frame pixels."""
     w, h = size
     scale = min(1, TRACK_SIZE/max(w, h))
+    step = max(1, round(fps/TRACK_FPS))
+    reanchor_every = max(step, round(fps))
     first, last = round(spec['start']*fps), round(spec['end']*fps)
     x, y, bw, bh = spec['box']
     box = (x*w, y*h, bw*w, bh*h)
@@ -116,7 +132,15 @@ def track(path, spec, fps, size, progress=lambda f: None):
         capture.set(cv2.CAP_PROP_POS_FRAMES, first)
         index = int(capture.get(cv2.CAP_PROP_POS_FRAMES))
         tracker, smooth = None, Smoother(box)
+        prev_index, prev_box, prev_lost = None, box, 0
+        last_reanchor = index
         while index <= last:
+            is_key = (tracker is None) or (index == last) or ((index-first) % step == 0)
+            if not is_key:
+                if not capture.grab():
+                    break
+                index += 1
+                continue
             ok, frame = capture.read()
             if not ok:
                 break
@@ -129,7 +153,8 @@ def track(path, spec, fps, size, progress=lambda f: None):
                 found, guess = tracker.update(small)
                 if found:
                     box = tuple(v/scale for v in guess)
-            if not found or (index-first) % max(1, round(fps)) == 0:
+            if not found or (index-last_reanchor) >= reanchor_every:
+                last_reanchor = index
                 # Re-anchor on the nearest detected face when tracking drifts or fails.
                 cx, cy = box[0]+box[2]/2, box[1]+box[3]/2
                 near = [f for f in faces(small) if abs((f[0]+f[2]/2)/scale-cx) < box[2]*1.2 and abs((f[1]+f[3]/2)/scale-cy) < box[3]*1.2]
@@ -143,11 +168,19 @@ def track(path, spec, fps, size, progress=lambda f: None):
                     tracker = new_tracker()
                     tracker.init(small, tuple(int(round(v*scale)) for v in box))
                     found = True
-            lost = 0 if found else lost+1
+            gap = 1 if prev_index is None else max(1, index-prev_index)
+            lost = 0 if found else lost+gap
+            if prev_index is not None and gap > 1:
+                for mid in range(prev_index+1, index):
+                    frac = (mid-prev_index)/gap
+                    interp = tuple(prev_box[i]+(box[i]-prev_box[i])*frac for i in range(4))
+                    mid_lost = 0 if found else prev_lost+(mid-prev_index)
+                    boxes[mid] = (smooth(interp), mid_lost)
             boxes[index] = (smooth(box), lost)
-            index += 1
-            if index % 15 == 0:
+            prev_index, prev_box, prev_lost = index, box, lost
+            if (index-first) % max(step, 15) < step or index == last:
                 progress((index-first)/max(1, last-first))
+            index += 1
     finally:
         capture.release()
     return boxes

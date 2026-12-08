@@ -93,6 +93,11 @@ CREATE TABLE IF NOT EXISTS tiktok_jobs (
 );
 CREATE TABLE IF NOT EXISTS youtube_short_checks (clip_id TEXT PRIMARY KEY REFERENCES clips(id));
 CREATE TABLE IF NOT EXISTS clip_routes (clip_id TEXT PRIMARY KEY REFERENCES clips(id), destinations TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS clips_status_created ON clips(status,created_at DESC);
+CREATE INDEX IF NOT EXISTS jobs_status_published ON jobs(status,published_at DESC);
+CREATE INDEX IF NOT EXISTS song_matches_b ON song_matches(b);
+CREATE INDEX IF NOT EXISTS tiktok_jobs_status_sched ON tiktok_jobs(status,scheduled_at);
+CREATE INDEX IF NOT EXISTS tiktok_jobs_mirror ON tiktok_jobs(mirror_of);
 '''
 
 def route_allows(db, clip_id, platform):
@@ -162,6 +167,8 @@ def init():
             db.execute('ALTER TABLE jobs ADD COLUMN post_now_at REAL')
         if 'container_cover_ms' not in job_columns:
             db.execute('ALTER TABLE jobs ADD COLUMN container_cover_ms INTEGER')
+        db.execute('CREATE INDEX IF NOT EXISTS clips_batch ON clips(batch)')
+        db.execute('CREATE INDEX IF NOT EXISTS youtube_jobs_mirror ON youtube_jobs(mirror_of)')
         db.execute('INSERT OR IGNORE INTO settings VALUES(1,?)', (json.dumps(c.DEFAULTS),))
         stored = json.loads(db.execute('SELECT value FROM settings WHERE id=1').fetchone()[0])
         if 'hashtag_groups' not in stored:
