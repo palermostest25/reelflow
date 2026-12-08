@@ -78,3 +78,13 @@ def test_manual_approval_is_required_for_new_jobs():
     set_settings(require_approval=True)
     plan(NOW)
     assert all(not j['approved'] for j in jobs())
+
+def test_main_every_days_spaces_main_lane_and_extends_runway():
+    seed(4)
+    set_settings(conserve=False, main_per_day=1, main_every_days=2, trials_per_day=1, min_gap_days=0)
+    summary = plan(NOW)
+    tz = ZoneInfo('Australia/Perth')
+    main_days = sorted(datetime.fromtimestamp(j['scheduled_at'], tz).date() for j in jobs() if j['lane'] == 'main')
+    assert len(main_days) == 4
+    assert all((main_days[i+1] - main_days[i]).days >= 2 for i in range(len(main_days) - 1))
+    assert summary['runway_days'] == 8

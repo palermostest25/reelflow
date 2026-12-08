@@ -931,15 +931,39 @@ function attentionBar(data) {
   </aside>`;
 }
 
+function mainPaceKey(perDay, everyDays) {
+  const n = Number(perDay || 0), d = Math.max(1, Number(everyDays || 1));
+  return n <= 0 ? '0:1' : `${n}:${d}`;
+}
+
 function scheduleControls() {
   const s = { ...state.settings, ...scheduleDraft };
+  const current = mainPaceKey(s.main_per_day, s.main_every_days);
+  const presets = [
+    ['0:1', 'Off'],
+    ['1:7', '1 every week'],
+    ['1:4', '1 every 4 days'],
+    ['1:3', '1 every 3 days'],
+    ['1:2', '1 every 2 days'],
+    ['1:1', '1 per day'],
+    ['2:1', '2 per day'],
+    ['3:1', '3 per day'],
+    ['4:1', '4 per day'],
+    ['5:1', '5 per day'],
+  ];
+  if (!presets.some(([k]) => k === current)) {
+    const [n, d] = current.split(':').map(Number);
+    presets.push([current, d > 1 ? `${n} every ${d} days` : `${n} per day`]);
+  }
   return `<form id="schedule-form" class="schedule-controls">
-    <label>Preview days<input name="preview_days" type="number" min="1" max="90" required value="${s.preview_days}"></label>
-    <label>Trials per day<input name="trials_per_day" type="number" min="0" max="10" required value="${s.trials_per_day}"></label>
-    <label>Grid Reels per day<input name="main_per_day" type="number" min="0" max="10" required value="${s.main_per_day}"></label>
-    <button class="primary" type="submit">Save &amp; build</button>
-    <a href="#settings" class="button">Posting rules</a>
-    <p>Use 0 to turn off a lane. Saving keeps your publishing controls as they are.</p>
+    <label class="pace-main">Main posts <span class="label-hint">IG Grid · mirrors to YT Shorts &amp; TikTok</span>
+      <select name="main_pace">${presets.map(([val, label]) => `<option value="${val}" ${val === current ? 'selected' : ''}>${label}</option>`).join('')}</select>
+    </label>
+    <label>IG Trials / day <span class="label-hint">Instagram only</span><input name="trials_per_day" type="number" min="0" max="10" required value="${s.trials_per_day}"></label>
+    <label>Show days <span class="label-hint">Schedule preview</span><input name="preview_days" type="number" min="1" max="90" required value="${s.preview_days}"></label>
+    <button class="primary" type="submit">Save &amp; rebuild</button>
+    <a href="#settings" class="button">All rules</a>
+    <p>Main posts set the pace for Instagram Grid and any mirrored YouTube Shorts and TikTok posts. Trials are Instagram-only (use 0 to turn off). Saving won’t unpause publishing.</p>
   </form>`;
 }
 
@@ -1904,7 +1928,7 @@ function renderModelPicker(query = '') {
 function settingsView() {
   const s = state.settings;
   const topics = [
-    ['schedule', 'Schedule', `<section class="settings-section"><h2>Posting rules</h2>${field('timezone', 'Audience timezone', 'text', 'IANA name, e.g. Australia/Perth or Europe/London.')}${toggle('paused', 'Pause automatic Instagram posting')}${toggle('dry_run', 'Dry run', 'Prepare and review the queue without posting to Instagram.')}${toggle('require_approval', 'Require approval for new posts', 'Off means fully automatic.')}${toggle('trials_enabled', 'Publish Trial Reels', 'Every clip once; automatic graduation stays off.')}<div class="form-row">${field('trials_per_day', 'Trial Reels per day', 'number', '0 switches Trials off.', 'min="0" max="10"')}${field('main_per_day', 'Grid Reels per day', 'number', '0 switches grid posts off.', 'min="0" max="10"')}</div><div class="form-row">${field('preview_days', 'Schedule preview (days)', 'number', '', 'min="1" max="90"')}${field('min_gap_days', 'Same clip, lane gap (days)', 'number', '', 'min="0" max="90"')}</div>${field('song_gap_days', 'Days between clips of the same song', 'number', 'Manual slots and dated clips can override it.', 'min="0" max="30"')}<h3>Posting times</h3><div class="form-row">${field('posting_start_hour', 'First posting hour', 'number', '24-hour time.', 'min="0" max="22"')}${field('posting_end_hour', 'Last posting hour', 'number', 'Allow ≥ 90 min between posts per lane.', 'min="1" max="23"')}</div>${toggle('learn_timing', 'Learn posting times from engagement', 'Uses mature same-weekday observations; explores every 5th day.')}<h3>Preferred hour by weekday</h3><div class="week-hours">${['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d, i) => `<label>${d}<input type="number" name="hour_${i}" min="0" max="23" value="${s.schedule_hours[i]}" aria-label="${d} starting hour"></label>`).join('')}</div></section>`],
+    ['schedule', 'Schedule', `<section class="settings-section"><h2>Posting rules</h2>${field('timezone', 'Audience timezone', 'text', 'IANA name, e.g. Australia/Perth or Europe/London.')}${toggle('paused', 'Pause automatic Instagram posting')}${toggle('dry_run', 'Dry run', 'Prepare and review the queue without posting to Instagram.')}${toggle('require_approval', 'Require approval for new posts', 'Off means fully automatic.')}${toggle('trials_enabled', 'Publish Instagram Trial Reels', 'Instagram only. Every clip once; automatic graduation stays off.')}<div class="form-row">${field('main_per_day', 'Main posts per active day', 'number', 'IG Grid + mirrored YT Shorts & TikTok. 0 switches off.', 'min="0" max="10"')}${field('main_every_days', 'Main post every N days', 'number', '1 = every day, 2 = every 2 days, 7 = weekly.', 'min="1" max="14"')}</div><div class="form-row">${field('trials_per_day', 'Instagram Trials per day', 'number', 'Instagram only. 0 switches Trials off.', 'min="0" max="10"')}${field('preview_days', 'Schedule preview (days)', 'number', '', 'min="1" max="90"')}</div><div class="form-row">${field('min_gap_days', 'Same clip, lane gap (days)', 'number', '', 'min="0" max="90"')}${field('song_gap_days', 'Days between clips of the same song', 'number', 'Manual slots and dated clips can override it.', 'min="0" max="30"')}</div><h3>Posting times</h3><div class="form-row">${field('posting_start_hour', 'First posting hour', 'number', '24-hour time.', 'min="0" max="22"')}${field('posting_end_hour', 'Last posting hour', 'number', 'Allow ≥ 90 min between posts per lane.', 'min="1" max="23"')}</div>${toggle('learn_timing', 'Learn posting times from engagement', 'Uses mature same-weekday observations; explores every 5th day.')}<h3>Preferred hour by weekday</h3><div class="week-hours">${['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d, i) => `<label>${d}<input type="number" name="hour_${i}" min="0" max="23" value="${s.schedule_hours[i]}" aria-label="${d} starting hour"></label>`).join('')}</div></section>`],
     ['captions', 'Captions', `<section class="settings-section"><h2>Captions &amp; voice</h2><p>Your account’s previous posts lead. These notes steer tone and factual guardrails.</p>${field('brand_name', 'Account / brand name')}<label>What is this account about?<textarea name="business_context">${esc(s.business_context)}</textarea></label><label>Voice &amp; factual guardrails<textarea name="voice_notes" maxlength="4000">${esc(s.voice_notes)}</textarea></label><label>Custom caption instructions<textarea name="caption_instructions" maxlength="4000" placeholder="e.g. Dry humour, lowercase, one short sentence.">${esc(s.caption_instructions)}</textarea></label>${captionRules(s)}${captionProviderFields(s)}</section>${hashtagLibrary()}`],
     ['instagram', 'Collaborators', `${collaboratorSettings()}`],
     ['footage', 'Footage', `${reelPresentation()}${contentMix()}${multicamSettings()}`],
@@ -1976,11 +2000,22 @@ function bindForms() {
   document.querySelectorAll('[data-set-mode]').forEach(select => select.addEventListener('change', async () => { select.disabled = true; try { await api('/api/batches/' + encodeURIComponent(select.dataset.setMode), 'PATCH', { mode: select.value }); toast(select.value === 'next' ? 'Posting next, in order.' : 'Mixed into the queue.'); await refresh(true); } catch (e) { toast(e.message, true); select.disabled = false; } }));
   const scheduleForm = $('#schedule-form');
   if (scheduleForm) {
-    scheduleForm.addEventListener('input', () => { scheduleDraft = Object.fromEntries(['preview_days', 'trials_per_day', 'main_per_day'].map(k => [k, scheduleForm.elements.namedItem(k).value])); });
+    const readScheduleForm = form => {
+      const [main_per_day, main_every_days] = String(form.elements.namedItem('main_pace').value || '1:1').split(':').map(Number);
+      return {
+        preview_days: Number(form.elements.namedItem('preview_days').value),
+        trials_per_day: Number(form.elements.namedItem('trials_per_day').value),
+        main_per_day,
+        main_every_days,
+      };
+    };
+    const saveDraft = () => { scheduleDraft = readScheduleForm(scheduleForm); };
+    scheduleForm.addEventListener('input', saveDraft);
+    scheduleForm.addEventListener('change', saveDraft);
     scheduleForm.addEventListener('submit', async e => {
       e.preventDefault(); const form = e.currentTarget;
       await busy(e.submitter, async () => {
-        const values = Object.fromEntries(['preview_days', 'trials_per_day', 'main_per_day'].map(k => [k, Number(form.elements.namedItem(k).value)]));
+        const values = readScheduleForm(form);
         await api('/api/settings', 'PATCH', { values });
         scheduleDraft = null; toast('Schedule rebuilt.'); await refresh(true);
       });

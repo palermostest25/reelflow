@@ -596,7 +596,7 @@ def update_settings(body: SettingsPatch):
         ZoneInfo(s['timezone'])
         if s['drought_until']:
             datetime.strptime(s['drought_until'],'%Y-%m-%d')
-        assert 0<=s['trials_per_day']<=10 and 0<=s['main_per_day']<=10
+        assert 0<=s['trials_per_day']<=10 and 0<=s['main_per_day']<=10 and type(s['main_every_days']) is int and 1<=s['main_every_days']<=14
         assert 1<=s['preview_days']<=90 and 0<=s['low_watermark']<=365 and 0<=s['min_gap_days']<=90
         assert type(s['song_gap_days']) is int and 0<=s['song_gap_days']<=30
         assert 2<=s['conserve_every_days']<=14 and 1<=s['conserve_main_per_day']<=10 and 1<=s['conserve_trials_per_day']<=10

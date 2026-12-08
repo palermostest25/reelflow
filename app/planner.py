@@ -68,12 +68,15 @@ def conservation(s, main_count, now):
     if not s['conserve']:
         return 1
     cap = daily_limit(s, 'main') or daily_limit(s, 'trial')
-    return s['conserve_every_days'] if cap and (main_count <= s['low_watermark'] or (days and main_count < days*cap)) else 1
+    base_interval = max(1, int(s.get('main_every_days', 1))) if daily_limit(s, 'main') else 1
+    needed = math.ceil(days / base_interval) * cap if days and cap else 0
+    return s['conserve_every_days'] if cap and (main_count <= s['low_watermark'] or (needed and main_count < needed)) else 1
 
 def runway_days(s, main_count, trial_count, interval):
     lane, count = ('main', main_count) if daily_limit(s, 'main') else ('trial', trial_count)
     cap = daily_limit(s, lane, interval)
-    return math.ceil(count/cap)*interval if cap else 0
+    eff_interval = max(interval, int(s.get('main_every_days', 1))) if lane == 'main' else interval
+    return math.ceil(count/cap)*eff_interval if cap else 0
 
 LOOKAHEAD = 8
 SONG_MEMORY = 4
@@ -263,13 +266,14 @@ def plan(now=None, *, db=None):
             recent_songs = [meta[r['clip_id']]['song'] for r in reversed(history) if r['clip_id'] in meta]
             recent_kinds = [meta[r['clip_id']]['kind'] for r in reversed(history) if r['clip_id'] in meta]
             last = {'batch':meta[history[0]['clip_id']]['batch'] if history and history[0]['clip_id'] in meta else None,'category':None}
+            lane_interval = max(interval, int(s.get('main_every_days', 1))) if lane == 'main' else interval
             for offset in range(366):
                 if not pending:
                     break
                 cur_date = run_day + timedelta(days=offset)
                 if len(occupied_by_day.get(cur_date, ())) >= cap:
                     continue
-                if interval > 1 and any(0 < abs((cur_date - d).days) < interval for d in occupied_by_day):
+                if lane_interval > 1 and any(0 < abs((cur_date - d).days) < lane_interval for d in occupied_by_day):
                     continue
                 day = datetime.combine(cur_date, datetime.min.time(), tz)
                 hours, reason = hours_for(db, s, day, lane, cap, scores=scores)
@@ -295,7 +299,8 @@ def plan(now=None, *, db=None):
                         break
                     else:
                         continue
-                    db.execute('UPDATE jobs SET scheduled_at=?,reason=? WHERE id=?', (ts, ('Footage conservation · every %s days. ' % interval if interval > 1 else '') + reason, j['id']))
+                    prefix = ('Footage conservation · every %s days. ' % lane_interval) if interval > 1 else ('Every %s days · ' % lane_interval) if lane_interval > 1 else ''
+                    db.execute('UPDATE jobs SET scheduled_at=?,reason=? WHERE id=?', (ts, prefix + reason, j['id']))
                     lane_times[(j['clip_id'], lane)] = ts
                     occupied.append(ts)
                     occupied_by_day.setdefault(cur_date, []).append(ts)
