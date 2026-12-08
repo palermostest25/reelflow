@@ -250,6 +250,7 @@ def tick():
             log.warning('Story sharing skipped this pass.')
         try:
             tiktok.publish_due()
+            tiktok.notify_waiting()
         except Exception:
             log.warning('TikTok publishing skipped this pass.')
         media.scan()

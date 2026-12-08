@@ -176,8 +176,24 @@ def scan(background: BackgroundTasks):
 
 @router.post('/api/youtube/build-shorts')
 def build_shorts():
-    """Let an operator make review drafts from existing eligible footage on demand."""
-    return {'created':yt.scan_shorts(force=True)}
+    """Let an operator make review drafts (or queued Shorts if auto-approve is on) from existing eligible footage."""
+    created = yt.scan_shorts(force=True)
+    if created:
+        with connect(True) as db:
+            yt.plan(db, yt.preferences(db), time.time())
+    return {'created':created}
+
+
+@router.post('/api/youtube/jobs/approve-all')
+def approve_all_drafts():
+    """Approve all waiting YouTube drafts at once and place them on the schedule."""
+    now = time.time()
+    with connect(True) as db:
+        count = db.execute("UPDATE youtube_jobs SET status='queued',error='' WHERE status='draft'").rowcount
+        if count:
+            yt.plan(db, yt.preferences(db), now)
+            event(f'Approved {count} YouTube draft{"s" if count != 1 else ""} for the schedule.', db=db)
+    return {'approved': count}
 
 
 class ShortDraft(BaseModel):
@@ -202,7 +218,10 @@ def add_short(body: ShortDraft):
         clip = db.execute('SELECT * FROM clips WHERE id=?',(body.clip_id,)).fetchone()
         if clip['disabled'] or clip['status']!='ready' or clip['media_version']<yt.media.MEDIA_VERSION:
             raise HTTPException(409,'This clip changed. Refresh the library and try again.')
-        job_id = yt.add_draft(db,yt.preferences(db),'short',clip['id'],clip['name'],duration,caption=clip['caption'])
+        prefs = yt.preferences(db)
+        job_id = yt.add_draft(db,prefs,'short',clip['id'],clip['name'],duration,caption=clip['caption'],approve=prefs.auto_approve)
+        if prefs.auto_approve:
+            yt.plan(db, prefs, time.time())
     return {'id':job_id}
 
 

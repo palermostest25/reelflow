@@ -187,11 +187,16 @@ async function loadState() {
   });
 
   const att = state.attention || {};
-  const channelIssues = (att.ig_review || 0) + (att.yt_drafts || 0) + (att.tt_waiting || 0);
   const libIssues = (att.needs_caption || 0) + (att.clip_errors || 0);
-  setNavBadge('#nav-badge-channels', channelIssues, 'channels');
+  setNavBadge('#nav-badge-instagram', att.ig_review || 0, 'instagram');
+  setNavBadge('#nav-badge-youtube', att.yt_drafts || 0, 'youtube');
+  setNavBadge('#nav-badge-tiktok', att.tt_waiting || 0, 'tiktok');
   setNavBadge('#nav-badge-library', libIssues, 'library');
   setNavBadge('#nav-badge-queue', state.issues || 0, 'queue');
+  document.querySelectorAll('[data-channel-dot]').forEach(dot => {
+    const st = channelStatus(dot.dataset.channelDot).state;
+    dot.className = 'nav-dot ' + st;
+  });
 }
 
 async function refresh(preserveScroll = false) {
@@ -217,7 +222,7 @@ async function render() {
     else link.removeAttribute('aria-current');
   });
   const bc = $('#breadcrumb');
-  if (bc) bc.textContent = ['instagram', 'youtube', 'tiktok'].includes(page) ? 'Channels' : titles[page];
+  if (bc) bc.textContent = titles[page];
   const pauseBtn = $('#pause-button');
   if (pauseBtn) pauseBtn.hidden = page !== 'queue' && page !== 'instagram';
   document.title = titles[page] + ' — Reelflow';
@@ -246,19 +251,8 @@ async function render() {
 }
 
 function pageFrame(page, html) {
-  const att = state?.attention || {};
-  const channels = [
-    ['instagram', 'Instagram', channelStatus('instagram').state, att.ig_review || 0],
-    ['youtube', 'YouTube', channelStatus('youtube').state, att.yt_drafts || 0],
-    ['tiktok', 'TikTok', channelStatus('tiktok').state, att.tt_waiting || 0],
-  ];
   const logs = [['history', 'Published'], ['insights', 'Audience & voice'], ['activity', 'Activity log']];
   const settingsViews = ['settings', 'connections', 'connect-youtube', 'connect-tiktok'];
-  if (channels.some(([id]) => id === page)) {
-    return `<nav class="workspace-tabs" aria-label="Channels">${channels.map(([id, name, st, count]) =>
-      `<a href="#${id}" ${id === page ? 'aria-current="page"' : ''}><span class="tab-dot ${st}"></span>${name}${count ? `<span class="tab-pill-count">${count}</span>` : ''}</a>`
-    ).join('')}</nav>` + html;
-  }
   if (logs.some(([id]) => id === page)) {
     return `<nav class="workspace-tabs" aria-label="Records">${logs.map(([id, name]) =>
       `<a href="#${id}" ${id === page ? 'aria-current="page"' : ''}>${name}</a>`
@@ -431,10 +425,16 @@ function openDeskStatusSheet() {
           ? `<button type="button" class="button small" data-quick-pause="tiktok">${state.tiktok_paused ? icon('play') + 'Resume' : icon('pause') + 'Pause'}</button>`
           : `<a class="button small" href="#connect-tiktok">Connect</a>`}
       </div>
+      <div class="desk-sheet-row">
+        <div><strong>Alerts (ntfy)</strong><p class="help" style="margin:0">${s.ntfy_topic ? `Topic: ${esc(s.ntfy_topic)}` : 'Not configured — set a topic for failure &amp; OK alerts'}</p></div>
+        <a class="button small" href="#settings">${s.ntfy_topic ? 'Configure' : 'Set up'}</a>
+      </div>
     </div>
     <div class="drawer-actions">
+      ${s.multicam_enabled ? '<a class="button" href="#multicam">Multicam</a>' : ''}
+      <a class="button" href="#history">Records</a>
+      <a class="button" href="#settings">Settings</a>
       <a class="button" href="#connections">Connections</a>
-      <a class="button" href="#activity">Activity log</a>
       <button type="button" class="button danger" data-quick-logout>Sign out</button>
     </div>`;
   icons();
@@ -583,12 +583,13 @@ function youtubeMirrorSummary(data) {
 }
 
 function youtubeWorkspace(data) {
-  const controls = `<button class="button small" type="button" data-yt-control="build-shorts">Build Shorts</button><button class="primary small" type="button" data-yt-control="upload">${icon('plus')}Add full set</button>`;
-  const tabs = [['queue', 'Queue'], ['drafts', 'Review'], ['scheduled', 'Scheduled'], ['uploaded', 'History'], ['skipped', 'Skipped']];
+  const drafts = data.counts?.draft || 0;
+  const controls = `${drafts ? `<button class="primary small" type="button" data-yt-control="approve-all">Approve all drafts (${drafts})</button>` : ''}<button class="button small" type="button" data-yt-control="build-shorts">Build Shorts</button><button class="button small" type="button" data-yt-control="upload">${icon('plus')}Add full set</button>`;
+  const tabs = [['queue', 'Queue'], ['drafts', drafts ? `Review (${drafts})` : 'Review'], ['scheduled', 'Scheduled'], ['uploaded', 'History'], ['skipped', 'Skipped']];
   const emptyCopy = {
-    queue: ['No uploads in the queue', 'Add a finished set or open a square or vertical clip in Footage to create a Short.'],
+    queue: ['No uploads in the queue', 'Grid Reels mirror here automatically once YouTube is signed in, or add a full set / Short below.'],
     drafts: ['Nothing to review', 'New drafts and uploads that need attention will appear here.'],
-    scheduled: ['No scheduled uploads', 'Approve a draft to give it a slot.'],
+    scheduled: ['No scheduled uploads', 'Approve a draft or sync grid Reels to fill the schedule.'],
     uploaded: ['No uploads yet', 'Finished uploads will appear here with their visibility and a link to YouTube Studio.'],
     skipped: ['No skipped uploads', 'You can restore skipped drafts when you’re ready.'],
   }[youtubeView];
@@ -790,11 +791,18 @@ function bindYoutube() {
         toast(result.linked ? `${result.linked} upcoming Shorts follow grid Reels.` : 'No Shorts linked. Check mirroring notes below.');
         break;
       }
+      case 'approve-all': {
+        const result = await api('/api/youtube/jobs/approve-all', 'POST');
+        youtubeView = 'scheduled'; youtubeOffset = 0; await refresh();
+        toast(result.approved ? `Approved ${result.approved} YouTube draft${result.approved === 1 ? '' : 's'} for the schedule.` : 'No drafts waiting.');
+        break;
+      }
       case 'upload': chooseUpload('youtube'); break;
       case 'build-shorts': {
         const result = await api('/api/youtube/build-shorts', 'POST');
-        youtubeView = 'drafts'; youtubeOffset = 0; await render();
-        toast(result.created ? `${result.created} Short draft${result.created === 1 ? '' : 's'} added for review.` : 'No new eligible Shorts. Footage must be ready, square or vertical, and at most 3 minutes.'); break;
+        const auto = youtubeData?.preferences?.auto_approve;
+        youtubeView = auto ? 'scheduled' : 'drafts'; youtubeOffset = 0; await refresh();
+        toast(result.created ? `${result.created} Short${result.created === 1 ? '' : 's'} ${auto ? 'added to the schedule' : 'added for review'}.` : 'No new eligible Shorts. Footage must be ready, square or vertical, and at most 3 minutes.'); break;
       }
       case 'scan': toast((await api('/api/youtube/scan', 'POST')).message); break;
       case 'reconnect': {
@@ -829,7 +837,12 @@ function channelHeader(title, id, actions) {
   const { name, state: status } = channelStatus(id);
   const canPause = status === 'connected' || status === 'paused';
   const pauseLabel = status === 'paused' ? icon('play') + 'Resume' : icon('pause') + 'Pause';
-  return header(title, '', actions) + `<div class="channel-status-line">
+  const banner = status === 'disconnected'
+    ? `<aside class="notice"><p><strong>${title} isn’t signed in.</strong> Connect ${title} to mirror grid Reels and schedule uploads automatically.</p><a class="button small" href="${channelLinks[id]}">Connect ${title}</a></aside>`
+    : status === 'reconnect'
+      ? `<aside class="notice trial-blocked"><p><strong>${title} needs reconnecting.</strong> Sign in again so scheduled posts and mirroring can resume.</p><a class="button small" href="${channelLinks[id]}">Reconnect ${title}</a></aside>`
+      : '';
+  return header(title, '', actions) + banner + `<div class="channel-status-line">
     <div class="channel-status-identity">
       <strong>${esc(name || title)}</strong>
       ${badge(channelStates[status], status === 'connected' ? 'green' : status === 'reconnect' ? 'rust' : status === 'paused' ? 'amber' : '')}
@@ -1662,13 +1675,13 @@ function bindCollaborators() {
 }
 
 function tiktokWorkspace(data) {
-  const tabs = [['queue', 'Queue'], ['review', 'Review'], ['scheduled', 'Scheduled'], ['posted', 'History']];
   const waiting = state.attention?.tt_waiting || 0;
-  const actions = `${waiting ? `<button type="button" class="primary small" data-tiktok-review>Review waiting (${waiting})</button>` : ''}<a class="button small" href="#library">Choose footage</a>`;
+  const tabs = [['queue', 'Queue'], ['review', waiting ? `Review (${waiting})` : 'Review'], ['scheduled', 'Scheduled'], ['posted', 'History']];
+  const actions = `${waiting ? `<button type="button" class="primary small" data-tiktok-review>Approve waiting (${waiting})</button>` : ''}<a class="button small" href="#library">Choose footage</a>`;
   return channelHeader('TikTok', 'tiktok', actions) + `
  <section class="youtube-queue" aria-label="TikTok posts">
  ${channelQueueHeader('tiktok', tiktokView, tabs)}
- <p class="help">Mirrored posts copy the Reel’s time and caption. TikTok requires explicit privacy and music confirmation for each video.</p>
+ <p class="help">Mirrored posts copy your grid Reel’s time and caption. TikTok’s sharing rules require your explicit OK for audience, comments/duets/stitches, and music consent — you can approve the whole batch in one pass.</p>
  ${data.jobs.length ? data.jobs.map(job => {
     const status = job.status === 'published' ? 'Published' : job.status === 'processing' ? 'Sending' : job.error ? 'Needs attention' :
       !job.approved ? 'Needs OK' : job.scheduled_at ? 'Scheduled' : 'Unscheduled';
@@ -1695,7 +1708,7 @@ function tiktokSettingsBody(t) {
  <form id="tiktok-backend-form" style="margin-top:10px"><label>Publishing connection<select name="backend"><option value="direct" ${p.backend === 'direct' ? 'selected' : ''}>My TikTok developer app</option><option value="zernio" ${p.backend === 'zernio' ? 'selected' : ''}>Zernio</option></select></label><button class="button small" type="submit" style="margin-top:8px">Use this connection</button></form>
  ${p.backend === 'zernio' ? `<div class="connection"><div><strong>${t.zernio.key_set ? 'Zernio API key saved' : 'Add a Zernio key'}</strong><p>Stored encrypted; never returned to the browser.</p></div></div>
  <form id="zernio-key-form"><label>Zernio API key<input name="api_key" type="password" autocomplete="new-password" required placeholder="${t.zernio.key_set ? 'Enter a new key to replace' : 'Paste your Zernio API key'}"></label><button class="button small" type="submit" style="margin-top:8px">Save Zernio key</button></form>
- ${t.zernio.key_set ? `<form id="zernio-profile-form" style="margin-top:14px"><label>Zernio workspace profile <select name="profile_id" id="zernio-profiles" required><option value="">Loading profiles…</option></select></label><div class="inline-actions" style="margin-top:8px"><button class="button small" type="button" data-zernio-profiles>Reload profiles</button><button class="button small" type="submit">Use profile</button></div></form>
+ ${t.zernio.key_set ? `<form id="zernio-profile-form" style="margin-top:14px"><label>Zernio workspace profile <span>A profile is your Zernio workspace — loaded automatically from your API key.</span><select name="profile_id" id="zernio-profiles" required><option value="">Loading profiles…</option></select></label><div class="inline-actions" style="margin-top:8px"><button class="button small" type="button" data-zernio-profiles>Reload profiles</button><button class="button small" type="submit">Use profile</button></div></form>
  <div class="inline-actions" style="margin-top:14px">${t.zernio.profile_id ? `<a class="button" href="/auth/zernio/start">Connect TikTok through Zernio ${icon('arrow')}</a>` : '<span class="help">Choose a profile above to connect TikTok.</span>'}<button class="button small" type="button" data-zernio-refresh>Refresh accounts</button></div>
  <label class="field">TikTok account<select id="zernio-accounts"><option value="">Loading accounts…</option></select></label><button class="button small" type="button" data-zernio-select>Use selected account</button><p class="help">${t.zernio.selected_id ? `Selected: ${esc(t.zernio.label || t.zernio.selected_id)}` : 'Choose a connected TikTok account.'}</p>` : ''}`
  : `<details class="tiktok-app" ${t.app ? '' : 'open'}><summary>${t.app ? 'TikTok app saved' : '1. Add your TikTok app'}</summary>
@@ -1709,7 +1722,7 @@ function tiktokSettingsBody(t) {
  ${tog('mirror_grid', 'Post every grid Reel to TikTok too', 'At the same time as Instagram, with its caption.')}
  <label>Add to every TikTok caption<textarea name="caption_suffix" rows="2" maxlength="300" placeholder="Optional, e.g. a link-in-bio line">${esc(p.caption_suffix)}</textarea></label>
  <button class="primary" type="submit" style="margin-top:10px">Save TikTok settings</button></form>
- <div class="tiktok-review-cta"><p><strong>${t.counts.waiting || 0} TikTok post${t.counts.waiting === 1 ? '' : 's'} waiting for your OK.</strong></p><button type="button" class="button small" data-tiktok-review>Review TikTok posts</button></div>` : ''}`;
+ <div class="tiktok-review-cta"><p><strong>${t.counts.waiting || 0} TikTok post${t.counts.waiting === 1 ? '' : 's'} waiting for your OK.</strong></p><button type="button" class="button small" data-tiktok-review>Approve waiting posts</button></div>` : ''}`;
 }
 
 const TT_PRIVACY = { PUBLIC_TO_EVERYONE: 'Everyone', FOLLOWER_OF_CREATOR: 'Followers', MUTUAL_FOLLOW_FRIENDS: 'Friends', SELF_ONLY: 'Only me' };
@@ -1718,19 +1731,11 @@ async function openTikTokReview(focusId) {
   $('#editor-title').textContent = 'Review for TikTok';
   $('#editor-body').innerHTML = '<p class="loading">Checking your TikTok account…</p>';
   if (!$('#editor').open) $('#editor').showModal();
-  let info, pending, backend;
+  let info, pending;
   try {
-    [info, { posts: pending, backend }] = await Promise.all([api('/api/tiktok/creator'), api('/api/tiktok/pending')]);
+    [info, { posts: pending }] = await Promise.all([api('/api/tiktok/creator'), api('/api/tiktok/pending')]);
   } catch (e) {
     $('#editor-body').innerHTML = `<p class="editor-error">${esc(e.message)}</p><div class="drawer-actions"><a class="button" href="#connect-tiktok">TikTok connection</a></div>`;
-    return;
-  }
-  if (backend === 'zernio' && !focusId) {
-    const waiting = pending.filter(p => !p.approved);
-    $('#editor-body').innerHTML = waiting.length
-      ? `<p class="help">Open each video to check its content and caption before approving it for TikTok.</p><div class="tt-list">${waiting.map(p => `<button type="button" class="button" data-review-id="${p.id}">${esc(agendaTitle(p.name))} · Review video</button>`).join('')}</div>`
-      : '<p class="help">Nothing is waiting for TikTok approval.</p>';
-    $('#editor-body').querySelectorAll('[data-review-id]').forEach(b => b.addEventListener('click', () => openTikTokReview(Number(b.dataset.reviewId))));
     return;
   }
   const single = focusId ? pending.find(p => p.id === focusId) : null;

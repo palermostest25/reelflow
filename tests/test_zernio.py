@@ -170,3 +170,23 @@ def test_unknown_submission_is_held_to_avoid_duplicate(monkeypatch):
         row = db.execute('SELECT status,error FROM tiktok_jobs WHERE id=?', (job_id,)).fetchone()
         assert row['status'] == 'failed' and 'Check Zernio before retrying' in row['error']
     assert len([r for r in calls if r.url.path.endswith('/posts') and r.method == 'POST']) == 1
+
+
+def test_zernio_batch_approval_and_ntfy_alerts(monkeypatch):
+    setup_zernio(monkeypatch)
+    ids = seed(2)
+    now = time.time()
+    with connect(True) as db:
+        job_ids = [
+            db.execute("INSERT INTO tiktok_jobs(clip_id,caption,status,scheduled_at,created_at) VALUES(?,'Cap','queued',?,?)",
+                       (cid, now + 600, now)).lastrowid
+            for cid in ids
+        ]
+    tiktok.notify_waiting(now)
+    with connect() as db:
+        waiting_notice = db.execute("SELECT message,title FROM notices WHERE key LIKE 'tiktok-waiting:%'").fetchone()
+    assert waiting_notice and '2 TikTok posts need your OK' in waiting_notice['message']
+    tiktok.approve(job_ids, {'privacy': 'PUBLIC_TO_EVERYONE', 'comment': True})
+    with connect() as db:
+        approved = [r[0] for r in db.execute('SELECT approved FROM tiktok_jobs ORDER BY id').fetchall()]
+    assert approved == [1, 1]

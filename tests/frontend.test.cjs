@@ -131,7 +131,7 @@ test('a failed navigation clears the previous page and offers a retry', async ()
   assert.doesNotMatch(result[0],/Old schedule/);
   assert.match(result[1],/Queue is unavailable/);
   assert.match(result[1],/Try again/);
-  assert.equal(result[2],'Channels');
+  assert.equal(result[2],'TikTok');
 });
 
 test('schedule arrange mode focuses on lanes and library select mode keeps checkboxes visible', async () => {

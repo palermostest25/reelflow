@@ -38,7 +38,11 @@
         <a href="#queue" data-page="queue"><i data-icon="clock"></i><span>Schedule</span><span id="nav-badge-queue" class="nav-count" hidden></span></a>
         <a href="#library" data-page="library"><i data-icon="film"></i><span>Footage</span><span id="nav-badge-library" class="nav-count" hidden></span></a>
         <a href="#multicam" data-page="multicam" id="nav-multicam" hidden><i data-icon="camera"></i><span>Multicam</span></a>
-        <a href="#instagram" data-page="instagram" data-views="instagram youtube tiktok"><i data-icon="play"></i><span>Channels</span><span id="nav-badge-channels" class="nav-count" hidden></span></a>
+        <span class="nav-section-label">Channels</span>
+        <a href="#instagram" data-page="instagram"><span class="nav-dot" data-channel-dot="instagram"></span><span>Instagram</span><span id="nav-badge-instagram" class="nav-count" hidden></span></a>
+        <a href="#youtube" data-page="youtube"><span class="nav-dot" data-channel-dot="youtube"></span><span>YouTube</span><span id="nav-badge-youtube" class="nav-count" hidden></span></a>
+        <a href="#tiktok" data-page="tiktok"><span class="nav-dot" data-channel-dot="tiktok"></span><span>TikTok</span><span id="nav-badge-tiktok" class="nav-count" hidden></span></a>
+        <span class="nav-section-label">System</span>
         <a href="#history" data-page="history" data-views="history insights activity"><i data-icon="list"></i><span>Records</span></a>
         <a href="#settings" data-page="settings" data-views="settings connections connect-youtube connect-tiktok"><i data-icon="settings"></i><span>Settings</span></a>
       </nav>
@@ -61,6 +65,7 @@
             <span id="mode-badge" class="badge">Dry run</span>
           </button>
           <button id="pause-button" class="button small" type="button"><i data-icon="pause"></i>Paused</button>
+          <a id="mobile-settings-btn" class="icon-button mobile-only" href="#settings" aria-label="Settings"><i data-icon="settings"></i></a>
           <button id="mobile-upload-btn" class="primary small mobile-only" type="button" data-action="upload" aria-label="Add footage"><i data-icon="plus"></i><span>Add</span></button>
         </div>
       </header>
@@ -74,10 +79,9 @@
     <nav class="mobile-nav" aria-label="Mobile navigation">
       <a href="#queue" data-page="queue"><i data-icon="clock"></i><span>Schedule</span><b class="mobile-dot" data-dot="queue" hidden></b></a>
       <a href="#library" data-page="library"><i data-icon="film"></i><span>Footage</span><b class="mobile-dot" data-dot="library" hidden></b></a>
-      <a href="#multicam" data-page="multicam" id="mobile-nav-multicam" hidden><i data-icon="camera"></i><span>Multicam</span></a>
-      <a href="#instagram" data-page="instagram" data-views="instagram youtube tiktok"><i data-icon="play"></i><span>Channels</span><b class="mobile-dot" data-dot="channels" hidden></b></a>
-      <a href="#history" data-page="history" data-views="history insights activity"><i data-icon="list"></i><span>Records</span></a>
-      <a href="#settings" data-page="settings" data-views="settings connections connect-youtube connect-tiktok"><i data-icon="settings"></i><span>Settings</span></a>
+      <a href="#instagram" data-page="instagram"><span class="nav-dot" data-channel-dot="instagram"></span><span>Instagram</span><b class="mobile-dot" data-dot="instagram" hidden></b></a>
+      <a href="#youtube" data-page="youtube"><span class="nav-dot" data-channel-dot="youtube"></span><span>YouTube</span><b class="mobile-dot" data-dot="youtube" hidden></b></a>
+      <a href="#tiktok" data-page="tiktok"><span class="nav-dot" data-channel-dot="tiktok"></span><span>TikTok</span><b class="mobile-dot" data-dot="tiktok" hidden></b></a>
     </nav>
   </div>
 

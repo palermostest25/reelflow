@@ -312,4 +312,7 @@ def scan(now=None):
             with connect(True) as db:
                 db.execute("UPDATE clips SET status='error',error=? WHERE id=?",(message,clip['id']))
             event(clip['name']+': '+message,'error')
+            from . import notifications
+            notifications.enqueue('clip-error:'+clip['id'], f'Clip "{clip["name"]}" failed to prepare: {message}',
+                                  title='Reelflow · Footage needs attention', priority='high', tags='warning,film_strip')
     return imported

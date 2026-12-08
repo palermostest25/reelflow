@@ -157,6 +157,9 @@ def verify_connection():
             with connect(True) as db:
                 if credentials(db) == creds:
                     db.execute('UPDATE youtube_account SET error=? WHERE channel_id=?', (str(error),account['channel_id']))
+            notifications.enqueue('youtube-auth:'+time.strftime('%Y-%m-%d'),
+                                  'YouTube sign-in needs attention. Open Reelflow → YouTube to reconnect. '+str(error),
+                                  title='Reelflow · YouTube needs reconnect', priority='high', tags='warning,key')
         raise
     with connect(True) as db:
         if credentials(db) != creds:
@@ -259,6 +262,9 @@ def scan_sets(now):
                 add_draft(db,prefs,'set',key,path.name,duration,path=str(path),stamp=source_stamp(stat),
                           error=error,approve=prefs.auto_approve)
                 db.execute('UPDATE files SET done=1 WHERE path=?',(intake_key,))
+            if error:
+                notifications.enqueue('youtube-invalid:'+key, f'YouTube set "{path.name}" needs attention: {error}',
+                                      title='Reelflow · YouTube set invalid', priority='high', tags='warning,movie_camera')
             prepared += 1
             if prepared>=2:
                 return
@@ -292,7 +298,7 @@ def scan_shorts(force=False):
             if not route_allows(db, clip['id'], 'youtube'):
                 continue
             if not db.execute("SELECT 1 FROM youtube_jobs WHERE kind='short' AND source_key=?",(clip['id'],)).fetchone():
-                add_draft(db,prefs,'short',clip['id'],clip['name'],duration,caption=clip['caption'],approve=prefs.auto_approve and not force)
+                add_draft(db,prefs,'short',clip['id'],clip['name'],duration,caption=clip['caption'],approve=prefs.auto_approve)
                 created += 1
         if created >= (50 if force else 12):
             break
@@ -549,7 +555,8 @@ def fail_job(job, error):
         if state!='uploading' or attempts==1:
             event('YouTube upload #'+str(job['id'])+': '+str(error),'warning',db=db)
     if state in ('failed','uncertain'):
-        notifications.enqueue('youtube:'+str(job['id'])+':'+state,'YouTube upload needs attention in Reelflow. '+str(error))
+        notifications.enqueue('youtube:'+str(job['id'])+':'+state,'YouTube upload needs attention in Reelflow. '+str(error),
+                              title='Reelflow · YouTube failed', priority='high', tags='warning,movie_camera')
 
 
 def publish_due(now):
@@ -571,8 +578,10 @@ def publish_due(now):
         if job['kind']=='short' and job['status']=='queued':
             clip = db.execute('SELECT disabled,media_version,status FROM clips WHERE id=?',(job['source_key'],)).fetchone()
             if not clip or clip['disabled'] or clip['status']!='ready' or clip['media_version']<media.MEDIA_VERSION:
-                db.execute("UPDATE youtube_jobs SET status='failed',error=? WHERE id=?",
-                           ('The footage is excluded or its export is being rebuilt. Review it before retrying.',job['id']))
+                msg = 'The footage is excluded or its export is being rebuilt. Review it before retrying.'
+                db.execute("UPDATE youtube_jobs SET status='failed',error=? WHERE id=?", (msg, job['id']))
+                notifications.enqueue('youtube:'+str(job['id'])+':failed', 'YouTube Short needs attention: '+msg,
+                                      title='Reelflow · YouTube failed', priority='high', tags='warning,movie_camera')
                 return False
         db.execute("UPDATE youtube_jobs SET status='uploading' WHERE id=?",(job['id'],))
     try:
@@ -598,7 +607,9 @@ def tick():
         scan_shorts()
         with connect(True) as db:
             plan(db,preferences(db),now)
-        return publish_due(now)
+        active = publish_due(now)
+        notifications.flush()
+        return active
 
 
 def main():

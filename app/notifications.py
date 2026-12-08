@@ -3,9 +3,10 @@ from urllib.parse import quote
 import httpx
 from .db import connect, settings, secret, event
 
-def enqueue(key, message):
+def enqueue(key, message, *, title='', priority='', tags=''):
     with connect(True) as db:
-        db.execute("INSERT OR IGNORE INTO notices(key,message) VALUES(?,?)",(key,message))
+        db.execute("INSERT OR IGNORE INTO notices(key,message,title,priority,tags) VALUES(?,?,?,?,?)",
+                   (key, message, title or '', priority or '', tags or ''))
 
 def flush():
     s = settings()
@@ -16,7 +17,12 @@ def flush():
     token = secret('ntfy_token')
     for r in rows:
         from . import config as c
-        headers = {'Click':c.PUBLIC_URL,'Title':'Reelflow needs your attention','Tags':'movie_camera'}
+        title = (r['title'] if 'title' in r.keys() else '') or 'Reelflow needs your attention'
+        tags = (r['tags'] if 'tags' in r.keys() else '') or 'movie_camera'
+        priority = (r['priority'] if 'priority' in r.keys() else '') or ''
+        headers = {'Click':c.PUBLIC_URL,'Title':title,'Tags':tags}
+        if priority:
+            headers['Priority'] = priority
         if token:
             headers['Authorization'] = 'Bearer '+token
         try:

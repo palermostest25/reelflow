@@ -161,3 +161,8 @@ def test_grid_sync_counts_blockers_and_preserves_held_shorts(monkeypatch):
         with connect() as db:
             held = db.execute('SELECT status,mirror_of,scheduled_at FROM youtube_jobs WHERE source_key=?',(linked,)).fetchone()
             assert tuple(held)==('draft',None,None)
+        approved = client.post('/api/youtube/jobs/approve-all', headers=headers)
+        assert approved.status_code == 200 and approved.json()['approved'] == 2
+        with connect() as db:
+            statuses = [r[0] for r in db.execute('SELECT status FROM youtube_jobs').fetchall()]
+            assert statuses == ['queued', 'queued']

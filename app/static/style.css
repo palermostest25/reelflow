@@ -221,6 +221,27 @@ code {
   color: var(--accent);
 }
 .sidebar nav a.active .nav-count { background: rgba(255, 255, 255, .18); color: #fff; }
+.nav-section-label {
+  display: block;
+  margin: 14px 10px 4px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .07em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.nav-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--line-strong);
+  flex: none;
+  margin: 0 4px 0 3px;
+}
+.nav-dot.connected { background: var(--green); }
+.nav-dot.paused { background: var(--amber); }
+.nav-dot.reconnect { background: var(--rust); }
+.mobile-nav .nav-dot { margin: 4px 0 5px; width: 10px; height: 10px; }
 
 .sidebar-bottom {
   margin-top: auto;

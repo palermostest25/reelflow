@@ -167,6 +167,10 @@ def init():
             db.execute('ALTER TABLE jobs ADD COLUMN post_now_at REAL')
         if 'container_cover_ms' not in job_columns:
             db.execute('ALTER TABLE jobs ADD COLUMN container_cover_ms INTEGER')
+        notice_columns = {row['name'] for row in db.execute('PRAGMA table_info(notices)')}
+        for column in ('title', 'priority', 'tags'):
+            if column not in notice_columns:
+                db.execute(f"ALTER TABLE notices ADD COLUMN {column} TEXT DEFAULT ''")
         db.execute('CREATE INDEX IF NOT EXISTS clips_batch ON clips(batch)')
         db.execute('CREATE INDEX IF NOT EXISTS youtube_jobs_mirror ON youtube_jobs(mirror_of)')
         db.execute('INSERT OR IGNORE INTO settings VALUES(1,?)', (json.dumps(c.DEFAULTS),))

@@ -505,6 +505,9 @@ def run(job_id):
         message = str(exc) if isinstance(exc, (ValueError, RuntimeError, OSError)) else 'The edit failed unexpectedly.'
         update(job_id, status='failed', stage='Failed', message=message)
         event('Multicam edit failed: '+row['name']+'. '+message, 'error')
+        from . import notifications
+        notifications.enqueue('multicam-error:'+job_id, f'Multicam edit "{row["name"]}" failed: {message}',
+                              title='Reelflow · Multicam failed', priority='high', tags='warning,movie_camera')
 
 
 def summary(result):

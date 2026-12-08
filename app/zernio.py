@@ -196,4 +196,8 @@ def apply_post(job_id, post, now=None):
         db.execute('UPDATE tiktok_jobs SET '+','.join(k+'=?' for k in update)+' WHERE id=?', (*update.values(), job_id))
         if update['status'] == 'failed':
             event('TikTok post failed via Zernio: '+update['error'], 'error', db=db)
+    if update['status'] == 'failed':
+        from . import notifications
+        notifications.enqueue('tiktok-fail:'+str(job_id), 'TikTok post failed via Zernio: '+update['error'],
+                              title='Reelflow · TikTok failed', priority='high', tags='warning,movie_camera')
     return update

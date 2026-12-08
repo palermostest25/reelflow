@@ -20,7 +20,7 @@ from urllib.parse import urlencode
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal
-from . import config as c
+from . import config as c, notifications
 from .db import connect, secret, event, settings, route_allows
 
 AUTH = 'https://www.tiktok.com/v2/auth/authorize/'
@@ -127,6 +127,8 @@ def access_token():
         except TikTokError as exc:
             with connect(True) as db:
                 db.execute("UPDATE tiktok_account SET error=? WHERE id=1", ('Reconnect TikTok: '+str(exc),))
+            notifications.enqueue('tiktok-auth:'+time.strftime('%Y-%m-%d'), 'TikTok sign-in expired. Open Reelflow → Settings to reconnect TikTok. '+str(exc),
+                                  title='Reelflow · TikTok needs reconnect', priority='high', tags='warning,key')
             raise
     with connect(True) as db:
         store_tokens(db, data)
@@ -236,8 +238,6 @@ def approve(job_ids, choices):
         raise TikTokError('That audience isn’t available for this account right now.')
     with connect(True) as db:
         prefs = preferences(db)
-        if prefs.backend == 'zernio' and len(job_ids) != 1:
-            raise TikTokError('Review each Zernio TikTok video before approving it.')
         target = ''
         if prefs.backend == 'zernio':
             target = db.execute("SELECT value FROM runtime WHERE key='zernio_tiktok_account'").fetchone()
@@ -372,11 +372,35 @@ def publish_due(now=None):
             update['status'] = 'failed'
             with connect(True) as db:
                 event('TikTok post failed: '+str(exc), 'error', db=db)
+            notifications.enqueue('tiktok-fail:'+str(job['id']), 'TikTok post failed: '+str(exc),
+                                  title='Reelflow · TikTok failed', priority='high', tags='warning,movie_camera')
     except httpx.HTTPError:
         update = {'attempts': job['attempts']+1, 'next_attempt': now+300, 'error': 'TikTok could not be reached. Retrying.'}
     with connect(True) as db:
         db.execute('UPDATE tiktok_jobs SET '+','.join(k+'=?' for k in update)+' WHERE id=?', (*update.values(), job['id']))
     return True
+
+
+def notify_waiting(now=None):
+    """Alert via ntfy if unapproved TikTok posts are due now or within the next 2 hours."""
+    if c.DEMO:
+        return
+    now = now or time.time()
+    with connect() as db:
+        prefs = preferences(db)
+        if prefs.paused:
+            return
+        connected = (db.execute("SELECT 1 FROM tiktok_account WHERE id=1 AND error=''").fetchone() if prefs.backend == 'direct'
+                     else db.execute("SELECT 1 FROM runtime WHERE key='zernio_tiktok_account' AND value!=''").fetchone())
+        if not connected:
+            return
+        waiting = db.execute("""SELECT COUNT(*) FROM tiktok_jobs
+            WHERE status='queued' AND approved=0 AND scheduled_at IS NOT NULL AND scheduled_at<=?""", (now+7200,)).fetchone()[0]
+    if waiting:
+        day = time.strftime('%Y-%m-%d', time.gmtime(now))
+        notifications.enqueue('tiktok-waiting:'+day,
+                              f'{waiting} TikTok post{"s" if waiting != 1 else ""} need your OK before publishing. Open Reelflow → TikTok to approve.',
+                              title='Reelflow · TikTok needs your OK', priority='default', tags='bell,movie_camera')
 
 
 def state():
@@ -425,4 +449,7 @@ def publish_zernio(job, prefs, now):
             else:
                 db.execute("UPDATE tiktok_jobs SET status='failed',error=?,attempts=attempts+1 WHERE id=?", (str(exc), job['id']))
                 event('TikTok post needs attention via Zernio: '+str(exc), 'error', db=db)
+        if not job['publish_id']:
+            notifications.enqueue('tiktok-fail:'+str(job['id']), 'TikTok post needs attention via Zernio: '+str(exc),
+                                  title='Reelflow · TikTok failed', priority='high', tags='warning,movie_camera')
     return True
