@@ -278,3 +278,28 @@ def test_timing_and_type_validation():
 def test_folder_names_suggest_clip_types():
     from app.media import guess_kind
     assert [guess_kind(n) for n in ('Talking to camera','BTS Mojo','Promo NYE','Mojo 14 Nov')]==['talking','bts','promo','performance']
+
+def test_identical_audio_nukes_duplicate_and_shazam_groups_song(monkeypatch):
+    a, b, d = add_clips('upload:dup', 3)
+    with connect(True) as db:
+        db.execute('UPDATE clips SET media_version=1, duration=30')
+        for ts, cid in ((100, a), (200, b), (300, d)):
+            db.execute('UPDATE clips SET created_at=? WHERE id=?', (ts, cid))
+        db.execute("INSERT INTO jobs(clip_id,lane,status) VALUES(?,'main','queued')", (b,))
+    for cid in (a, b, d):
+        (c.DATA / 'media' / (cid + '.mp4')).write_bytes(b'fake mp4')
+    fp_same = np.arange(1, 121, dtype='<u4') * 1234567
+    fp_other = np.arange(1, 121, dtype='<u4') * 7654321
+    fps = {a: fp_same, b: fp_same.copy(), d: fp_other}
+    monkeypatch.setattr(songs, 'available', lambda: True)
+    monkeypatch.setattr(songs, 'fingerprint', lambda path: fps[path.stem])
+    monkeypatch.setattr(songs, 'recognize', lambda path, dur=0: 'Fred again.. — Delilah' if path.stem in (a, d) else '')
+    songs.analyse_pending()
+    with connect() as db:
+        rows = {r['id']: dict(r) for r in db.execute('SELECT id,disabled,song,error,audio_state FROM clips')}
+        b_jobs = db.execute('SELECT COUNT(*) FROM jobs WHERE clip_id=?', (b,)).fetchone()[0]
+        g = songs.groups(db)
+    assert rows[a]['disabled'] == 0 and rows[b]['disabled'] == 1 and 'Duplicate audio' in rows[b]['error']
+    assert b_jobs == 0
+    assert rows[a]['song'] == 'Fred again.. — Delilah' and rows[d]['song'] == 'Fred again.. — Delilah'
+    assert g[a] == g[d]

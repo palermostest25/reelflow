@@ -421,18 +421,48 @@ def fully_covered(cameras, a, b):
     return True
 
 
-def choose_clips(windows, count, mode='best'):
-    """Pick non-overlapping clip windows: the best `count`, or the whole set in order."""
+def overlaps_too_much(a, b, max_ratio=0.5):
+    """True if two clips overlap by >= max_ratio of the shorter clip or one encompasses the other."""
+    ov = min(a['end'], b['end']) - max(a['start'], b['start'])
+    if ov <= 1e-6:
+        return False
+    shorter = min(a['end'] - a['start'], b['end'] - b['start'])
+    if shorter <= 1e-6:
+        return True
+    encompasses = (a['start'] >= b['start'] - 1e-6 and a['end'] <= b['end'] + 1e-6) or \
+                  (b['start'] >= a['start'] - 1e-6 and b['end'] <= a['end'] + 1e-6)
+    return encompasses or (ov / shorter) >= max_ratio
+
+
+def dedupe_clip_groups(groups, max_ratio=0.5):
+    """Enforce across all clip length groups that no two clips overlap >= 50% or encompass each other."""
+    kept_all = []
+    result = []
+    for length, chosen in groups:
+        filtered = []
+        for w in chosen:
+            if any(overlaps_too_much(w, prev, max_ratio) for prev in kept_all):
+                continue
+            kept_all.append(w)
+            filtered.append(w)
+        result.append((length, filtered))
+    return result
+
+
+def choose_clips(windows, count, mode='best', avoid=()):
+    """Pick non-overlapping clip windows: the best `count`, or the whole set in order.
+    Never picks a window that overlaps >= 50% with or encompasses any window in `avoid`."""
     if mode == 'sequence':
         chosen, last = [], -1
         for w in windows:
-            if w['start'] >= last - 1e-6:
+            if w['start'] >= last - 1e-6 and not any(overlaps_too_much(w, a) for a in avoid):
                 chosen.append(w)
                 last = w['end']
         return chosen[:count] if count else chosen
     chosen = []
     for w in sorted(windows, key=lambda w: -w['score']):
-        if all(w['end'] <= c['start'] + 1e-6 or w['start'] >= c['end'] - 1e-6 for c in chosen):
+        if (all(w['end'] <= c['start'] + 1e-6 or w['start'] >= c['end'] - 1e-6 for c in chosen)
+                and not any(overlaps_too_much(w, a) for a in avoid)):
             chosen.append(w)
             if count and len(chosen) >= count:
                 break

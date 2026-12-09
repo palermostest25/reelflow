@@ -393,6 +393,20 @@ class ClipExportTests(unittest.TestCase):
         self.assertEqual(engine.clip_framing(cams[0], '9:16', 'bars')['mode'], 'pad')
         self.assertFalse(engine.is_vertical(cams[0])); self.assertTrue(engine.is_vertical(cams[1]))
 
+    def test_dedupe_clip_groups_blocks_overlap_and_encompassing(self):
+        groups = [
+            (30, [{'start': 10.0, 'end': 40.0, 'score': 1.0}]),
+            (15, [
+                {'start': 15.0, 'end': 30.0, 'score': 0.9},  # encompassed -> dropped
+                {'start': 30.0, 'end': 45.0, 'score': 0.8},  # 10s / 15s = 66% overlap -> dropped
+                {'start': 35.0, 'end': 50.0, 'score': 0.7},  # 5s / 15s = 33% overlap -> kept
+                {'start': 80.0, 'end': 95.0, 'score': 0.6},  # disjoint -> kept
+            ]),
+        ]
+        deduped = planner.dedupe_clip_groups(groups, max_ratio=0.5)
+        self.assertEqual([w['start'] for w in deduped[0][1]], [10.0])
+        self.assertEqual([w['start'] for w in deduped[1][1]], [35.0, 80.0])
+
 # ServerTests, AIGuidanceTests and SignInTests cover Multicam Studio's own web app, which Reelflow does not ship.
 
 if __name__ == '__main__':

@@ -1571,9 +1571,14 @@ def main(argv=None):
             groups = [(None, planner.social_clips(args.music, cameras, total, args.fps, args.clip_count, args.clip_mode,
                                                   args.clip_lengths, scores, args.clip_exclude))]
         else:
-            groups = [(length, planner.choose_clips(planner.window_scores(args.music, cameras, total, args.fps, length, scores,
-                                                                          'bar', args.clip_exclude),
-                                                    args.clip_count, args.clip_mode)) for length in args.clip_lengths]
+            groups, kept = [], []
+            for length in args.clip_lengths:
+                picked = planner.choose_clips(planner.window_scores(args.music, cameras, total, args.fps, length, scores,
+                                                                    'bar', args.clip_exclude),
+                                              args.clip_count, args.clip_mode, avoid=kept)
+                kept.extend(picked)
+                groups.append((length, picked))
+        groups = planner.dedupe_clip_groups(groups, max_ratio=0.5)
         for length, chosen in groups:
             for number, w in enumerate(chosen, 1):
                 index = len(clips) + 1
