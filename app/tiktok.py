@@ -36,6 +36,11 @@ class Preferences(BaseModel):
     mirror_grid: bool = True
     caption_suffix: str = Field(default='', max_length=300)
     backend: Literal['direct', 'zernio'] = 'direct'
+    auto_approve: bool = True
+    default_privacy: Literal['PUBLIC_TO_EVERYONE', 'FOLLOWER_OF_CREATOR', 'MUTUAL_FOLLOW_FRIENDS', 'SELF_ONLY'] = 'PUBLIC_TO_EVERYONE'
+    allow_comment: bool = True
+    allow_duet: bool = True
+    allow_stitch: bool = True
 
 
 class TikTokError(Exception):
@@ -49,11 +54,29 @@ def preferences(db):
     return Preferences.model_validate_json(row[0]) if row else Preferences()
 
 
+def _auto_approve_pending(db, prefs):
+    if not prefs.auto_approve:
+        return
+    target = ''
+    if prefs.backend == 'zernio':
+        row = db.execute("SELECT value FROM runtime WHERE key='zernio_tiktok_account'").fetchone()
+        target = row[0] if row else ''
+        if not target:
+            return
+    db.execute("""UPDATE tiktok_jobs SET privacy=?,allow_comment=?,allow_duet=?,allow_stitch=?,
+        brand_own=0,brand_paid=0,approved=1,approved_at=?,backend=?,target_account=?
+        WHERE approved=0 AND status IN ('queued','draft')""",
+               (prefs.default_privacy, int(prefs.allow_comment), int(prefs.allow_duet), int(prefs.allow_stitch),
+                time.time(), prefs.backend, target))
+
+
 def save_preferences(db, prefs):
     old = preferences(db)
     db.execute("INSERT OR REPLACE INTO runtime VALUES('tiktok_preferences',?)", (prefs.model_dump_json(),))
     if old.backend != prefs.backend:
         db.execute("UPDATE tiktok_jobs SET approved=0,approved_at=NULL WHERE status IN ('queued','failed','draft')")
+    if prefs.auto_approve:
+        _auto_approve_pending(db, prefs)
 
 
 def app_keys(db=None):
@@ -146,8 +169,24 @@ def add_job(db, clip, at=None, mirror_of=None, forced=False):
     existing = db.execute('SELECT * FROM tiktok_jobs WHERE clip_id=?', (clip['id'],)).fetchone()
     if existing:
         return existing['id']
+    prefs = preferences(db)
+    target = ''
+    auto = prefs.auto_approve
+    if auto and prefs.backend == 'zernio':
+        row = db.execute("SELECT value FROM runtime WHERE key='zernio_tiktok_account'").fetchone()
+        target = row[0] if row else ''
+        if not target:
+            auto = False
+    now = time.time()
+    if auto:
+        return db.execute("""INSERT INTO tiktok_jobs(clip_id,caption,status,scheduled_at,pinned,forced,mirror_of,created_at,
+            privacy,allow_comment,allow_duet,allow_stitch,brand_own,brand_paid,approved,approved_at,backend,target_account)
+            VALUES(?,?,'queued',?,1,?,?,?,?,?,?,?,0,0,1,?,?,?)""",
+            (clip['id'], clip['caption'], at, int(forced), mirror_of, now,
+             prefs.default_privacy, int(prefs.allow_comment), int(prefs.allow_duet), int(prefs.allow_stitch),
+             now, prefs.backend, target)).lastrowid
     return db.execute("""INSERT INTO tiktok_jobs(clip_id,caption,status,scheduled_at,pinned,forced,mirror_of,created_at)
-        VALUES(?,?,'queued',?,1,?,?,?)""", (clip['id'], clip['caption'], at, int(forced), mirror_of, time.time())).lastrowid
+        VALUES(?,?,'queued',?,1,?,?,?)""", (clip['id'], clip['caption'], at, int(forced), mirror_of, now)).lastrowid
 
 
 def mirror(db, now, horizon=30*86400):
@@ -159,6 +198,8 @@ def mirror(db, now, horizon=30*86400):
     if not prefs.mirror_grid or not connected:
         db.execute(stale)
         return
+    if prefs.auto_approve:
+        _auto_approve_pending(db, prefs)
     grid = db.execute("""SELECT j.id,j.clip_id,j.caption,j.status,COALESCE(j.published_at,j.scheduled_at) AS at,
         c.duration,c.caption AS clip_caption
         FROM jobs j JOIN clips c ON c.id=j.clip_id WHERE j.lane='main' AND c.disabled=0 AND j.held=0 AND j.post_now_at IS NULL
@@ -347,9 +388,17 @@ def publish_due(now=None):
                 duration = db.execute('SELECT duration FROM clips WHERE id=?', (job['clip_id'],)).fetchone()[0]
             if duration > info['max_seconds']:
                 raise TikTokError(f'This account can post videos up to {info["max_seconds"]} seconds on TikTok.')
-            if info['privacy_options'] and job['privacy'] not in info['privacy_options']:
-                raise TikTokError('The chosen audience is no longer available for this account. Approve the post again.')
-            publish_id = start_upload(dict(job), prefs, token)
+            job_dict = dict(job)
+            if info['privacy_options'] and job_dict['privacy'] not in info['privacy_options']:
+                if prefs.auto_approve:
+                    job_dict['privacy'] = info['privacy_options'][0]
+                else:
+                    raise TikTokError('The chosen audience is no longer available for this account. Approve the post again.')
+            if prefs.auto_approve:
+                job_dict['allow_comment'] = int(bool(job_dict['allow_comment']) and not info['comment_disabled'])
+                job_dict['allow_duet'] = int(bool(job_dict['allow_duet']) and not info['duet_disabled'])
+                job_dict['allow_stitch'] = int(bool(job_dict['allow_stitch']) and not info['stitch_disabled'])
+            publish_id = start_upload(job_dict, prefs, token)
             update = {'status': 'processing', 'publish_id': publish_id, 'next_attempt': now+20, 'error': ''}
         else:
             status, reason, post_id = check_status(job['publish_id'], token)
@@ -434,8 +483,17 @@ def publish_zernio(job, prefs, now):
             if not clip or clip['disabled'] or clip['status'] != 'ready':
                 raise zernio.ZernioError('The footage is excluded or not ready. Review it before retrying.')
             info = creator_info(force=True)
-            if clip['duration'] > info['max_seconds'] or job['privacy'] not in info['privacy_options']:
-                raise zernio.ZernioError('TikTok posting choices changed. Review and approve this post again.')
+            if clip['duration'] > info['max_seconds']:
+                raise zernio.ZernioError(f'This account can post videos up to {info["max_seconds"]} seconds on TikTok.')
+            if job['privacy'] not in info['privacy_options']:
+                if prefs.auto_approve and info['privacy_options']:
+                    job['privacy'] = info['privacy_options'][0]
+                else:
+                    raise zernio.ZernioError('TikTok posting choices changed. Review and approve this post again.')
+            if prefs.auto_approve:
+                job['allow_comment'] = int(bool(job['allow_comment']) and not info['comment_disabled'])
+                job['allow_duet'] = int(bool(job['allow_duet']) and not info['duet_disabled'])
+                job['allow_stitch'] = int(bool(job['allow_stitch']) and not info['stitch_disabled'])
             # Mark submission before the external POST; a crash cannot trigger a duplicate.
             with connect(True) as db:
                 db.execute("UPDATE tiktok_jobs SET status='processing',error='Submitting via Zernio; check Zernio before retrying.' WHERE id=?", (job['id'],))

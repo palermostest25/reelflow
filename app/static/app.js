@@ -520,10 +520,16 @@ function youtubeSetup(data) {
 
 function youtubePreferences(data) {
   const p = data.preferences;
+  const landscapeOptions = [
+    ['pad', 'Convert to 9:16 Short (blurred background, no crop)'],
+    ['original', 'Upload as regular horizontal video (16:9)'],
+    ['skip', 'Skip horizontal clips (vertical/square only)'],
+  ];
   return `<section class="youtube-panel" aria-labelledby="youtube-preferences-title">
  <details id="youtube-preferences" open><summary id="youtube-preferences-title">Automation &amp; defaults</summary>
  <form id="youtube-preferences-form">
-  ${youtubeToggle('mirror_grid', 'Mirror every Instagram Grid Reel as a Short', p.mirror_grid, 'Automatically queues a YouTube Short at the same time and caption as each Instagram Grid Reel (vertical/square clips up to 3 min).')}
+  ${youtubeToggle('mirror_grid', 'Mirror every Instagram Grid Reel to YouTube', p.mirror_grid, 'Automatically queues every Instagram Grid Reel up to 3 minutes at the same time and caption.')}
+  ${youtubeSelect('landscape_mode', 'Horizontal videos (like DJ sets)', landscapeOptions, p.landscape_mode || 'pad')}
   <h3>Defaults for new uploads</h3>
   <div class="form-row">${youtubeSelect('visibility', 'Visibility', youtubeOptions.visibility, p.visibility)}${youtubeSelect('category', 'Category', youtubeOptions.category, p.category)}</div>
   ${youtubeToggle('made_for_kids', 'Made for kids', p.made_for_kids)}
@@ -1754,9 +1760,16 @@ function tiktokSettingsBody(t) {
  ${acct ? `<form id="tiktok-prefs-form" class="channel-defaults"><h2>Posting defaults</h2>
  ${tog('paused', 'Pause TikTok posting', 'Nothing goes to TikTok while paused, except posts you place yourself.')}
  ${tog('mirror_grid', 'Post every grid Reel to TikTok too', 'At the same time as Instagram, with its caption.')}
+ ${tog('auto_approve', 'Auto-approve TikTok posts (hands-free)', 'Automatically approves mirrored and queued TikTok posts using the defaults below — no manual OK needed.')}
+ <label class="field">Default audience<select name="default_privacy">${Object.entries(TT_PRIVACY).map(([v, l]) => `<option value="${v}" ${(p.default_privacy || 'PUBLIC_TO_EVERYONE') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+ <div class="inline-actions" style="margin:6px 0 10px">
+  <label class="tt-check"><input type="checkbox" name="allow_comment" ${p.allow_comment !== false ? 'checked' : ''}>Comments</label>
+  <label class="tt-check"><input type="checkbox" name="allow_duet" ${p.allow_duet !== false ? 'checked' : ''}>Duet</label>
+  <label class="tt-check"><input type="checkbox" name="allow_stitch" ${p.allow_stitch !== false ? 'checked' : ''}>Stitch</label>
+ </div>
  <label>Add to every TikTok caption<textarea name="caption_suffix" rows="2" maxlength="300" placeholder="Optional, e.g. a link-in-bio line">${esc(p.caption_suffix)}</textarea></label>
  <button class="primary" type="submit" style="margin-top:10px">Save TikTok settings</button></form>
- <div class="tiktok-review-cta"><p><strong>${t.counts.waiting || 0} TikTok post${t.counts.waiting === 1 ? '' : 's'} waiting for your OK.</strong></p><button type="button" class="button small" data-tiktok-review>Approve waiting posts</button></div>` : ''}`;
+ ${t.counts.waiting ? `<div class="tiktok-review-cta"><p><strong>${t.counts.waiting} TikTok post${t.counts.waiting === 1 ? '' : 's'} waiting for your OK.</strong></p><button type="button" class="button small" data-tiktok-review>Approve waiting posts</button></div>` : ''}` : ''}`;
 }
 
 const TT_PRIVACY = { PUBLIC_TO_EVERYONE: 'Everyone', FOLLOWER_OF_CREATOR: 'Followers', MUTUAL_FOLLOW_FRIENDS: 'Friends', SELF_ONLY: 'Only me' };

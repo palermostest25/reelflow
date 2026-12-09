@@ -40,7 +40,7 @@ def test_explicit_destinations_share_the_grid_slot_and_respect_exclusions(monkey
             tt = db.execute("SELECT scheduled_at,approved,mirror_of FROM tiktok_jobs WHERE clip_id=?",(clip_id,)).fetchone()
             assert ig['scheduled_at'] == yt['scheduled_at'] == tt['scheduled_at']
             assert yt['status']=='queued' and yt['mirror_of']==tt['mirror_of']==ig['id']
-            assert tt['approved']==0
+            assert tt['approved']==1
         response = client.post(f'/api/clips/{clip_id}/destinations',headers=headers,
             json={'destinations':['youtube'],'action':'queue'})
         assert response.status_code == 200,response.text

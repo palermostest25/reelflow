@@ -44,6 +44,7 @@ class Preferences(BaseModel):
     category: Literal['10', '22', '24'] = '22'
     description_footer: str = Field(default='', max_length=2000)
     mirror_grid: bool = True   # Every Instagram grid Reel also goes out as a Short at the same time.
+    landscape_mode: Literal['pad', 'original', 'skip'] = 'pad'  # 'pad' = 9:16 blurred Short, 'original' = 16:9 video, 'skip' = vertical/square only.
 
 
 class YouTubeError(Exception):
@@ -179,8 +180,13 @@ def source_stamp(stat):
     return f'{stat.st_size}:{stat.st_mtime_ns}'
 
 
-def job_path(job):
+def job_path(job, *, for_upload=False, landscape_mode='pad'):
     if job['kind']=='short':
+        if for_upload and landscape_mode == 'pad':
+            try:
+                return media.short_pad_video(job['source_key'])
+            except ValueError as exc:
+                raise YouTubeError(str(exc)) from None
         return c.DATA/'media'/(job['source_key']+'.mp4')
     path = Path(job['source_path'])
     resolved = path.resolve()
@@ -190,11 +196,13 @@ def job_path(job):
     return path
 
 
-def short_format(duration, width, height):
-    return 0 < duration <= 180 and 0 < width <= height
+def short_format(duration, width, height, landscape_mode='pad'):
+    if not (0 < duration <= 180 and width > 0 and height > 0):
+        return False
+    return width <= height if landscape_mode == 'skip' else True
 
 
-def short_info(clip):
+def short_info(clip, landscape_mode='pad'):
     if clip['status']!='ready' or clip['disabled'] or clip['media_version']<media.MEDIA_VERSION:
         raise YouTubeError('Choose an included clip with a finished export and caption.')
     path = c.DATA/'media'/(clip['id']+'.mp4')
@@ -204,8 +212,8 @@ def short_info(clip):
         duration, width, height = media.video_info(path)
     except (ValueError, OSError, TimeoutExpired, KeyError, TypeError):
         raise YouTubeError('The clip export is unavailable. Rebuild it from the Footage library.', retry=True) from None
-    if not short_format(duration, width, height):
-        raise YouTubeError('YouTube Shorts need a square or vertical export up to 3 minutes.')
+    if not short_format(duration, width, height, landscape_mode):
+        raise YouTubeError('YouTube Shorts need a video up to 3 minutes' + (' (square or vertical).' if landscape_mode == 'skip' else '.'))
     return duration
 
 
@@ -275,10 +283,12 @@ def scan_sets(now):
 
 def scan_shorts(force=False):
     with connect() as db:
-        if not force and not preferences(db).auto_shorts:
+        prefs = preferences(db)
+        if not force and not prefs.auto_shorts:
             return 0
-        clips = db.execute("""SELECT c.* FROM clips c WHERE c.status='ready' AND c.disabled=0 AND c.media_version>=?
-            AND c.duration > 0 AND c.duration <= 180 AND c.width > 0 AND c.width <= c.height
+        aspect_sql = 'AND c.width <= c.height' if prefs.landscape_mode == 'skip' else ''
+        clips = db.execute(f"""SELECT c.* FROM clips c WHERE c.status='ready' AND c.disabled=0 AND c.media_version>=?
+            AND c.duration > 0 AND c.duration <= 180 AND c.width > 0 AND c.height > 0 {aspect_sql}
             AND NOT EXISTS (SELECT 1 FROM youtube_jobs WHERE kind='short' AND source_key=c.id)
             AND NOT EXISTS (SELECT 1 FROM clip_routes r WHERE r.clip_id=c.id
                 AND NOT EXISTS(SELECT 1 FROM json_each(r.destinations) WHERE value='youtube'))
@@ -288,7 +298,7 @@ def scan_shorts(force=False):
         if not (c.DATA/'media'/(clip['id']+'.mp4')).is_file():
             continue
         duration = clip['duration']
-        if not short_format(duration, clip['width'], clip['height']):
+        if not short_format(duration, clip['width'], clip['height'], prefs.landscape_mode):
             continue
         with connect(True) as db:
             prefs = preferences(db)
@@ -358,6 +368,7 @@ def grid_reels(db, start, end):
 
 def mirror_status(db, now):
     counts = Counter()
+    prefs = preferences(db)
     routes = {r['clip_id']: set(json.loads(r['destinations'])) for r in db.execute('SELECT clip_id,destinations FROM clip_routes')}
     shorts = {r['source_key']: r for r in db.execute("SELECT source_key,mirror_of,status FROM youtube_jobs WHERE kind='short'")}
     for clip in grid_reels(db, now, now+30*86400):
@@ -375,7 +386,7 @@ def mirror_status(db, now):
                 counts['separate'] += 1
         elif clip['status']!='ready' or clip['media_version']<media.MEDIA_VERSION:
             counts['preparing'] += 1
-        elif not short_format(clip['duration'],clip['width'],clip['height']):
+        elif not short_format(clip['duration'],clip['width'],clip['height'],prefs.landscape_mode):
             counts['format'] += 1
         elif not (c.DATA/'media'/(clip['id']+'.mp4')).is_file():
             counts['missing'] += 1
@@ -388,7 +399,7 @@ def mirror(db, now, horizon=30*86400):
     """Keep a YouTube Short beside every scheduled Instagram grid Reel, at the same time.
 
     The Short follows its Reel when the planner or a drag moves it. A Short you move yourself stops
-    following. Clips that cannot be Shorts (landscape or over 3 minutes) are skipped.
+    following. Horizontal clips up to 3 minutes are converted to 9:16 blurred Shorts on upload by default.
     """
     prefs = preferences(db)
     account = db.execute("SELECT error FROM youtube_account WHERE id=1").fetchone()
@@ -420,7 +431,7 @@ def mirror(db, now, horizon=30*86400):
             continue  # Too late to go out together.
         if clip['status'] != 'ready' or clip['media_version'] < media.MEDIA_VERSION:
             continue
-        if not short_format(clip['duration'], clip['width'], clip['height']):
+        if not short_format(clip['duration'], clip['width'], clip['height'], prefs.landscape_mode):
             continue
         if not (c.DATA/'media'/(clip['id']+'.mp4')).is_file():
             continue
@@ -497,7 +508,9 @@ def complete(job, video_id, visibility, db):
 
 
 def transfer(client, headers, job):
-    path = job_path(job)
+    with connect() as db:
+        landscape_mode = preferences(db).landscape_mode
+    path = job_path(job, for_upload=True, landscape_mode=landscape_mode)
     session_key = 'youtube_upload:'+str(job['id'])
     url = secret(session_key)
     with path.open('rb') as stream:

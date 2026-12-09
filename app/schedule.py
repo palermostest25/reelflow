@@ -82,11 +82,12 @@ def youtube_short(db, clip, at):
             raise PlaceError('This clip is already on YouTube.')
         short_id = short['id']
     else:
+        prefs = yt.preferences(db)
         try:
-            duration = yt.short_info(clip)
+            duration = yt.short_info(clip, prefs.landscape_mode)
         except yt.YouTubeError as exc:
             raise PlaceError(str(exc)) from None
-        short_id = yt.add_draft(db, yt.preferences(db), 'short', clip['id'], clip['name'], duration, caption=clip['caption'])
+        short_id = yt.add_draft(db, prefs, 'short', clip['id'], clip['name'], duration, caption=clip['caption'])
     db.execute("""UPDATE youtube_jobs SET scheduled_at=?,status='queued',pinned=1,forced=1,mirror_of=NULL,error='',
         next_attempt=0 WHERE id=?""", (at, short_id))
     return short_id
@@ -245,6 +246,7 @@ def tray(query='', offset=0, limit=40):
             WHERE c.status='ready' AND c.disabled=0 AND c.name LIKE ?
             ORDER BY (CASE WHEN jm.status='published' THEN 1 ELSE 0 END + CASE WHEN jt.status='published' THEN 1 ELSE 0 END), c.created_at DESC
             LIMIT ? OFFSET ?""", (like, limit, offset))]
+        landscape_mode = yt.preferences(db).landscape_mode
     for clip in clips:
-        clip['short_ok'] = clip['width'] <= clip['height'] and 0 < clip['duration'] <= 180
+        clip['short_ok'] = yt.short_format(clip['duration'], clip['width'], clip['height'], landscape_mode)
     return {'held': held, 'drafts': drafts, 'footage': clips}

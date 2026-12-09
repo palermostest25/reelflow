@@ -113,6 +113,37 @@ def repair_dimensions(db, clip_ids=None):
             fixed += 1
     return fixed
 
+def short_pad_video(clip_id):
+    """Return a 9:16 blurred-background MP4 for horizontal clips so YouTube classifies them as Shorts."""
+    src = c.DATA/'media'/(clip_id+'.mp4')
+    if not src.is_file():
+        raise ValueError('Clip export is missing.')
+    _, w, h = video_info(src)
+    if w <= h:
+        return src
+    out = c.DATA/'media'/(clip_id+'-short.mp4')
+    if out.is_file() and out.stat().st_mtime >= src.stat().st_mtime and out.stat().st_size > 0:
+        return out
+    quality = settings()['export_quality']
+    vf = ('[0:v]split=2[bg][fg];'
+          '[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=24:4[b];'
+          '[fg]scale=1080:-2[f];'
+          '[b][f]overlay=(W-w)/2:(H-h)/2,setsar=1')
+    with TemporaryDirectory(prefix='.short-', dir=c.DATA) as workspace:
+        temp = Path(workspace) / (clip_id + '-short.mp4')
+        def encode(gpu_ok):
+            run(['ffmpeg','-hide_banner','-loglevel','error','-y','-i',str(src),
+                 '-filter_complex',vf,'-map','0:a:0?',*video_encoder(quality,gpu_ok),
+                 '-pix_fmt','yuv420p','-c:a','copy','-movflags','+faststart','-threads','2',str(temp)], 600)
+        try:
+            encode(use_gpu())
+        except ValueError:
+            if not use_gpu():
+                raise
+            encode(False)
+        os.replace(temp, out)
+    return out
+
 def fit_frame(limit):
     # FFmpeg applies display rotation before filtering; account for non-square source pixels too.
     width = 'iw*if(gt(sar,0),sar,1)'

@@ -208,12 +208,13 @@ def add_short(body: ShortDraft):
     with connect() as db:
         existing = db.execute("SELECT id FROM youtube_jobs WHERE kind='short' AND source_key=?",(body.clip_id,)).fetchone()
         clip = db.execute('SELECT * FROM clips WHERE id=?',(body.clip_id,)).fetchone()
+        landscape_mode = yt.preferences(db).landscape_mode
     if existing:
         return {'id':existing['id']}
     if not clip:
         raise HTTPException(404,'Clip not found.')
     try:
-        duration = yt.short_info(clip)
+        duration = yt.short_info(clip, landscape_mode)
     except yt.YouTubeError as error:
         raise HTTPException(422,str(error)) from None
     with connect(True) as db:

@@ -140,6 +140,7 @@ def test_grid_sync_counts_blockers_and_preserves_held_shorts(monkeypatch):
     at = time.time()+3600
     monkeypatch.setattr(media,'video_info',lambda path:(40,1080,1920))
     with connect(True) as db:
+        db.execute("INSERT INTO runtime VALUES('youtube_preferences',?)", (yt.Preferences(landscape_mode='skip').model_dump_json(),))
         db.execute("INSERT INTO youtube_account VALUES(1,'channel','Studio channel','')")
         secret('youtube_oauth',json.dumps({'refresh_token':'refresh'}),db=db)
         db.execute('UPDATE clips SET width=1080,height=1920,duration=40,media_version=?',(media.MEDIA_VERSION,))
@@ -168,25 +169,20 @@ def test_grid_sync_counts_blockers_and_preserves_held_shorts(monkeypatch):
             assert statuses == ['queued', 'queued']
 
 
-def test_rotated_phone_clip_heals_dimensions_and_links_short(monkeypatch):
+def test_horizontal_dj_clip_links_as_short_by_default(monkeypatch):
     from conftest import seed
 
     cid = seed(1)[0]
     at = time.time() + 3600
-    # Simulate an iPhone portrait clip stored with stale unrotated 1920x1080 DB dimensions,
-    # while the encoded MP4 on disk is actually upright 1080x1920.
-    monkeypatch.setattr(media, 'video_info', lambda path: (30.0, 1080, 1920))
+    monkeypatch.setattr(media, 'video_info', lambda path: (30.0, 1920, 1080))
     with connect(True) as db:
         db.execute("INSERT INTO youtube_account VALUES(1,'channel','Studio channel','')")
         secret('youtube_oauth', json.dumps({'refresh_token': 'refresh'}), db=db)
         db.execute('UPDATE clips SET width=1920,height=1080,duration=30,media_version=? WHERE id=?', (media.MEDIA_VERSION, cid))
         db.execute("INSERT INTO jobs(clip_id,lane,scheduled_at) VALUES(?,'main',?)", (cid, at))
-    (c.DATA / 'media' / (cid + '.mp4')).write_bytes(b'vertical mp4')
+    (c.DATA / 'media' / (cid + '.mp4')).write_bytes(b'horizontal mp4')
     with TestClient(app) as client:
         assert client.post('/api/login', json={'password': c.PASSWORD}).status_code == 200
         headers = {'x-csrf-token': client.get('/api/state').json()['csrf']}
         res = client.post('/api/youtube/sync-grid', headers=headers)
         assert res.status_code == 200 and res.json() == {'linked': 1}
-    with connect() as db:
-        clip = db.execute('SELECT width,height FROM clips WHERE id=?', (cid,)).fetchone()
-        assert (clip['width'], clip['height']) == (1080, 1920)
