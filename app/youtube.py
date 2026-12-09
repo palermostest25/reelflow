@@ -128,6 +128,9 @@ def connect_channel(code, verifier, creds):
         secret('youtube_oauth',json.dumps({**creds,'refresh_token':token['refresh_token']}),db=db)
         db.execute("INSERT OR REPLACE INTO youtube_account VALUES(1,?,?,'')",(channel_id,title))
         event('YouTube channel connected: '+title,db=db)
+        now = time.time()
+        mirror(db, now)
+        plan(db, preferences(db), now)
 
 
 def verify_connection():
@@ -605,6 +608,7 @@ def tick():
         scan_sets(now)
         scan_shorts()
         with connect(True) as db:
+            mirror(db, now)
             plan(db,preferences(db),now)
         active = publish_due(now)
         notifications.flush()

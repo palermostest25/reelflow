@@ -14,27 +14,30 @@ def flush():
         return
     with connect() as db:
         rows = db.execute("SELECT * FROM notices WHERE status='pending' AND last_attempt<? ORDER BY rowid LIMIT 5",(time.time()-300,)).fetchall()
+    if not rows:
+        return
     token = secret('ntfy_token')
-    for r in rows:
-        from . import config as c
-        title = (r['title'] if 'title' in r.keys() else '') or 'Reelflow needs your attention'
-        tags = (r['tags'] if 'tags' in r.keys() else '') or 'movie_camera'
-        priority = (r['priority'] if 'priority' in r.keys() else '') or ''
-        headers = {'Click':c.PUBLIC_URL,'Title':title,'Tags':tags}
-        if priority:
-            headers['Priority'] = priority
-        if token:
-            headers['Authorization'] = 'Bearer '+token
-        try:
-            with httpx.Client(timeout=15) as client:
-                response = client.post(s['ntfy_url'].rstrip('/')+'/'+quote(s['ntfy_topic'],safe=''),content=r['message'].encode(),headers=headers)
+    from . import config as c
+    endpoint = s['ntfy_url'].rstrip('/')+'/'+quote(s['ntfy_topic'],safe='')
+    with httpx.Client(timeout=15) as client:
+        for r in rows:
+            title = (r['title'] if 'title' in r.keys() else '') or 'Reelflow needs your attention'
+            tags = (r['tags'] if 'tags' in r.keys() else '') or 'movie_camera'
+            priority = (r['priority'] if 'priority' in r.keys() else '') or ''
+            headers = {'Click':c.PUBLIC_URL,'Title':title,'Tags':tags}
+            if priority:
+                headers['Priority'] = priority
+            if token:
+                headers['Authorization'] = 'Bearer '+token
+            try:
+                response = client.post(endpoint,content=r['message'].encode(),headers=headers)
                 response.raise_for_status()
-            with connect(True) as db:
-                db.execute("UPDATE notices SET status='sent',sent_at=?,attempts=attempts+1,last_attempt=? WHERE key=?",(time.time(),time.time(),r['key']))
-            event('Notification sent: '+r['message'])
-        except Exception:
-            with connect(True) as db:
-                db.execute('UPDATE notices SET attempts=attempts+1,last_attempt=? WHERE key=?',(time.time(),r['key']))
+                with connect(True) as db:
+                    db.execute("UPDATE notices SET status='sent',sent_at=?,attempts=attempts+1,last_attempt=? WHERE key=?",(time.time(),time.time(),r['key']))
+                event('Notification sent: '+r['message'])
+            except Exception:
+                with connect(True) as db:
+                    db.execute('UPDATE notices SET attempts=attempts+1,last_attempt=? WHERE key=?',(time.time(),r['key']))
 
 def stock_alert(summary):
     s = settings()

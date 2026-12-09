@@ -236,12 +236,14 @@ def tray(query='', offset=0, limit=40):
                        WHERE t.status='draft' ORDER BY t.created_at DESC LIMIT 100""")]
         like = '%' + query.strip().replace('%', '') + '%'
         clips = [dict(r) for r in db.execute("""SELECT c.id,c.name,c.duration,c.width,c.height,c.caption,
-            (SELECT status FROM jobs WHERE clip_id=c.id AND lane='main') AS main,
-            (SELECT status FROM jobs WHERE clip_id=c.id AND lane='trial') AS trial,
-            (SELECT status FROM youtube_jobs WHERE kind='short' AND source_key=c.id) AS youtube,
-            (SELECT status FROM tiktok_jobs WHERE clip_id=c.id) AS tiktok
-            FROM clips c WHERE c.status='ready' AND c.disabled=0 AND c.name LIKE ?
-            ORDER BY (SELECT COUNT(*) FROM jobs WHERE clip_id=c.id AND status='published'), c.created_at DESC
+            jm.status AS main, jt.status AS trial, y.status AS youtube, t.status AS tiktok
+            FROM clips c
+            LEFT JOIN jobs jm ON jm.clip_id=c.id AND jm.lane='main'
+            LEFT JOIN jobs jt ON jt.clip_id=c.id AND jt.lane='trial'
+            LEFT JOIN youtube_jobs y ON y.kind='short' AND y.source_key=c.id
+            LEFT JOIN tiktok_jobs t ON t.clip_id=c.id
+            WHERE c.status='ready' AND c.disabled=0 AND c.name LIKE ?
+            ORDER BY (CASE WHEN jm.status='published' THEN 1 ELSE 0 END + CASE WHEN jt.status='published' THEN 1 ELSE 0 END), c.created_at DESC
             LIMIT ? OFFSET ?""", (like, limit, offset))]
     for clip in clips:
         clip['short_ok'] = clip['width'] <= clip['height'] and 0 < clip['duration'] <= 180

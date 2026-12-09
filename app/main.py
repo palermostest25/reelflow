@@ -19,6 +19,7 @@ from fastapi import FastAPI, Request, HTTPException, UploadFile, BackgroundTasks
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 from . import config as c
 from .db import init, connect, settings, secret, event, runtime
@@ -78,6 +79,7 @@ async def guard(request: Request, call_next):
 
 # Session must wrap guard, so signed session is available to every route.
 app.add_middleware(SessionMiddleware,secret_key=c.SECRET or 'not-configured',session_cookie='reelflow',same_site='lax',https_only=c.PUBLIC_URL.startswith('https://'),max_age=12*3600)
+app.add_middleware(GZipMiddleware,minimum_size=500)
 
 @app.get('/static/build/{digest}/{filename}')
 def versioned_asset(digest: str, filename: str):
@@ -95,8 +97,8 @@ def index():
 def health():
     try:
         with connect() as db:
-            db.execute('SELECT 1').fetchone()
-        beat = float(runtime('heartbeat') or 0)
+            row = db.execute("SELECT value FROM runtime WHERE key='heartbeat'").fetchone()
+        beat = float(row[0] or 0) if row else 0.0
         return {'status':'ok','worker_alive':time.time()-beat<180,'version':c.VERSION,'revision':c.REVISION}
     except Exception:
         return JSONResponse({'status':'unavailable'},503)
@@ -208,15 +210,15 @@ def channel_state(has_account, connected, paused):
 @app.get('/api/schedule')
 def schedule(days: int = None):
     """Read the actual persisted queue, grouped in the audience's local calendar."""
-    s = settings()
-    days = s['preview_days'] if days is None else days
-    if not 1 <= days <= 90:
-        raise HTTPException(422,'Choose between 1 and 90 preview days.')
     now = time.time()
-    tz = ZoneInfo(s['timezone'])
-    start = datetime.fromtimestamp(now,tz).replace(hour=0,minute=0,second=0,microsecond=0)
-    end = start + timedelta(days=days)
     with connect() as db:
+        s = settings(db)
+        days = s['preview_days'] if days is None else days
+        if not 1 <= days <= 90:
+            raise HTTPException(422,'Choose between 1 and 90 preview days.')
+        tz = ZoneInfo(s['timezone'])
+        start = datetime.fromtimestamp(now,tz).replace(hour=0,minute=0,second=0,microsecond=0)
+        end = start + timedelta(days=days)
         rows = [dict(r) for r in db.execute("""SELECT j.*,c.name,c.duration,c.category,c.disabled,c.post_on,"""+KIND_SQL+""" AS kind
             FROM jobs j JOIN clips c ON c.id=j.clip_id LEFT JOIN intake_batches b ON b.id=c.batch
             WHERE j.status!='rejected' AND c.disabled=0

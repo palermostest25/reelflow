@@ -20,11 +20,15 @@ def clean_reason(text):
     text = re.sub(r'\b[A-Za-z0-9_\-]{32,}\b', '[hidden]', text)
     return ' '.join(text.split())[:240]
 
-def request(method, path, token=None, **kwargs):
+def request(method, path, token=None, client=None, **kwargs):
     token = token or secret('instagram_token')
-    with httpx.Client(timeout=60) as client:
-        response = client.request(method, 'https://graph.instagram.com/'+c.API_VERSION+'/'+path,
-            headers={'Authorization':'Bearer '+token}, **kwargs)
+    url = 'https://graph.instagram.com/'+c.API_VERSION+'/'+path
+    headers = {'Authorization':'Bearer '+token}
+    if client is not None:
+        response = client.request(method, url, headers=headers, **kwargs)
+    else:
+        with httpx.Client(timeout=60) as tmp:
+            response = tmp.request(method, url, headers=headers, **kwargs)
     try:
         data = response.json()
     except ValueError:
@@ -104,20 +108,23 @@ def sync_history(force=False):
         account = db.execute('SELECT * FROM account WHERE id=1').fetchone()
     if not account or (not force and account['synced_at'] > time.time()-6*3600):
         return
+    token = secret('instagram_token')
     path = account['ig_id']+'/media'
     params = {'fields':'id,caption,media_type,permalink,timestamp,like_count,comments_count','limit':50}
     # At most 100 recent posts; use cursors, never fetch arbitrary paging URLs.
-    for page in range(2):
-        data = request('GET',path,params=params)
-        with connect(True) as db:
-            for r in data.get('data',[]):
-                timestamp = datetime.fromisoformat(r['timestamp'].replace('Z','+00:00')).timestamp()
-                db.execute('INSERT INTO history(media_id,caption,media_type,permalink,timestamp,likes,comments) VALUES(?,?,?,?,?,?,?) ON CONFLICT(media_id) DO UPDATE SET caption=excluded.caption,likes=excluded.likes,comments=excluded.comments,permalink=excluded.permalink',
-                    (r['id'],r.get('caption',''),r.get('media_type',''),r.get('permalink',''),timestamp,r.get('like_count'),r.get('comments_count')))
-        after = data.get('paging',{}).get('cursors',{}).get('after')
-        if not after or not data.get('paging',{}).get('next'):
-            break
-        params['after'] = after
+    with httpx.Client(timeout=60) as client:
+        for page in range(2):
+            data = request('GET',path,token=token,client=client,params=params)
+            items = [(r['id'],r.get('caption',''),r.get('media_type',''),r.get('permalink',''),
+                      datetime.fromisoformat(r['timestamp'].replace('Z','+00:00')).timestamp(),
+                      r.get('like_count'),r.get('comments_count')) for r in data.get('data',[])]
+            if items:
+                with connect(True) as db:
+                    db.executemany('INSERT INTO history(media_id,caption,media_type,permalink,timestamp,likes,comments) VALUES(?,?,?,?,?,?,?) ON CONFLICT(media_id) DO UPDATE SET caption=excluded.caption,likes=excluded.likes,comments=excluded.comments,permalink=excluded.permalink', items)
+            after = data.get('paging',{}).get('cursors',{}).get('after')
+            if not after or not data.get('paging',{}).get('next'):
+                break
+            params['after'] = after
     with connect(True) as db:
         db.execute('UPDATE account SET synced_at=? WHERE id=1',(time.time(),))
     event('Imported recent Instagram captions and available public counts.')
@@ -125,18 +132,32 @@ def sync_history(force=False):
 def sync_metrics():
     with connect() as db:
         rows = db.execute("SELECT * FROM history WHERE media_type IN ('VIDEO','REELS') AND timestamp>? AND (metrics_at IS NULL OR metrics_at<?) ORDER BY CASE WHEN origin='reelflow' THEN 0 ELSE 1 END,timestamp DESC LIMIT 20",(time.time()-90*86400,time.time()-6*3600)).fetchall()
-    for row in rows:
-        try:
-            data = request('GET',row['media_id']+'/insights',params={'metric':'views,reach,likes,comments,saved,shares'})
-            vals = {x['name']:x.get('values',[{}])[0].get('value') for x in data.get('data',[])}
-            with connect(True) as db:
-                db.execute('UPDATE history SET views=?,reach=?,likes=COALESCE(?,likes),comments=COALESCE(?,comments),saves=?,shares=?,metrics_at=?,metrics_error=\'\' WHERE media_id=?',
-                    (vals.get('views'),vals.get('reach'),vals.get('likes'),vals.get('comments'),vals.get('saved'),vals.get('shares'),time.time(),row['media_id']))
-        except MetaError as exc:
-            with connect(True) as db:
-                db.execute('UPDATE history SET metrics_at=?,metrics_error=? WHERE media_id=?',(time.time(),str(exc),row['media_id']))
-            if exc.code == 190:
-                raise
+    if not rows:
+        return
+    token = secret('instagram_token')
+    updates, errors = [], []
+    with httpx.Client(timeout=60) as client:
+        for row in rows:
+            try:
+                data = request('GET',row['media_id']+'/insights',token=token,client=client,params={'metric':'views,reach,likes,comments,saved,shares'})
+                vals = {x['name']:x.get('values',[{}])[0].get('value') for x in data.get('data',[])}
+                updates.append((vals.get('views'),vals.get('reach'),vals.get('likes'),vals.get('comments'),vals.get('saved'),vals.get('shares'),time.time(),row['media_id']))
+            except MetaError as exc:
+                errors.append((time.time(),str(exc),row['media_id']))
+                if exc.code == 190:
+                    if updates or errors:
+                        with connect(True) as db:
+                            if updates:
+                                db.executemany("UPDATE history SET views=?,reach=?,likes=COALESCE(?,likes),comments=COALESCE(?,comments),saves=?,shares=?,metrics_at=?,metrics_error='' WHERE media_id=?", updates)
+                            if errors:
+                                db.executemany('UPDATE history SET metrics_at=?,metrics_error=? WHERE media_id=?', errors)
+                    raise
+    if updates or errors:
+        with connect(True) as db:
+            if updates:
+                db.executemany("UPDATE history SET views=?,reach=?,likes=COALESCE(?,likes),comments=COALESCE(?,comments),saves=?,shares=?,metrics_at=?,metrics_error='' WHERE media_id=?", updates)
+            if errors:
+                db.executemany('UPDATE history SET metrics_at=?,metrics_error=? WHERE media_id=?', errors)
 
 def create_container(account_id, job, url):
     body = {'media_type':'REELS','video_url':url,'caption':job['caption'],'share_to_feed':job['lane']=='main'}

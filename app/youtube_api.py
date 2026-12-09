@@ -39,13 +39,14 @@ def workspace(view: Literal['queue','drafts','scheduled','uploaded','skipped']='
         jobs = [dict(row) for row in db.execute('SELECT '+JOB_FIELDS+' FROM youtube_jobs WHERE '+where+
             ' ORDER BY '+order+' LIMIT 51 OFFSET ?',(offset,))]
         queue_count = db.execute("SELECT COUNT(*) FROM youtube_jobs WHERE status NOT IN ('uploaded','skipped')").fetchone()[0]
+        counts = dict(db.execute('SELECT status,COUNT(*) FROM youtube_jobs GROUP BY status').fetchall())
         timing = settings(db)['timezone']
         mirrors = yt.mirror_status(db,time.time()) if prefs.mirror_grid else {}
     return {
         'preferences':prefs.model_dump(),'account':dict(account) if account else None,
         'client_id':creds.get('client_id',''),'connected':bool(account and creds.get('refresh_token') and not account['error']),
         'callback':yt.redirect_uri(),'folder':str(yt.set_folder()),'timezone':timing,
-        'jobs':jobs[:50],'more':len(jobs)>50,'queue_count':queue_count,'mirrors':mirrors,
+        'jobs':jobs[:50],'more':len(jobs)>50,'queue_count':queue_count,'counts':counts,'mirrors':mirrors,
     }
 
 
@@ -163,6 +164,7 @@ def sync_grid():
         account = db.execute('SELECT error FROM youtube_account WHERE id=1').fetchone()
         if not account or account['error'] or not yt.credentials(db).get('refresh_token'):
             raise HTTPException(409,'Connect your YouTube channel before syncing the schedule.')
+        yt.media.repair_dimensions(db, [r['id'] for r in yt.grid_reels(db, now-86400, now+30*86400)])
         yt.mirror(db, now)
         yt.plan(db, prefs, now)
         return yt.mirror_status(db, now)

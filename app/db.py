@@ -110,6 +110,9 @@ def connect(write=False):
     db.row_factory = sqlite3.Row
     db.execute('PRAGMA foreign_keys=ON')
     db.execute('PRAGMA busy_timeout=30000')
+    db.execute('PRAGMA synchronous=NORMAL')
+    db.execute('PRAGMA temp_store=MEMORY')
+    db.execute('PRAGMA cache_size=-16000')
     if write:
         db.execute('BEGIN IMMEDIATE')
     try:
@@ -195,12 +198,21 @@ def event(message, level='info', job_id=None, db=None):
         with connect(True) as conn:
             event(message, level, job_id, conn)
 
+_fernet_cache = (None, None)
+
+def _cipher():
+    global _fernet_cache
+    key = c.TOKEN_KEY
+    if _fernet_cache[0] != key:
+        from cryptography.fernet import Fernet
+        _fernet_cache = (key, Fernet(key.encode()))
+    return _fernet_cache[1]
+
 def secret(name, value=None, *, db=None):
     if db is None:
         with connect(value is not None) as conn:
             return secret(name,value,db=conn)
-    from cryptography.fernet import Fernet
-    cipher = Fernet(c.TOKEN_KEY.encode())
+    cipher = _cipher()
     if value is not None:
         db.execute('INSERT OR REPLACE INTO secrets VALUES(?,?)', (name, cipher.encrypt(value.encode()).decode()))
         return

@@ -124,19 +124,21 @@ def frame_at(path, offset, filters, output):
                 '-filter_threads','1','-frames:v','1','-vf',filters,'-threads','1',*output,'pipe:1'],15)
 
 def cover_scores(rgb):
+    import numpy as np
     size = 64
     if len(rgb) != size*size*3:
         raise ValueError('Could not read cover frame.')
-    pixels = list(zip(rgb[::3],rgb[1::3],rgb[2::3]))
-    light = [(54*r+183*g+19*b)/256 for r,g,b in pixels]
-    centers = [y*size+x for y in range(8,56) for x in range(8,56)]
-    count = len(centers)
-    detail = sum(abs(light[i]-light[i+1])+abs(light[i]-light[i+size]) for i in centers)/(2*count)
-    exposure = sum(min(1,light[i]/40,(255-light[i])/35) for i in centers)/count
-    color = sum((max(pixels[i])-min(pixels[i]))*min(1,light[i]/45) for i in centers)/(255*count)
+    arr = np.frombuffer(rgb, dtype=np.uint8).reshape(size, size, 3).astype(np.float32)
+    light = (54.0*arr[:, :, 0] + 183.0*arr[:, :, 1] + 19.0*arr[:, :, 2]) / 256.0
+    center = light[8:56, 8:56]
+    detail = float(np.mean(np.abs(center - light[8:56, 9:57]) + np.abs(center - light[9:57, 8:56])) / 2.0)
+    exposure = float(np.mean(np.minimum(1.0, np.minimum(center / 40.0, (255.0 - center) / 35.0))))
+    c_arr = arr[8:56, 8:56]
+    chroma = np.max(c_arr, axis=2) - np.min(c_arr, axis=2)
+    color = float(np.mean(chroma * np.minimum(1.0, center / 45.0)) / 255.0)
     # A few hard edges in a mostly black frame should not outrank a legible subject.
-    balanced = exposure**2 * (0.55 + 0.45*min(1,detail/20))
-    return balanced, balanced*(1+color*2)
+    balanced = exposure**2 * (0.55 + 0.45*min(1.0, detail/20.0))
+    return balanced, balanced*(1.0 + color*2.0)
 
 def choose_covers(path, duration):
     midpoint = round(duration*500)

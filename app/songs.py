@@ -83,25 +83,30 @@ def analyse_pending(limit=8):
     with connect() as db:
         pending = db.execute("""SELECT id,name FROM clips WHERE audio_state=? AND status IN ('ready','captioning','needs_caption')
             AND media_version>0 ORDER BY created_at LIMIT ?""",(PENDING,limit)).fetchall()
+        if not pending:
+            return
+        known = [(r['id'], load(r['audio_fp'])) for r in db.execute('SELECT id,audio_fp FROM clips WHERE audio_state=?',(DONE,))]
     for clip in pending:
         path = c.DATA/'media'/(clip['id']+'.mp4')
         if not path.is_file():
             continue
         fp = fingerprint(path)
-        with connect() as db:
-            known = db.execute('SELECT id,audio_fp FROM clips WHERE audio_state=? AND id!=?',(DONE,clip['id'])).fetchall()
         matches = []
         if fp is not None:
-            for row in known:
-                score = match_score(fp,load(row['audio_fp']))
+            for other_id, other_fp in known:
+                if other_id == clip['id']:
+                    continue
+                score = match_score(fp, other_fp)
                 if score:
-                    matches.append((row['id'],score))
+                    matches.append((other_id, score))
+            known.append((clip['id'], fp))
+        now = time.time()
         with connect(True) as db:
             db.execute('UPDATE clips SET audio_fp=?,audio_state=? WHERE id=?',
                        (fp.astype('<u4').tobytes() if fp is not None else None, DONE if fp is not None else NO_AUDIO, clip['id']))
-            for other,score in matches:
-                db.execute('INSERT OR REPLACE INTO song_matches(a,b,score,found_at) VALUES(?,?,?,?)',(*sorted((clip['id'],other)),score,time.time()))
             if matches:
+                db.executemany('INSERT OR REPLACE INTO song_matches(a,b,score,found_at) VALUES(?,?,?,?)',
+                               [(*sorted((clip['id'], other)), score, now) for other, score in matches])
                 event(f'Same song heard in {clip["name"]} and {len(matches)} other clip'+('s' if len(matches)>1 else '')+'. Reelflow will space them apart.',db=db)
 
 def groups(db):
