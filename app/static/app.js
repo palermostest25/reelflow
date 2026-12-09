@@ -523,17 +523,18 @@ function youtubePreferences(data) {
   return `<section class="youtube-panel" aria-labelledby="youtube-preferences-title">
  <details id="youtube-preferences" open><summary id="youtube-preferences-title">Automation &amp; defaults</summary>
  <form id="youtube-preferences-form">
-  ${youtubeToggle('mirror_grid', 'Post every grid Reel as a Short too', p.mirror_grid, 'Each Instagram grid Reel also goes out as a YouTube Short at the same time, with its caption. Vertical and square clips up to 3 minutes only.')}
-  ${youtubeToggle('auto_shorts', 'Create Short drafts automatically', p.auto_shorts, 'Adds eligible square and vertical clips from the Footage library.')}
-  ${youtubeToggle('auto_approve', 'Schedule new drafts automatically', p.auto_approve, 'Applies to new folder sets and automatically added Shorts. Existing drafts still need review.')}
-  <h3>Upload schedule</h3>
-  <p class="help">Times use ${esc(data.timezone)}. Set a frequency to 0 to stop automatic uploads of that type.</p>
-  <div class="form-row">${youtubeNumber('shorts_per_day', 'Shorts per day', p.shorts_per_day, 10)}${youtubeNumber('short_hour', 'First Short hour', p.short_hour, 23)}</div>
-  <div class="form-row">${youtubeNumber('sets_every_days', 'Days between sets', p.sets_every_days, 90)}${youtubeNumber('set_hour', 'Set upload hour', p.set_hour, 23)}</div>
-  <h3>Defaults for new drafts</h3>
+  ${youtubeToggle('mirror_grid', 'Mirror every Instagram Grid Reel as a Short', p.mirror_grid, 'Automatically queues a YouTube Short at the same time and caption as each Instagram Grid Reel (vertical/square clips up to 3 min).')}
+  <h3>Defaults for new uploads</h3>
   <div class="form-row">${youtubeSelect('visibility', 'Visibility', youtubeOptions.visibility, p.visibility)}${youtubeSelect('category', 'Category', youtubeOptions.category, p.category)}</div>
   ${youtubeToggle('made_for_kids', 'Made for kids', p.made_for_kids)}
   <label class="field">Description footer<textarea name="description_footer" rows="3" maxlength="2000" placeholder="Booking email, links or credits">${esc(p.description_footer)}</textarea></label>
+  <details class="workspace-tools" style="margin:12px 0"><summary>Standalone Shorts &amp; full-set schedule (advanced)</summary>
+   <p class="help">Only needed for full sets or extra Shorts that aren’t mirroring Instagram. Times use ${esc(data.timezone)}.</p>
+   ${youtubeToggle('auto_shorts', 'Also add standalone Short drafts automatically', p.auto_shorts, 'Creates extra Short drafts from Footage independently of Instagram.')}
+   ${youtubeToggle('auto_approve', 'Schedule new drafts automatically', p.auto_approve, 'Applies to new full sets and standalone Shorts.')}
+   <div class="form-row">${youtubeNumber('shorts_per_day', 'Standalone Shorts / day', p.shorts_per_day, 10)}${youtubeNumber('short_hour', 'First Short hour', p.short_hour, 23)}</div>
+   <div class="form-row">${youtubeNumber('sets_every_days', 'Days between full sets', p.sets_every_days, 90)}${youtubeNumber('set_hour', 'Set upload hour', p.set_hour, 23)}</div>
+  </details>
   <button class="primary" type="submit">Save preferences</button>
  </form></details></section>`;
 }
@@ -787,8 +788,17 @@ function bindYoutube() {
       }
       case 'sync-grid': {
         const result = await api('/api/youtube/sync-grid', 'POST');
-        youtubeView = 'scheduled'; youtubeOffset = 0; await render();
-        toast(result.linked ? `${result.linked} upcoming Shorts follow grid Reels.` : 'No Shorts linked. Check mirroring notes below.');
+        youtubeView = result.linked ? 'scheduled' : (result.review ? 'drafts' : 'queue'); youtubeOffset = 0; await refresh();
+        if (result.linked) {
+          toast(`${result.linked} upcoming Short${result.linked === 1 ? '' : 's'} linked to Instagram Grid Reels.`);
+        } else {
+          const labels = {
+            review: 'in Review/Drafts', separate: 'already scheduled separately', format: 'not vertical/square or over 3 min',
+            preparing: 'still preparing', missing: 'missing exports', excluded: 'excluded from YouTube',
+          };
+          const why = Object.entries(labels).filter(([k]) => result[k]).map(([k, l]) => `${result[k]} ${l}`).join(', ');
+          toast(why ? `No Shorts linked (${why}).` : 'No upcoming Instagram Grid Reels scheduled to mirror.');
+        }
         break;
       }
       case 'approve-all': {

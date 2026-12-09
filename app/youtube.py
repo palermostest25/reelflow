@@ -280,16 +280,12 @@ def scan_shorts(force=False):
             AND NOT EXISTS (SELECT 1 FROM clip_routes r WHERE r.clip_id=c.id
                 AND NOT EXISTS(SELECT 1 FROM json_each(r.destinations) WHERE value='youtube'))
             ORDER BY c.created_at DESC,c.id""",(media.MEDIA_VERSION,)).fetchall()
-    created = probes = 0
+    created = 0
     for clip in clips:
-        if probes >= (60 if force else 20):
-            break
         if not (c.DATA/'media'/(clip['id']+'.mp4')).is_file():
             continue
-        probes += 1
-        try:
-            duration = short_info(clip)
-        except YouTubeError:
+        duration = clip['duration']
+        if not short_format(duration, clip['width'], clip['height']):
             continue
         with connect(True) as db:
             prefs = preferences(db)
@@ -399,6 +395,9 @@ def mirror(db, now, horizon=30*86400):
         return
     if account['error']:
         return
+    if not db.execute("SELECT 1 FROM runtime WHERE key='dims_repaired_v1'").fetchone():
+        media.repair_dimensions(db)
+        db.execute("INSERT OR REPLACE INTO runtime VALUES('dims_repaired_v1','1')")
     keep = {row[0] for row in db.execute("""SELECT y.id FROM youtube_jobs y JOIN jobs j ON y.mirror_of=j.id
         WHERE j.post_now_at IS NOT NULL""")}
     routes = {r['clip_id']: set(json.loads(r['destinations'])) for r in db.execute('SELECT clip_id,destinations FROM clip_routes')}

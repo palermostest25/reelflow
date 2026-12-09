@@ -69,13 +69,49 @@ def video_info(path):
     video = next((x for x in data['streams'] if x['codec_type']=='video' and not x.get('disposition',{}).get('attached_pic')), None)
     if not video:
         raise ValueError('No video stream found.')
-    return float(data['format'].get('duration', 0)), video['width'], video['height']
+    width, height = int(video['width']), int(video['height'])
+    rot = (video.get('tags') or {}).get('rotate')
+    if rot is None:
+        for sd in video.get('side_data_list') or ():
+            if 'rotation' in sd:
+                rot = sd['rotation']
+                break
+    if rot is not None:
+        try:
+            if abs(int(round(float(rot)))) % 180 == 90:
+                width, height = height, width
+        except (TypeError, ValueError):
+            pass
+    return float(data['format'].get('duration', 0)), width, height
 
 def probe(path):
     duration, width, height = video_info(path)
     if not 3 <= duration <= 900:
         raise ValueError('Reels must be between 3 seconds and 15 minutes. Trim this clip, then import it again.')
     return duration, width, height
+
+def repair_dimensions(db, clip_ids=None):
+    """Fix stored width/height for clips encoded before display-rotation handling was added."""
+    if clip_ids is not None:
+        if not clip_ids:
+            return 0
+        marks = ','.join('?'*len(clip_ids))
+        rows = db.execute(f"SELECT id,duration,width,height FROM clips WHERE id IN ({marks}) AND (width<=0 OR height<=0 OR width>height)", tuple(clip_ids)).fetchall()
+    else:
+        rows = db.execute("SELECT id,duration,width,height FROM clips WHERE status='ready' AND media_version>=? AND (width<=0 OR height<=0 OR width>height)", (MEDIA_VERSION,)).fetchall()
+    fixed = 0
+    for r in rows:
+        mp4 = c.DATA/'media'/(r['id']+'.mp4')
+        if not mp4.is_file():
+            continue
+        try:
+            dur, w, h = video_info(mp4)
+        except Exception:
+            continue
+        if (w, h) != (r['width'], r['height']) or (dur > 0 and abs(dur - (r['duration'] or 0)) > 0.5):
+            db.execute('UPDATE clips SET duration=?,width=?,height=? WHERE id=?', (dur or r['duration'], w, h, r['id']))
+            fixed += 1
+    return fixed
 
 def fit_frame(limit):
     # FFmpeg applies display rotation before filtering; account for non-square source pixels too.
@@ -181,6 +217,14 @@ def process(path, clip_id):
             encode(False)  # A GPU hiccup (busy, driver reset) falls back to the CPU.
         if temp.stat().st_size > 1_000_000_000:
             raise ValueError('Converted clip exceeds Instagram\'s 1 GB limit.')
+        try:
+            out_dur, out_w, out_h = video_info(temp)
+            if out_w and out_h:
+                width, height = out_w, out_h
+            if out_dur > 0:
+                duration = out_dur
+        except Exception:
+            pass
         frames = []
         for i, fraction in enumerate((.15,.5,.85)):
             frame = temp.parent / f'{clip_id}-{i}.jpg'
