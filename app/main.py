@@ -147,7 +147,8 @@ def state(request: Request):
         yt_account = db.execute('SELECT title,error FROM youtube_account WHERE id=1').fetchone()
         yt_authorized = bool(youtube.credentials(db).get('refresh_token'))
         yt_connected = bool(yt_account and yt_authorized and not yt_account['error'])
-        yt_paused = youtube.preferences(db).paused
+        yt_prefs = youtube.preferences(db)
+        yt_paused = yt_prefs.paused
         tt_prefs = tiktok.preferences(db)
         tt_account = None
         if tt_prefs.backend == 'direct':
@@ -190,6 +191,11 @@ def state(request: Request):
         'processing': counts.get('processing', 0) + counts.get('captioning', 0),
         'clip_errors': counts.get('error', 0),
     }
+    paused_until = {
+        'instagram': float(s.get('paused_until') or 0) if s['paused'] else 0.0,
+        'youtube': float(yt_prefs.paused_until or 0) if yt_paused else 0.0,
+        'tiktok': float(tt_prefs.paused_until or 0) if tt_prefs.paused else 0.0,
+    }
     return {'settings':s,'account':dict(account) if account else None,'counts':counts,'rebuilding':rebuilding,'main_remaining':remaining,'trial_remaining':trial_remaining,
             'runway_days':runway_days(s,remaining,trial_remaining,interval),'interval':interval,'published':published,'imported':imported,'issues':issues,
             'attention':attention,'next_post':dict(next_post) if next_post else None,'heartbeat':rt.get('heartbeat'),
@@ -197,7 +203,7 @@ def state(request: Request):
             'ai_configured':bool(provider.key),'ai_base':provider.base_url,
             'ai_provider':{'configured':bool(provider.key),'base_url':provider.base_url,
                            'custom':provider.custom,'openrouter_login':not provider.custom and provider.base_url==ai.OPENROUTER_BASE},
-            'ntfy_token_set':ntfy_set,
+            'ntfy_token_set':ntfy_set,'paused_until':paused_until,
             'metric_samples':metric_count,'public_url':c.PUBLIC_URL,'footage_path':str(c.FOOTAGE),'gpu':media.gpu(),'song_matching':songs.available(),
             'youtube_connected':yt_connected,'youtube_paused':yt_paused,'tiktok_connected':tt_connected,'tiktok_paused':tt_prefs.paused,'channels':channels}
 
@@ -219,7 +225,7 @@ def schedule(days: int = None):
         tz = ZoneInfo(s['timezone'])
         start = datetime.fromtimestamp(now,tz).replace(hour=0,minute=0,second=0,microsecond=0)
         end = start + timedelta(days=days)
-        rows = [dict(r) for r in db.execute("""SELECT j.*,c.name,c.duration,c.category,c.disabled,c.post_on,"""+KIND_SQL+""" AS kind
+        rows = [dict(r) for r in db.execute("""SELECT j.*,c.name,c.duration,c.category,c.disabled,c.post_on,c.song,"""+KIND_SQL+""" AS kind
             FROM jobs j JOIN clips c ON c.id=j.clip_id LEFT JOIN intake_batches b ON b.id=c.batch
             WHERE j.status!='rejected' AND c.disabled=0
             AND COALESCE(j.published_at,j.scheduled_at)>=? AND COALESCE(j.published_at,j.scheduled_at)<?
@@ -345,14 +351,15 @@ def job_detail(job_id: int):
     return dict(row)
 
 @app.get('/api/clips')
-def clips(offset: int=0, limit: int=100, view: Literal['all','unposted','posted','same_song','dated','other']='all', only: str=''):
+def clips(offset: int=0, limit: int=100, view: Literal['all','unposted','posted','same_song','dated','other','excluded']='all', only: str=''):
     if offset<0 or not 1<=limit<=200:
         raise HTTPException(422,'Invalid page.')
     filters = {'all':'1=1',
         'posted':"EXISTS (SELECT 1 FROM jobs j WHERE j.clip_id=c.id AND j.status='published')",
-        'unposted':"NOT EXISTS (SELECT 1 FROM jobs j WHERE j.clip_id=c.id AND j.status='published')",
+        'unposted':"NOT EXISTS (SELECT 1 FROM jobs j WHERE j.clip_id=c.id AND j.status='published') AND c.disabled=0",
         'dated':"(c.post_on!='' OR c.not_before!='' OR c.not_after!='')",
-        'other':KIND_SQL+"!='performance'"}
+        'other':KIND_SQL+"!='performance'",
+        'excluded':'c.disabled=1'}
     with connect() as db:
         groups = songs.groups(db)
         sizes = {}
@@ -550,11 +557,18 @@ def update_settings(body: SettingsPatch):
         if key not in c.DEFAULTS:
             raise HTTPException(422,'Unknown setting: '+key)
         template = c.DEFAULTS[key]
+        if key == 'paused_until':
+            if type(value) not in (int, float) or value < 0:
+                raise HTTPException(422, 'Invalid type for ' + key)
+            s[key] = float(value)
+            continue
         if type(value) is not type(template):
             raise HTTPException(422,'Invalid type for '+key)
         if isinstance(value,str) and len(value)>4000:
             raise HTTPException(422,'Setting too long.')
         s[key] = value
+    if not s['paused']:
+        s['paused_until'] = 0
     try:
         from . import collab
         collab.validate(s)
@@ -676,6 +690,48 @@ def models():
 def scan(background: BackgroundTasks):
     background.add_task(tick)
     return {'ok':True,'message':'Intake scan started. New files settle for 30 seconds before processing.'}
+
+class PauseRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    scope: Literal['all','instagram','youtube','tiktok'] = 'all'
+    paused: bool
+    days: int | None = Field(default=None, ge=1, le=90)
+
+@app.post('/api/pause')
+def set_pause(body: PauseRequest):
+    from . import tiktok
+    now = time.time()
+    until = (now + body.days * 86400) if (body.paused and body.days) else 0.0
+    targets = ('instagram', 'youtube', 'tiktok') if body.scope == 'all' else (body.scope,)
+    with connect(True) as db:
+        if 'instagram' in targets:
+            s = settings(db)
+            s['paused'] = body.paused
+            s['paused_until'] = until
+            db.execute('UPDATE settings SET value=? WHERE id=1', (json.dumps(s),))
+        if 'youtube' in targets:
+            p = youtube.preferences(db).model_copy(update={'paused': body.paused, 'paused_until': until})
+            db.execute("INSERT OR REPLACE INTO runtime VALUES('youtube_preferences',?)", (p.model_dump_json(),))
+        if 'tiktok' in targets:
+            p = tiktok.preferences(db).model_copy(update={'paused': body.paused, 'paused_until': until})
+            db.execute("INSERT OR REPLACE INTO runtime VALUES('tiktok_preferences',?)", (p.model_dump_json(),))
+        label = 'all channels' if body.scope == 'all' else body.scope.title()
+        if not body.paused:
+            msg = f'Resumed {label}.'
+        elif body.days:
+            msg = f'Paused {label} for {body.days} day{"s" if body.days != 1 else ""}.'
+        else:
+            msg = f'Paused {label}.'
+        event(msg, db=db)
+    return {'ok': True, 'paused': body.paused, 'paused_until': until, 'message': msg}
+
+@app.post('/api/songs/scan')
+def scan_songs(background: BackgroundTasks):
+    def _run():
+        songs.analyse_pending(limit=50, recognize_limit=15)
+        plan()
+    background.add_task(_run)
+    return {'ok': True, 'message': 'Song recognition and duplicate-audio check started.'}
 
 @app.post('/api/notifications/test')
 def notification_test(background: BackgroundTasks):

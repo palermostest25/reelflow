@@ -31,17 +31,18 @@ Visibility = Literal['private', 'unlisted', 'public']
 
 
 class Preferences(BaseModel):
-    model_config = ConfigDict(extra='forbid', strict=True)
+    model_config = ConfigDict(extra='ignore', strict=True)
     paused: bool = True
+    paused_until: float = Field(default=0.0, ge=0.0)
     auto_shorts: bool = False
-    auto_approve: bool = False
+    auto_approve: bool = True
     shorts_per_day: int = Field(default=1, ge=0, le=10)
     sets_every_days: int = Field(default=7, ge=0, le=90)
     short_hour: int = Field(default=17, ge=0, le=23)
     set_hour: int = Field(default=18, ge=0, le=23)
-    visibility: Visibility = 'private'
+    visibility: Visibility = 'public'
     made_for_kids: bool = False
-    category: Literal['10', '22', '24'] = '22'
+    category: Literal['10', '22', '24'] = '10'
     description_footer: str = Field(default='', max_length=2000)
     mirror_grid: bool = True   # Every Instagram grid Reel also goes out as a Short at the same time.
     landscape_mode: Literal['pad', 'original', 'skip'] = 'pad'  # 'pad' = 9:16 blurred Short, 'original' = 16:9 video, 'skip' = vertical/square only.
@@ -621,8 +622,13 @@ def tick():
         scan_sets(now)
         scan_shorts()
         with connect(True) as db:
+            prefs = preferences(db)
+            if prefs.paused and prefs.paused_until and now >= prefs.paused_until:
+                prefs = prefs.model_copy(update={'paused': False, 'paused_until': 0.0})
+                db.execute("INSERT OR REPLACE INTO runtime VALUES('youtube_preferences',?)", (prefs.model_dump_json(),))
+                event('YouTube timed pause ended — uploads resumed automatically.', db=db)
             mirror(db, now)
-            plan(db,preferences(db),now)
+            plan(db, prefs, now)
         active = publish_due(now)
         notifications.flush()
         return active

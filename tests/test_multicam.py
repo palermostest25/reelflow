@@ -22,6 +22,7 @@ def login(client):
 def test_tab_is_off_until_enabled_and_uploads_arrive_in_resumable_chunks():
     with TestClient(app) as client:
         h = login(client)
+        set_settings(multicam_enabled=False)
         assert client.post('/api/multicam/jobs', headers=h, json={'name': 'Night'}).status_code == 409
         set_settings(multicam_enabled=True)
         job = client.post('/api/multicam/jobs', headers=h, json={'name': 'Night'}).json()['id']

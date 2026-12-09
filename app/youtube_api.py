@@ -54,12 +54,17 @@ def workspace(view: Literal['queue','drafts','scheduled','uploaded','skipped']='
 def save_preferences(body: yt.Preferences):
     if '<' in body.description_footer or '>' in body.description_footer:
         raise HTTPException(422,'Remove angle brackets from the description footer.')
+    updated = 0
     with connect(True) as db:
+        old = yt.preferences(db)
+        if not body.paused:
+            body = body.model_copy(update={'paused_until': 0.0})
         db.execute("INSERT OR REPLACE INTO runtime VALUES('youtube_preferences',?)",(body.model_dump_json(),))
+        updated = db.execute("UPDATE youtube_jobs SET visibility=? WHERE status IN ('draft','queued') AND uploaded_bytes=0 AND visibility!=?", (body.visibility, body.visibility)).rowcount
         now = time.time()
         yt.mirror(db,now)
         yt.plan(db,body,now)
-    return {'ok':True}
+    return {'ok':True,'updated_visibility':updated}
 
 
 class Credentials(BaseModel):

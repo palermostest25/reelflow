@@ -33,6 +33,7 @@ PRIVACY = ('SELF_ONLY', 'MUTUAL_FOLLOW_FRIENDS', 'FOLLOWER_OF_CREATOR', 'PUBLIC_
 class Preferences(BaseModel):
     model_config = ConfigDict(extra='ignore', strict=True)  # Older saved preferences had preset privacy fields.
     paused: bool = True
+    paused_until: float = Field(default=0.0, ge=0.0)
     mirror_grid: bool = True
     caption_suffix: str = Field(default='', max_length=300)
     backend: Literal['direct', 'zernio'] = 'direct'
@@ -359,8 +360,12 @@ def check_status(publish_id, token):
 def publish_due(now=None):
     """One step per pass: start the next due upload, or check one that TikTok is processing."""
     now = now or time.time()
-    with connect() as db:
+    with connect(True) as db:
         prefs = preferences(db)
+        if prefs.paused and prefs.paused_until and now >= prefs.paused_until:
+            prefs = prefs.model_copy(update={'paused': False, 'paused_until': 0.0})
+            db.execute("INSERT OR REPLACE INTO runtime VALUES('tiktok_preferences',?)", (prefs.model_dump_json(),))
+            event('TikTok timed pause ended — posting resumed automatically.', db=db)
         account = db.execute('SELECT * FROM tiktok_account WHERE id=1').fetchone()
         if c.DEMO:
             return False

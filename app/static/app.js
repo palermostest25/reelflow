@@ -163,14 +163,21 @@ async function loadState() {
     accountLabel.textContent = state.account ? '@' + state.account.username : 'Your workspace';
     accountLabel.title = accountLabel.textContent;
   }
+  const pauseUntilMap = state.paused_until || {};
+  const anyLive = ['instagram', 'youtube', 'tiktok'].some(ch => channelStatus(ch).state === 'connected');
+  const anyPaused = ['instagram', 'youtube', 'tiktok'].some(ch => channelStatus(ch).state === 'paused');
+  const maxUntil = Math.max(pauseUntilMap.instagram || 0, pauseUntilMap.youtube || 0, pauseUntilMap.tiktok || 0);
+  const daysLeft = maxUntil > Date.now() / 1000 ? Math.max(1, Math.ceil((maxUntil - Date.now() / 1000) / 86400)) : 0;
+
   const modeBadge = $('#mode-badge');
   if (modeBadge) {
-    modeBadge.textContent = state.demo ? 'Preview' : s.dry_run ? 'Dry run' : s.paused ? 'Paused' : 'Live';
-    modeBadge.className = 'badge ' + (state.demo || s.dry_run ? '' : s.paused ? 'rust' : 'green');
+    modeBadge.textContent = state.demo ? 'Preview' : s.dry_run ? 'Dry run' : !anyLive && anyPaused ? (daysLeft ? `Paused ${daysLeft}d` : 'Paused') : 'Live';
+    modeBadge.className = 'badge ' + (state.demo || s.dry_run ? '' : !anyLive && anyPaused ? 'amber' : 'green');
   }
   const pauseBtn = $('#pause-button');
   if (pauseBtn) {
-    pauseBtn.innerHTML = icon(s.paused ? 'play' : 'pause') + (s.paused ? 'Resume IG' : 'Pause IG');
+    pauseBtn.hidden = false;
+    pauseBtn.innerHTML = icon(!anyLive && anyPaused ? 'play' : 'pause') + (!anyLive && anyPaused ? (daysLeft ? `Paused ${daysLeft}d` : 'Paused') : 'Pause…');
   }
   const tzLabel = $('#timezone-label');
   if (tzLabel) tzLabel.textContent = s.timezone;
@@ -223,8 +230,6 @@ async function render() {
   });
   const bc = $('#breadcrumb');
   if (bc) bc.textContent = titles[page];
-  const pauseBtn = $('#pause-button');
-  if (pauseBtn) pauseBtn.hidden = page !== 'queue' && page !== 'instagram';
   document.title = titles[page] + ' — Reelflow';
   if (changed) {
     renderedPage = '';
@@ -391,42 +396,65 @@ async function renderPage(page, version) {
 /* ============================================================
    DESK STATUS QUICK SHEET (MOBILE + DESKTOP)
    ============================================================ */
+function pausedLabel(id) {
+  const until = state?.paused_until?.[id] || 0;
+  if (until > Date.now() / 1000) return 'Paused until ' + day(until);
+  return channelStatus(id).state === 'paused' ? 'Paused' : channelStates[channelStatus(id).state];
+}
+
 function openDeskStatusSheet() {
   const s = state.settings;
   const alive = state.heartbeat && Date.now() / 1000 - Number(state.heartbeat) < 180;
   const ig = channelStatus('instagram'), yt = channelStatus('youtube'), tt = channelStatus('tiktok');
   const dialog = $('#editor');
-  $('#editor-title').textContent = 'Desk status';
+  $('#editor-title').textContent = 'Publishing & pause';
   $('#editor-body').innerHTML = `
     <div class="desk-sheet-group">
       <div class="desk-sheet-row">
         <div><strong>${esc(s.brand_name)}</strong><p class="help" style="margin:0">${state.account ? '@' + esc(state.account.username) : 'No Instagram connected'}</p></div>
-        ${badge(state.demo ? 'Local preview' : s.dry_run ? 'Dry run' : 'Live publishing', s.dry_run ? '' : 'green')}
+        ${state.demo
+          ? badge('Local preview', '')
+          : `<button type="button" class="button small" data-toggle-dry-run>${s.dry_run ? 'Dry run · Go live' : 'Live · Switch to dry run'}</button>`}
       </div>
       <div class="desk-sheet-row">
-        <span class="worker-row"><span class="worker-indicator ${alive ? 'online' : 'offline'}"></span>${alive ? 'Background worker running' : 'Worker offline'}</span>
+        <span class="worker-row"><span class="worker-indicator ${alive ? 'online' : 'offline'}"></span>${alive ? 'Worker running' : 'Worker offline'}</span>
         <span class="help" style="margin:0">${esc(s.timezone)}</span>
       </div>
     </div>
     <div class="desk-sheet-group">
+      <p class="help" style="margin:0 0 8px"><strong>Pause or resume all channels</strong></p>
+      <div class="snooze-grid">
+        <button type="button" class="primary small" data-pause-all="resume">${icon('play')}Resume all</button>
+        <button type="button" class="button small" data-pause-all="pause">${icon('pause')}Pause all</button>
+        <button type="button" class="button small" data-pause-all="1">Pause 1d</button>
+        <button type="button" class="button small" data-pause-all="3">Pause 3d</button>
+        <button type="button" class="button small" data-pause-all="7">Pause 7d</button>
+        <button type="button" class="button small" data-pause-all="14">Pause 14d</button>
+      </div>
+      <form id="custom-snooze-form" class="inline-actions" style="margin-top:8px">
+        <input name="days" type="number" min="1" max="90" value="5" aria-label="Days to pause" style="width:76px;min-height:36px">
+        <button type="submit" class="button small">Pause all for N days</button>
+      </form>
+    </div>
+    <div class="desk-sheet-group">
       <div class="desk-sheet-row">
-        <div><strong>Instagram</strong><p class="help" style="margin:0">${esc(ig.name || channelStates[ig.state])}</p></div>
+        <div><strong>Instagram</strong><p class="help" style="margin:0">${esc(ig.name ? ig.name + ' · ' : '')}${esc(pausedLabel('instagram'))}</p></div>
         <button type="button" class="button small" data-quick-pause="instagram">${s.paused ? icon('play') + 'Resume' : icon('pause') + 'Pause'}</button>
       </div>
       <div class="desk-sheet-row">
-        <div><strong>YouTube</strong><p class="help" style="margin:0">${esc(yt.name || channelStates[yt.state])}</p></div>
+        <div><strong>YouTube</strong><p class="help" style="margin:0">${esc(yt.name ? yt.name + ' · ' : '')}${esc(pausedLabel('youtube'))}</p></div>
         ${state.youtube_connected
           ? `<button type="button" class="button small" data-quick-pause="youtube">${state.youtube_paused ? icon('play') + 'Resume' : icon('pause') + 'Pause'}</button>`
           : `<a class="button small" href="#connect-youtube">Connect</a>`}
       </div>
       <div class="desk-sheet-row">
-        <div><strong>TikTok</strong><p class="help" style="margin:0">${esc(tt.name || channelStates[tt.state])}</p></div>
+        <div><strong>TikTok</strong><p class="help" style="margin:0">${esc(tt.name ? tt.name + ' · ' : '')}${esc(pausedLabel('tiktok'))}</p></div>
         ${state.tiktok_connected
           ? `<button type="button" class="button small" data-quick-pause="tiktok">${state.tiktok_paused ? icon('play') + 'Resume' : icon('pause') + 'Pause'}</button>`
           : `<a class="button small" href="#connect-tiktok">Connect</a>`}
       </div>
       <div class="desk-sheet-row">
-        <div><strong>Alerts (ntfy)</strong><p class="help" style="margin:0">${s.ntfy_topic ? `Topic: ${esc(s.ntfy_topic)}` : 'Not configured — set a topic for failure &amp; OK alerts'}</p></div>
+        <div><strong>Alerts (ntfy)</strong><p class="help" style="margin:0">${s.ntfy_topic ? `Topic: ${esc(s.ntfy_topic)}` : 'Not configured — set a topic for failure alerts'}</p></div>
         <a class="button small" href="#settings">${s.ntfy_topic ? 'Configure' : 'Set up'}</a>
       </div>
     </div>
@@ -442,6 +470,31 @@ function openDeskStatusSheet() {
     dialog.close();
     $('#logout')?.click();
   });
+  $('#editor-body').querySelector('[data-toggle-dry-run]')?.addEventListener('click', e => busy(e.currentTarget, async () => {
+    await api('/api/settings', 'PATCH', { values: { dry_run: !state.settings.dry_run } });
+    await refresh(true);
+    toast(state.settings.dry_run ? 'Switched to Dry run.' : 'Live publishing enabled.');
+    openDeskStatusSheet();
+  }));
+  $('#editor-body').querySelectorAll('[data-pause-all]').forEach(btn => btn.addEventListener('click', () => busy(btn, async () => {
+    const v = btn.dataset.pauseAll;
+    const body = v === 'resume' ? { scope: 'all', paused: false } : v === 'pause' ? { scope: 'all', paused: true } : { scope: 'all', paused: true, days: Number(v) };
+    const res = await api('/api/pause', 'POST', body);
+    await refresh(true);
+    toast(res.message);
+    openDeskStatusSheet();
+  })));
+  $('#custom-snooze-form')?.addEventListener('submit', async e => {
+    e.preventDefault();
+    const days = Number(e.currentTarget.elements.days.value);
+    if (!days || days < 1) return;
+    await busy(e.submitter, async () => {
+      const res = await api('/api/pause', 'POST', { scope: 'all', paused: true, days });
+      await refresh(true);
+      toast(res.message);
+      openDeskStatusSheet();
+    });
+  });
   $('#editor-body').querySelectorAll('[data-quick-pause]').forEach(btn => btn.addEventListener('click', () => busy(btn, async () => {
     await toggleChannelPause(btn.dataset.quickPause);
     openDeskStatusSheet();
@@ -450,25 +503,10 @@ function openDeskStatusSheet() {
 }
 
 async function toggleChannelPause(platform) {
-  if (platform === 'instagram') {
-    await api('/api/settings', 'PATCH', { values: { paused: !state.settings.paused } });
-    await refresh(true);
-    toast(state.settings.paused ? 'Instagram paused.' : 'Instagram resumed' + (state.settings.dry_run ? ' in dry-run mode.' : '.'));
-  } else if (platform === 'youtube') {
-    const data = youtubeData || await api('/api/youtube');
-    const paused = !data.preferences.paused;
-    if (!paused && !window.confirm('Resume scheduled YouTube uploads with their saved visibility?')) return;
-    await api('/api/youtube/preferences', 'PUT', { ...data.preferences, paused });
-    youtubeData = { ...data, preferences: { ...data.preferences, paused } };
-    await refresh(true);
-    toast(paused ? 'YouTube paused.' : 'YouTube automatic uploads resumed.');
-  } else if (platform === 'tiktok') {
-    const data = await api('/api/tiktok');
-    const paused = !data.preferences.paused;
-    await api('/api/tiktok/preferences', 'PUT', { ...data.preferences, paused });
-    await refresh(true);
-    toast(paused ? 'TikTok paused.' : 'TikTok posting resumed.');
-  }
+  const isPaused = platform === 'instagram' ? state.settings.paused : platform === 'youtube' ? state.youtube_paused : state.tiktok_paused;
+  const res = await api('/api/pause', 'POST', { scope: platform, paused: !isPaused });
+  await refresh(true);
+  toast(res.message);
 }
 
 /* ============================================================
@@ -567,7 +605,8 @@ function youtubeQueueRow(job) {
     detail: job.actual_visibility || job.visibility,
     progress: job.status === 'uploading' && job.total_bytes ? Math.round(100 * job.uploaded_bytes / job.total_bytes) : null,
     rowAttr: `data-row-open="youtube:${job.id}"`,
-    actions: `<button type="button" class="button small" data-youtube-job="${job.id}" aria-label="Review ${esc(job.title)}">${job.status === 'uploaded' ? 'Details' : 'Review'}</button>`,
+    actions: `<button type="button" class="button small" data-youtube-job="${job.id}" aria-label="Review ${esc(job.title)}">${job.status === 'uploaded' ? 'Details' : 'Review'}</button>` +
+      (job.kind === 'short' && job.status === 'queued' ? `<button type="button" class="button small" data-route="now" data-clip="${esc(job.source_key)}" data-platform="youtube">Post now…</button>` : ''),
   });
 }
 
@@ -748,11 +787,11 @@ function bindYoutube() {
         const el = elements[key];
         if (el) values[key] = typeof values[key] === 'boolean' ? el.checked : typeof values[key] === 'number' ? Number(el.value) : el.value;
       });
-      await api('/api/youtube/preferences', 'PUT', values);
+      const res = await api('/api/youtube/preferences', 'PUT', values);
       await refresh(true);
       const settingsEl = $('#youtube-preferences');
       if (settingsEl) settingsEl.open = true;
-      toast('YouTube preferences saved.');
+      toast(res.updated_visibility ? `YouTube saved — updated ${res.updated_visibility} upcoming upload${res.updated_visibility === 1 ? '' : 's'} to ${values.visibility}.` : 'YouTube preferences saved.');
     });
   });
   $('#youtube-credentials')?.addEventListener('submit', async e => {
@@ -861,7 +900,7 @@ function channelHeader(title, id, actions) {
   return header(title, '', actions) + banner + `<div class="channel-status-line">
     <div class="channel-status-identity">
       <strong>${esc(name || title)}</strong>
-      ${badge(channelStates[status], status === 'connected' ? 'green' : status === 'reconnect' ? 'rust' : status === 'paused' ? 'amber' : '')}
+      ${badge(status === 'paused' ? pausedLabel(id) : channelStates[status], status === 'connected' ? 'green' : status === 'reconnect' ? 'rust' : status === 'paused' ? 'amber' : '')}
     </div>
     <div class="channel-status-controls">
       ${canPause ? `<button type="button" class="button small" data-channel-pause="${id}">${pauseLabel}</button>` : ''}
@@ -1021,13 +1060,13 @@ function libraryHtml(clips, sets) {
   const rebuilding = state.rebuilding ? `<p class="help">${state.rebuilding} exports rebuilding. <a href="#activity">See activity</a></p>` : '';
   let html = header('Footage', '', `<button type="button" class="button ${showingSelect ? 'active-toggle' : ''}" data-action="toggle-select">${showingSelect ? 'Done selecting' : 'Select'}</button>${uploadButton}`);
   html += `<div class="library-bar">
-    <div class="list-filters tabs" role="group" aria-label="Filter footage">${[['all', 'All'], ['unposted', 'Unposted'], ['posted', 'Posted'], ['same_song', 'Same song'], ['dated', 'Dated'], ['other', 'Talking & extras']].map(([x, label]) => `<button type="button" class="tab ${libraryView === x ? 'active' : ''}" data-library-view="${x}" aria-pressed="${libraryView === x}">${label}</button>`).join('')}</div>
+    <div class="list-filters tabs" role="group" aria-label="Filter footage">${[['all', 'All'], ['unposted', 'Unposted'], ['posted', 'Posted'], ['same_song', 'Same song'], ['dated', 'Dated'], ['other', 'Talking & extras'], ['excluded', 'Excluded']].map(([x, label]) => `<button type="button" class="tab ${libraryView === x ? 'active' : ''}" data-library-view="${x}" aria-pressed="${libraryView === x}">${label}</button>`).join('')}</div>
     <input type="search" id="library-search" class="library-search" placeholder="Filter this page…" value="${esc(libraryQuery)}" aria-label="Filter clips on this page">
   </div>`;
   if (showingSelect || captionProgress) html += selectionBar();
   html += `<details id="library-tools" class="workspace-tools" ${libraryToolsOpen ? 'open' : ''}>
     <summary>Library tools &amp; sets${sets.length ? ` <span class="badge">${sets.length} set${sets.length === 1 ? '' : 's'}</span>` : ''}</summary>
-    <div class="library-maintenance"><div class="inline-actions"><button type="button" class="button small" data-action="scan">${icon('refresh')}Scan folder</button><button type="button" class="button small" data-action="rebuild-clips">Rebuild exports</button></div>
+    <div class="library-maintenance"><div class="inline-actions"><button type="button" class="button small" data-action="scan">${icon('refresh')}Scan folder</button><button type="button" class="button small" data-action="scan-songs">${icon('spark')}Recognise songs &amp; remove duplicates</button><button type="button" class="button small" data-action="rebuild-clips">Rebuild exports</button></div>
     <p class="help">Watched folder <code>${esc(state.footage_path)}</code></p>${rebuilding}</div>
     ${captionGuidancePanel()}${setsPanel(sets)}</details>`;
   html += filteredClips.length
@@ -1035,7 +1074,7 @@ function libraryHtml(clips, sets) {
     : q
       ? `<p class="empty-filter">No clips on this page match “${esc(libraryQuery.trim())}”.</p>`
       : libraryView !== 'all'
-        ? `<p class="empty-filter">${{ unposted: 'Every clip on this page has been posted at least once.', posted: 'Nothing from the library has been posted yet.', same_song: 'No repeated songs found yet. Reelflow listens to each prepared clip; matches appear here as they are found.', dated: 'No clips have a date or posting window. Open a clip to set one.', other: 'No talking, behind-the-scenes or promo clips yet. Choose the type when you upload, or open a clip to change it.' }[libraryView]}</p>`
+        ? `<p class="empty-filter">${{ unposted: 'Every clip on this page has been posted at least once.', posted: 'Nothing from the library has been posted yet.', same_song: 'No repeated songs found yet. Reelflow listens to each prepared clip; matches appear here as they are found.', dated: 'No clips have a date or posting window. Open a clip to set one.', other: 'No talking, behind-the-scenes or promo clips yet. Choose the type when you upload, or open a clip to change it.', excluded: 'No excluded clips. Open any clip to exclude it from the automatic queue.' }[libraryView]}</p>`
         : empty('Start with the good stuff.', 'Drop clips into your watched folder or upload them right here to kick off intake.', uploadButton);
   html += `<div id="drop-zone" class="drop-zone">${icon('upload')}<strong>Drop footage here</strong><p>MP4, MOV, M4V, MKV or WebM · up to 5 GB · prepares immediately</p><button type="button" class="button small" data-action="upload">Browse files</button><p id="upload-progress" role="status"></p></div>`;
   return html;
@@ -1062,8 +1101,10 @@ function agendaGroups(entry, platform) {
       const clip = job.clip_id || (lane === 'youtube' && job.kind === 'short' ? job.source_key : null);
       const parent = job.mirror_of && groups.get('main:' + job.mirror_of);
       const item = { lane, job, at };
-      if (parent && Math.abs(parent.at - at) < 300) parent.items.push(item);
-      else groups.set(lane + ':' + job.id, { at, clip, title: job.name || job.title, caption: job.caption || '', items: [item] });
+      if (parent && Math.abs(parent.at - at) < 300) {
+        parent.items.push(item);
+        if (!parent.song && job.song) parent.song = job.song;
+      } else groups.set(lane + ':' + job.id, { at, clip, title: job.name || job.title, caption: job.caption || '', song: job.song || '', items: [item] });
     }
   }
   return [...groups.values()].sort((a, b) => a.at - b.at);
@@ -1119,6 +1160,7 @@ function scheduleAgenda(data) {
         ${group.clip ? `<img src="/api/preview/${esc(group.clip)}" alt="" loading="lazy">` : `<span class="agenda-placeholder">${icon('film')}</span>`}
         <div class="agenda-copy">
           <h3 title="${esc(group.title)}">${esc(agendaTitle(group.title))}</h3>
+          ${group.song ? `<span class="song-chip">♪ ${esc(group.song)}</span>` : ''}
           ${group.caption ? `<p class="agenda-caption">${esc(group.caption)}</p>` : ''}
           <div class="agenda-destinations">${group.items.map(agendaDestination).join('')}</div>
         </div>
@@ -1399,6 +1441,7 @@ function clipCard(clip) {
   <button type="button" class="clip-poster" data-clip="${id}" aria-label="Review ${name}">${canRewrite(clip) ? `<img src="/api/preview/${id}" alt="" loading="lazy">` : icon('film')}${badge(status, clip.status === 'ready' && !clip.disabled && !clip.rebuilding ? 'green' : 'rust')}<span class="clip-duration">${Math.round(clip.duration)}s</span></button>
   <div class="clip-card-body">
     <h3 title="${esc(clip.name)}">${name}</h3>
+    ${clip.song ? `<span class="song-chip">♪ ${esc(clip.song)}</span>` : ''}
     ${clip.posts?.length || clip.song_clips || KIND_SHORT[clip.kind] || timingSummary(clip) ? `<div class="clip-flags">${KIND_SHORT[clip.kind] ? `<span class="flag kind">${esc(KIND_SHORT[clip.kind])}</span>` : ''}${timingSummary(clip) ? `<span class="flag dated">${esc(timingSummary(clip))}</span>` : ''}${clip.posts?.length ? `<span class="flag posted">${icon('check')}${esc(postedSummary(clip))}</span>` : ''}${clip.song_clips ? `<span class="flag song">${esc(songSummary(clip))}</span>` : ''}</div>` : ''}
     <p class="clip-caption">${esc(clip.caption || clip.category || clip.caption_source || 'Waiting for preparation')}</p>
   </div>
@@ -2650,7 +2693,7 @@ $('#close-editor')?.addEventListener('click', () => { $('#editor video')?.pause(
 $('#editor')?.addEventListener('close', () => $('#editor video')?.pause());
 $('#editor')?.addEventListener('click', e => { if (e.target === e.currentTarget) e.currentTarget.close(); });
 $('#desk-status-btn')?.addEventListener('click', () => { if (state) openDeskStatusSheet(); });
-$('#pause-button')?.addEventListener('click', e => busy(e.currentTarget, () => toggleChannelPause('instagram')));
+$('#pause-button')?.addEventListener('click', () => { if (state) openDeskStatusSheet(); });
 $('#logout')?.addEventListener('click', () => busy($('#logout'), async () => {
   if (state.demo) { toast('This is a local preview. No account is signed in.'); return; }
   await api('/api/logout', 'POST');
@@ -2832,6 +2875,7 @@ document.addEventListener('click', async e => {
       if (a === 'next' || a === 'previous') { offset = Math.max(0, offset + (a === 'next' ? 50 : -50)); await render(); return; }
       await busy(target, async () => {
         if (a === 'scan') { const r = await api('/api/scan', 'POST'); toast(r.message); }
+        if (a === 'scan-songs') { const r = await api('/api/songs/scan', 'POST'); toast(r.message); }
         if (a === 'notify') { const r = await api('/api/notifications/test', 'POST'); toast(r.message); }
         if (a === 'disconnect') { await api('/api/account/disconnect', 'POST'); await refresh(); toast('Account disconnected; posting paused.'); }
         if (a === 'models') {

@@ -264,6 +264,13 @@ def tick():
         summary = plan()
         ntfy.stock_alert(summary)
         s = settings()
+        now = time.time()
+        if s['paused'] and float(s.get('paused_until') or 0) > 0 and now >= float(s['paused_until']):
+            s['paused'] = False
+            s['paused_until'] = 0
+            with connect(True) as db:
+                db.execute('UPDATE settings SET value=? WHERE id=1', (json.dumps(s),))
+                event('Instagram timed pause ended — posting resumed automatically.', db=db)
         if not s['paused'] and not s['dry_run'] and not c.DEMO:
             with connect() as db:
                 due = [r[0] for r in db.execute("SELECT id FROM jobs WHERE status IN ('queued','retry') AND approved=1 AND held=0 AND scheduled_at<=? AND next_attempt<=? ORDER BY scheduled_at LIMIT 4",(time.time(),time.time()))]

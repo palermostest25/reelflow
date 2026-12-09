@@ -49,7 +49,7 @@ def test_finished_sets_use_separate_folder_and_content_deduplication(monkeypatch
     with connect() as db:
         assert db.execute('SELECT COUNT(*) FROM clips').fetchone()[0]==0
         assert {tuple(row) for row in db.execute('SELECT duration,status,visibility FROM youtube_jobs')}=={
-            (1500,'draft','private'),(900,'invalid','private')}
+            (1500,'queued','public'),(900,'invalid','public')}
         assert db.execute('SELECT COUNT(*) FROM youtube_jobs').fetchone()[0]==2
 
 
@@ -71,12 +71,12 @@ def test_upload_session_survives_lost_completion_response(monkeypatch):
             return httpx.Response(200,json={'access_token':'test-access'})
         requests.append((request.method,request.headers.get('Content-Range')))
         if request.method=='POST':
-            assert json.loads(request.content)['status']['privacyStatus']=='private'
+            assert json.loads(request.content)['status']['privacyStatus']=='public'
             return httpx.Response(200,headers={'Location':location})
         if request.headers['Content-Range']=='bytes 0-5/6':
             raise httpx.ReadError('lost completion response',request=request)
         assert request.headers['Content-Range']=='bytes */6'
-        return httpx.Response(201,json={'id':'abcdefghijk','status':{'privacyStatus':'private'}})
+        return httpx.Response(201,json={'id':'abcdefghijk','status':{'privacyStatus':'public'}})
 
     original = httpx.Client
     monkeypatch.setattr(yt.httpx,'Client',lambda **kwargs:original(transport=httpx.MockTransport(mock),**kwargs))
@@ -88,7 +88,7 @@ def test_upload_session_survives_lost_completion_response(monkeypatch):
     assert yt.publish_due(time.time())
     with connect() as db:
         assert tuple(db.execute('SELECT status,video_id,actual_visibility FROM youtube_jobs').fetchone())==(
-            'uploaded','abcdefghijk','private')
+            'uploaded','abcdefghijk','public')
     assert not secret('youtube_upload:'+str(job_id))
     assert requests==[('POST',None),('PUT','bytes 0-5/6'),('PUT','bytes */6')]
 
@@ -147,7 +147,7 @@ def test_grid_sync_counts_blockers_and_preserves_held_shorts(monkeypatch):
         db.execute('UPDATE clips SET width=1920,height=1080 WHERE id=?',(landscape,))
         db.executemany("INSERT INTO jobs(clip_id,lane,scheduled_at) VALUES(?,'main',?)",[(cid,at) for cid in ids])
         db.execute("INSERT INTO clip_routes VALUES(?,?)",(excluded,json.dumps(['instagram'])))
-        yt.add_draft(db,yt.Preferences(),'short',review,'Draft.mp4',40)
+        yt.add_draft(db,yt.Preferences(auto_approve=False),'short',review,'Draft.mp4',40)
     (c.DATA/'media'/(linked+'.mp4')).write_bytes(b'ready')
     with TestClient(app) as client:
         assert client.post('/api/login',json={'password':c.PASSWORD}).status_code==200
@@ -186,3 +186,54 @@ def test_horizontal_dj_clip_links_as_short_by_default(monkeypatch):
         headers = {'x-csrf-token': client.get('/api/state').json()['csrf']}
         res = client.post('/api/youtube/sync-grid', headers=headers)
         assert res.status_code == 200 and res.json() == {'linked': 1}
+
+
+def test_youtube_visibility_preference_updates_queued_jobs():
+    with connect(True) as db:
+        yt.add_draft(db, yt.Preferences(visibility='private'), 'short', 'clip-a', 'Clip A.mp4', 30, approve=True)
+    with TestClient(app) as client:
+        assert client.post('/api/login', json={'password': c.PASSWORD}).status_code == 200
+        headers = {'x-csrf-token': client.get('/api/state').json()['csrf']}
+        prefs = yt.Preferences(visibility='public').model_dump()
+        res = client.put('/api/youtube/preferences', json=prefs, headers=headers)
+        assert res.status_code == 200
+        assert res.json()['updated_visibility'] == 1
+        with connect() as db:
+            assert db.execute('SELECT visibility FROM youtube_jobs').fetchone()[0] == 'public'
+
+
+def test_unified_pause_and_timed_snooze_auto_resume():
+    from app import tiktok as tt
+
+    with TestClient(app) as client:
+        assert client.post('/api/login', json={'password': c.PASSWORD}).status_code == 200
+        headers = {'x-csrf-token': client.get('/api/state').json()['csrf']}
+        res = client.post('/api/pause', json={'scope': 'all', 'paused': True, 'days': 3}, headers=headers)
+        assert res.status_code == 200
+        body = res.json()
+        assert body['paused'] is True and body['paused_until'] > time.time() + 2 * 86400
+        st = client.get('/api/state').json()
+        assert st['settings']['paused'] is True
+        assert st['paused_until']['instagram'] > 0
+        assert st['paused_until']['youtube'] > 0
+        assert st['paused_until']['tiktok'] > 0
+
+        # Simulate expired timed pause on YouTube and TikTok
+        past = time.time() - 10
+        with connect(True) as db:
+            db.execute("INSERT OR REPLACE INTO runtime VALUES('youtube_preferences',?)",
+                       (yt.preferences(db).model_copy(update={'paused': True, 'paused_until': past}).model_dump_json(),))
+            db.execute("INSERT OR REPLACE INTO runtime VALUES('tiktok_preferences',?)",
+                       (tt.preferences(db).model_copy(update={'paused': True, 'paused_until': past}).model_dump_json(),))
+        yt.tick()
+        tt.publish_due(time.time())
+        with connect() as db:
+            assert yt.preferences(db).paused is False and yt.preferences(db).paused_until == 0.0
+            assert tt.preferences(db).paused is False and tt.preferences(db).paused_until == 0.0
+
+        # Resume all via API
+        res2 = client.post('/api/pause', json={'scope': 'all', 'paused': False}, headers=headers)
+        assert res2.status_code == 200
+        st2 = client.get('/api/state').json()
+        assert st2['settings']['paused'] is False
+        assert st2['paused_until'] == {'instagram': 0.0, 'youtube': 0.0, 'tiktok': 0.0}
