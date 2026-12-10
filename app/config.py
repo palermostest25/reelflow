@@ -26,6 +26,7 @@ DEFAULTS = {
     'caption_blocklist': '', 'caption_signoff': '', 'caption_hashtags': '', 'hashtags_per_post': 5,
     'hashtag_groups': [], 'hashtag_new_max': 1,
     'multicam_enabled': True,
+    'ui_theme': 'studio',
     'story_share': 'grid',
     'legal_name': '', 'legal_email': '', 'legal_updated': '', 'tiktok_verify_file': '', 'tiktok_verify_text': '',
     'collab_enabled': False, 'collab_accounts': [], 'collab_per_post': 3, 'collab_order': 'listed',

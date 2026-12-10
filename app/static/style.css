@@ -2148,6 +2148,438 @@ dialog::backdrop { background: rgba(24, 30, 25, .52); backdrop-filter: blur(2px)
   white-space: nowrap;
 }
 
+.inline-platforms {
+  margin: 12px 0 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.inline-platforms-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.inline-platforms-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.platform-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 99px;
+  border: 1px solid var(--line-strong);
+  background: var(--paper);
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  user-select: none;
+  margin: 0 !important;
+  min-height: 34px;
+  transition: border-color .14s, background .14s, color .14s;
+}
+.platform-pill input {
+  width: 15px !important;
+  height: 15px !important;
+  min-height: 15px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  accent-color: var(--accent);
+}
+.platform-pill.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.platform-pill.disabled {
+  opacity: .42;
+  cursor: not-allowed;
+}
+#inline-platforms-save { margin-left: auto; }
+
+/* ============================================================
+   STUDIO UI THEME — CUTROOM PRO NLE OBSIDIAN AESTHETIC
+   Calibrated Neutral Obsidian Surfaces (Zero blue/purple cast)
+   ============================================================ */
+html[data-ui="studio"] {
+  --paper: #0f1012;
+  --surface: #15171b;
+  --surface-alt: #191b20;
+  --surface-elevated: #1f2228;
+  --surface-control: #252930;
+  --surface-hover: #2d323b;
+  --surface-well: #0c0d0f;
+  --chrome: rgba(22, 23, 27, 0.86);
+  --ink: #f2f1ee;
+  --ink-soft: #d5d6d9;
+  --muted: #a8aab0;
+  --muted-dim: #6f737c;
+  --line: rgba(255, 255, 255, 0.08);
+  --line-strong: rgba(255, 255, 255, 0.16);
+  --accent: #e0533c;
+  --accent-hover: #ec644e;
+  --accent-soft: rgba(224, 83, 60, 0.16);
+  --accent-border: rgba(224, 83, 60, 0.42);
+  --green: #3ea875;
+  --green-soft: rgba(62, 168, 117, 0.16);
+  --amber: #d99b38;
+  --amber-soft: rgba(217, 155, 56, 0.16);
+  --trial: #7e9fe0;
+  --trial-soft: rgba(91, 143, 217, 0.16);
+  --youtube: #f06a5a;
+  --youtube-soft: rgba(224, 83, 60, 0.16);
+  --radius-sm: 7px;
+  --radius: 10px;
+  --radius-lg: 14px;
+  --shadow-sm: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 1px 2px rgba(0, 0, 0, 0.32);
+  --shadow-md: 0 20px 50px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --topbar-h: 52px;
+  color-scheme: dark;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", DM, "Segoe UI", sans-serif;
+  font-size: 14px;
+  line-height: 1.46;
+}
+
+html[data-ui="studio"] body {
+  background: var(--paper);
+  color: var(--ink);
+}
+
+html[data-ui="studio"] h1,
+html[data-ui="studio"] h2 {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", DM, sans-serif;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.15;
+}
+html[data-ui="studio"] h1 { font-size: clamp(1.5rem, 2.4vw, 1.95rem); }
+html[data-ui="studio"] h2 { font-size: clamp(1.12rem, 1.6vw, 1.32rem); }
+
+html[data-ui="studio"] ::-webkit-scrollbar-thumb {
+  background: rgba(128, 132, 140, 0.28);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+html[data-ui="studio"] ::-webkit-scrollbar-thumb:hover {
+  background: rgba(128, 132, 140, 0.48);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+html[data-ui="studio"] code {
+  background: var(--surface-well);
+  border: 1px solid var(--line);
+  color: var(--ink-soft);
+  font-family: "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+/* Sidebar & Frosted Topbar */
+html[data-ui="studio"] .sidebar {
+  background: var(--surface);
+  border-right: 1px solid var(--line);
+  padding: 18px 12px 16px;
+}
+html[data-ui="studio"] .workspace {
+  background: var(--surface-elevated);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  box-shadow: var(--shadow-sm);
+}
+html[data-ui="studio"] .avatar {
+  background: var(--accent);
+  color: #fff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25);
+}
+html[data-ui="studio"] .sidebar nav a {
+  border-radius: var(--radius-sm);
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--muted);
+}
+html[data-ui="studio"] .sidebar nav a:hover {
+  background: var(--surface-elevated);
+  color: var(--ink);
+}
+html[data-ui="studio"] .sidebar nav a.active {
+  background: var(--surface-control);
+  color: var(--ink);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 1px 3px rgba(0, 0, 0, 0.28);
+}
+html[data-ui="studio"] .nav-section-label {
+  color: var(--muted-dim);
+  letter-spacing: 0.07em;
+}
+html[data-ui="studio"] .topbar {
+  background: var(--chrome);
+  backdrop-filter: blur(20px) saturate(1.4);
+  -webkit-backdrop-filter: blur(20px) saturate(1.4);
+  border-bottom: 1px solid var(--line);
+}
+html[data-ui="studio"] .mobile-nav {
+  background: var(--chrome);
+  backdrop-filter: blur(20px) saturate(1.4);
+  -webkit-backdrop-filter: blur(20px) saturate(1.4);
+  border-top: 1px solid var(--line);
+}
+html[data-ui="studio"] .app-footer {
+  border-top: 1px solid var(--line);
+  color: var(--muted-dim);
+}
+
+/* Tactile Cutroom Buttons & Controls */
+html[data-ui="studio"] .button,
+html[data-ui="studio"] .icon-button {
+  background: var(--surface-elevated);
+  border-color: var(--line);
+  color: var(--ink);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  transition: background 130ms ease, border-color 130ms ease, transform 90ms ease;
+}
+html[data-ui="studio"] .button:hover:not(:disabled),
+html[data-ui="studio"] .icon-button:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+}
+html[data-ui="studio"] .button:active:not(:disabled),
+html[data-ui="studio"] .primary:active:not(:disabled) {
+  transform: scale(0.98);
+}
+html[data-ui="studio"] .primary {
+  background: var(--accent);
+  border-color: transparent;
+  color: #fff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 2px 8px rgba(224, 83, 60, 0.28);
+}
+html[data-ui="studio"] .primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+html[data-ui="studio"] .button.danger {
+  color: #f06a5a;
+  border-color: rgba(217, 75, 75, 0.35);
+  background: rgba(217, 75, 75, 0.08);
+}
+html[data-ui="studio"] .button.danger:hover:not(:disabled) {
+  background: rgba(217, 75, 75, 0.16);
+  border-color: rgba(217, 75, 75, 0.5);
+}
+
+/* Segmented Tabs (macOS / Cutroom Well) */
+html[data-ui="studio"] .tabs,
+html[data-ui="studio"] .settings-topics {
+  background: var(--surface-well);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 3px;
+  gap: 3px;
+}
+html[data-ui="studio"] .tab {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  border-radius: var(--radius-sm);
+}
+html[data-ui="studio"] .tab:hover {
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.03);
+}
+html[data-ui="studio"] .tab.active,
+html[data-ui="studio"] .tab[aria-pressed="true"] {
+  background: var(--surface-elevated);
+  border-color: var(--line);
+  color: var(--ink);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 1px 3px rgba(0, 0, 0, 0.3);
+}
+
+/* Badges, Status Pills & Attention Bars */
+html[data-ui="studio"] .badge {
+  background: var(--surface-control);
+  color: var(--ink-soft);
+  border: 1px solid var(--line);
+}
+html[data-ui="studio"] .badge.green { background: var(--green-soft); color: #5bd198; border-color: rgba(62, 168, 117, 0.3); }
+html[data-ui="studio"] .badge.amber { background: var(--amber-soft); color: #f0b95a; border-color: rgba(217, 155, 56, 0.3); }
+html[data-ui="studio"] .badge.rust { background: var(--accent-soft); color: #f57d6a; border-color: rgba(224, 83, 60, 0.35); }
+html[data-ui="studio"] .status-pill {
+  background: var(--surface-elevated);
+  border-color: var(--line);
+}
+html[data-ui="studio"] .channel-pill {
+  background: var(--surface-elevated);
+  border-color: var(--line);
+  color: var(--muted);
+}
+html[data-ui="studio"] .channel-pill.state-connected { border-color: rgba(62, 168, 117, 0.32); background: var(--green-soft); color: #5bd198; }
+html[data-ui="studio"] .channel-pill.state-paused { border-color: rgba(217, 155, 56, 0.32); background: var(--amber-soft); color: #f0b95a; }
+html[data-ui="studio"] .channel-pill.state-reconnect { border-color: rgba(224, 83, 60, 0.38); background: var(--accent-soft); color: #f57d6a; }
+
+html[data-ui="studio"] .attention-bar,
+html[data-ui="studio"] .notice {
+  background: rgba(217, 155, 56, 0.1);
+  border-color: rgba(217, 155, 56, 0.28);
+  color: var(--ink-soft);
+}
+html[data-ui="studio"] .attention-bar strong,
+html[data-ui="studio"] .notice strong { color: #f5c976; }
+html[data-ui="studio"] .attention-chip {
+  background: var(--surface-elevated);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+html[data-ui="studio"] .attention-chip:hover {
+  background: var(--surface-hover);
+  border-color: var(--accent);
+  color: var(--ink);
+}
+html[data-ui="studio"] .notice.trial-blocked {
+  background: rgba(224, 83, 60, 0.12);
+  border-color: rgba(224, 83, 60, 0.35);
+}
+html[data-ui="studio"] .notice.trial-blocked strong { color: #f58674; }
+
+/* Cards, Desk Strip, Agenda & Footage */
+html[data-ui="studio"] .desk-strip,
+html[data-ui="studio"] .channel-status-line,
+html[data-ui="studio"] .schedule-rules,
+html[data-ui="studio"] .workspace-tools,
+html[data-ui="studio"] .youtube-panel,
+html[data-ui="studio"] .connection,
+html[data-ui="studio"] .connections-list > a,
+html[data-ui="studio"] .tag-group,
+html[data-ui="studio"] .collab-row,
+html[data-ui="studio"] .mc-job,
+html[data-ui="studio"] .mc-drop,
+html[data-ui="studio"] .quick-move-box,
+html[data-ui="studio"] .inline-platforms,
+html[data-ui="studio"] .clip-card,
+html[data-ui="studio"] .drop-zone {
+  background: var(--surface);
+  border-color: var(--line);
+  box-shadow: var(--shadow-sm);
+}
+html[data-ui="studio"] .stock-track b.empty { background: var(--surface-control); }
+html[data-ui="studio"] .agenda-row {
+  background: var(--surface);
+  border-color: var(--line);
+  box-shadow: var(--shadow-sm);
+}
+html[data-ui="studio"] .agenda-row:hover {
+  background: var(--surface-alt);
+  border-color: var(--line-strong);
+}
+html[data-ui="studio"] .agenda-row img,
+html[data-ui="studio"] .agenda-placeholder,
+html[data-ui="studio"] .schedule-post > img,
+html[data-ui="studio"] .clip-poster,
+html[data-ui="studio"] .channel-post > img,
+html[data-ui="studio"] .channel-post-placeholder {
+  background: var(--surface-well);
+}
+html[data-ui="studio"] .agenda-day-counts span {
+  background: var(--surface-elevated);
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+html[data-ui="studio"] .agenda-destination.lane-main { background: var(--green-soft); border-color: rgba(62, 168, 117, 0.32); color: #5bd198; }
+html[data-ui="studio"] .agenda-destination.lane-trial { background: var(--trial-soft); border-color: rgba(91, 143, 217, 0.34); color: #8db4f0; }
+html[data-ui="studio"] .agenda-destination.lane-youtube { background: var(--youtube-soft); border-color: rgba(224, 83, 60, 0.35); color: #f58674; }
+html[data-ui="studio"] .agenda-destination.lane-tiktok { background: #262930; border-color: rgba(255, 255, 255, 0.16); color: #f2f1ee; }
+html[data-ui="studio"] .lane.tiktok { background: #262930; color: #f2f1ee; border: 1px solid var(--line-strong); }
+html[data-ui="studio"] .song-chip {
+  background: var(--surface-elevated);
+  border-color: var(--line);
+  color: var(--ink-soft);
+}
+
+/* Inputs, Selects, Toggles & Drawers */
+html[data-ui="studio"] input,
+html[data-ui="studio"] textarea,
+html[data-ui="studio"] select {
+  background: var(--surface-well);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+html[data-ui="studio"] select option {
+  background: var(--surface);
+  color: var(--ink);
+}
+html[data-ui="studio"] input::placeholder,
+html[data-ui="studio"] textarea::placeholder {
+  color: var(--muted-dim);
+}
+html[data-ui="studio"] .toggle input {
+  background: var(--surface-control);
+  border: 1px solid var(--line-strong);
+}
+html[data-ui="studio"] .toggle input::before {
+  background: #f2f1ee;
+}
+html[data-ui="studio"] .toggle input:checked {
+  background: var(--green);
+  border-color: transparent;
+}
+html[data-ui="studio"] dialog {
+  background: var(--paper);
+  border-left: 1px solid var(--line-strong);
+  box-shadow: -12px 0 44px rgba(0, 0, 0, 0.65);
+}
+html[data-ui="studio"] dialog::backdrop {
+  background: rgba(5, 6, 8, 0.72);
+  backdrop-filter: blur(4px);
+}
+html[data-ui="studio"] .drawer-heading {
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+}
+html[data-ui="studio"] .editor-video {
+  background: #090a0c;
+  border: 1px solid var(--line);
+}
+html[data-ui="studio"] .save-bar {
+  background: var(--chrome);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border-top: 1px solid var(--line);
+}
+html[data-ui="studio"] .selection-bar {
+  background: var(--surface-elevated);
+  border: 1px solid var(--accent-border);
+}
+html[data-ui="studio"] #toast {
+  background: var(--surface-elevated);
+  color: var(--ink);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--shadow-md);
+}
+html[data-ui="studio"] #toast.error {
+  background: var(--accent);
+  border-color: transparent;
+  color: #fff;
+}
+html[data-ui="studio"] .platform-pill {
+  background: var(--surface-well);
+  border-color: var(--line-strong);
+  color: var(--muted);
+}
+html[data-ui="studio"] .platform-pill.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: #ff9c8c;
+}
+html[data-ui="studio"] .spinner {
+  border-color: var(--surface-control);
+  border-top-color: var(--accent);
+}
+html[data-ui="studio"] .login-screen {
+  background: radial-gradient(circle at 20% 0%, rgba(224, 83, 60, 0.12), transparent 45%), var(--paper);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }

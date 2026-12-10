@@ -23,9 +23,36 @@ const paths = {
   spark: 'm12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5z',
   external: 'M14 3h7v7M21 3 10 14M10 3H3v18h18v-7',
   calendar: 'M4 7h16v13H4zM8 3v4M16 3v4M4 11h16',
+  sun: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41',
+  moon: 'M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z',
 };
 const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[name] || paths.film}"/></svg>`;
 function icons() { document.querySelectorAll('[data-icon]').forEach(el => { el.innerHTML = icon(el.dataset.icon); }); }
+
+function applyUiTheme(theme) {
+  const mode = theme === 'classic' ? 'classic' : 'studio';
+  document.documentElement.dataset.ui = mode;
+  try { localStorage.setItem('reelflow_ui', mode); } catch {}
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', mode === 'studio' ? '#0f1012' : '#f4f1e9');
+  const btn = $('#theme-toggle');
+  if (btn) {
+    btn.innerHTML = icon(mode === 'studio' ? 'sun' : 'moon');
+    btn.title = mode === 'studio' ? 'Switch to Classic (Paper) UI' : 'Switch to Studio (Cutroom) UI';
+    btn.setAttribute('aria-label', btn.title);
+  }
+}
+try { applyUiTheme(localStorage.getItem('reelflow_ui') || 'studio'); } catch {}
+
+async function setUiTheme(mode) {
+  const next = mode === 'classic' ? 'classic' : 'studio';
+  applyUiTheme(next);
+  if (state?.settings) {
+    state.settings.ui_theme = next;
+    try { await api('/api/settings', 'PATCH', { values: { ui_theme: next } }); } catch {}
+  }
+  toast(next === 'studio' ? 'Switched to Studio (Cutroom) UI.' : 'Switched to Classic (Paper) UI.');
+}
 
 let state, currentPage = '', filter = 'all', libraryView = 'all', libraryQuery = '', setsOpen = false, offset = 0;
 let toastTimer, toastTarget, records = [], renderVersion = 0, scheduleData = null, librarySets = [];
@@ -154,6 +181,7 @@ function setNavBadge(id, count, dotKey) {
 async function loadState() {
   state = await api('/api/state');
   const s = state.settings;
+  applyUiTheme(s.ui_theme);
   const brand = $('#brand-label');
   if (brand) brand.textContent = s.brand_name;
   const av = $('.avatar');
@@ -513,8 +541,8 @@ async function toggleChannelPause(platform) {
    YOUTUBE
    ============================================================ */
 const youtubeOptions = {
-  visibility: [['private', 'Private'], ['unlisted', 'Unlisted'], ['public', 'Public']],
-  category: [['22', 'People & Blogs'], ['10', 'Music'], ['24', 'Entertainment']],
+  visibility: [['public', 'Public'], ['unlisted', 'Unlisted'], ['private', 'Private']],
+  category: [['10', 'Music'], ['22', 'People & Blogs'], ['24', 'Entertainment']],
 };
 const youtubeStates = { draft: 'Needs review', queued: 'Scheduled', uploading: 'Uploading', uploaded: 'Uploaded', skipped: 'Skipped', failed: 'Needs attention', uncertain: 'Check YouTube Studio', invalid: 'File needs attention' };
 const youtubeKind = kind => kind === 'short' ? 'Short' : 'Full set';
@@ -732,12 +760,15 @@ async function openYoutubeJob(id) {
   $('#editor-body').innerHTML = `${job.status !== 'invalid' ? `<video class="editor-video" src="/api/youtube/jobs/${job.id}/video" ${poster} controls playsinline preload="metadata"></video><p id="youtube-preview-error" class="help" hidden>Preview unavailable. <a download href="/api/youtube/jobs/${job.id}/video">Download the video</a>.</p>` : ''}
    <p class="editor-name">${esc(job.source_name)}</p>
    <p class="youtube-drawer-state">${badge(youtubeStates[job.status], job.error ? 'rust' : job.status === 'uploaded' ? 'green' : '')} <span>${esc(job.actual_visibility || job.visibility)}${when ? ` · ${day(when)} ${clock(when)}` : ''}</span></p>
+   ${job.actual_visibility === 'private' && job.visibility !== 'private' ? `<p class="help">YouTube locked this upload to Private (unverified Google OAuth apps are forced to Private by YouTube).</p>` : ''}
    ${job.error ? `<p class="editor-error" role="alert">${esc(job.error)}</p>` : ''}
+   ${job.kind === 'short' && job.source_key ? inlinePlatformsShell(job.source_key) : ''}
    ${editable ? youtubeEditForm(job) : `<h3>${esc(job.title)}</h3><p class="youtube-description">${esc(job.description)}</p>`}
    ${['queued', 'failed'].includes(job.status) ? quickMoveBox('youtube', job.id, 'youtube', job.scheduled_at) : ''}
    <div class="youtube-drawer-actions">${link}${youtubeJobActions(job)}</div>`;
   icons();
   bindQuickMove();
+  if (job.kind === 'short' && job.source_key) bindInlinePlatforms(job.source_key, () => openYoutubeJob(job.id));
   const video = $('#editor-body video');
   video?.addEventListener('error', () => { video.hidden = true; $('#youtube-preview-error').hidden = false; });
   const form = $('#youtube-edit');
@@ -1855,9 +1886,10 @@ async function openTikTokReview(focusId) {
  <p class="help tt-consent" id="tt-consent"></p>
  <div class="drawer-actions"><button class="primary" type="submit" disabled>Approve for TikTok</button></div>
  </form>
- ${single ? quickMoveBox('tiktok', single.id, 'tiktok', single.scheduled_at) : ''}`;
+ ${single ? inlinePlatformsShell(single.clip_id) + quickMoveBox('tiktok', single.id, 'tiktok', single.scheduled_at) : ''}`;
   icons();
   bindQuickMove();
+  if (single?.clip_id) bindInlinePlatforms(single.clip_id, () => openTikTokReview(single.id));
   const form = $('#tt-review'), submit = form.querySelector('[type=submit]');
   const update = () => {
     const disclose = form.elements.disclose.checked, own = form.elements.brand_own.checked, paid = form.elements.brand_paid.checked;
@@ -1998,7 +2030,7 @@ function settingsView() {
     ['captions', 'Captions', `<section class="settings-section"><h2>Captions &amp; voice</h2><p>Your account’s previous posts lead. These notes steer tone and factual guardrails.</p>${field('brand_name', 'Account / brand name')}<label>What is this account about?<textarea name="business_context">${esc(s.business_context)}</textarea></label><label>Voice &amp; factual guardrails<textarea name="voice_notes" maxlength="4000">${esc(s.voice_notes)}</textarea></label><label>Custom caption instructions<textarea name="caption_instructions" maxlength="4000" placeholder="e.g. Dry humour, lowercase, one short sentence.">${esc(s.caption_instructions)}</textarea></label>${captionRules(s)}${captionProviderFields(s)}</section>${hashtagLibrary()}`],
     ['instagram', 'Collaborators', `${collaboratorSettings()}`],
     ['footage', 'Footage', `${reelPresentation()}${contentMix()}${multicamSettings()}`],
-    ['system', 'Alerts & System', `<section class="settings-section"><h2>Keep the footage going</h2>${toggle('conserve', 'Automatically conserve footage', 'Switches to a lighter rhythm when stock is low.')}<div class="form-row">${field('conserve_every_days', 'Post every N days', 'number', '', 'min="2" max="14"')}${field('conserve_main_per_day', 'Grid Reels / active day', 'number', '', 'min="1" max="10"')}</div>${field('conserve_trials_per_day', 'Trial Reels / active day', 'number', '', 'min="1" max="10"')}${field('low_watermark', 'Low-footage threshold (clips)', 'number', '', 'min="0" max="365"')}${field('drought_until', 'No new footage until', 'date', 'Clear when filming again.')}<div class="form-row">${field('ntfy_url', 'ntfy server', 'url')}${field('ntfy_topic', 'ntfy topic', 'text', 'Use a private topic.')}</div><label>ntfy access token<input name="ntfy_token" type="password" autocomplete="new-password" placeholder="${state.ntfy_token_set ? 'Token stored. Leave blank to keep it.' : 'Optional bearer token'}"></label><button type="button" class="button small" data-action="notify">Send test notification</button></section>${publicPagesSettings()}`],
+    ['system', 'Alerts & System', `<section class="settings-section"><h2>Interface style</h2><label>Look &amp; feel<select name="ui_theme"><option value="studio" ${(s.ui_theme || 'studio') === 'studio' ? 'selected' : ''}>Studio (Cutroom dark)</option><option value="classic" ${s.ui_theme === 'classic' ? 'selected' : ''}>Classic (Paper light)</option></select><span>Switches immediately between the Cutroom-inspired dark studio UI and the original warm paper UI.</span></label></section><section class="settings-section"><h2>Keep the footage going</h2>${toggle('conserve', 'Automatically conserve footage', 'Switches to a lighter rhythm when stock is low.')}<div class="form-row">${field('conserve_every_days', 'Post every N days', 'number', '', 'min="2" max="14"')}${field('conserve_main_per_day', 'Grid Reels / active day', 'number', '', 'min="1" max="10"')}</div>${field('conserve_trials_per_day', 'Trial Reels / active day', 'number', '', 'min="1" max="10"')}${field('low_watermark', 'Low-footage threshold (clips)', 'number', '', 'min="0" max="365"')}${field('drought_until', 'No new footage until', 'date', 'Clear when filming again.')}<div class="form-row">${field('ntfy_url', 'ntfy server', 'url')}${field('ntfy_topic', 'ntfy topic', 'text', 'Use a private topic.')}</div><label>ntfy access token<input name="ntfy_token" type="password" autocomplete="new-password" placeholder="${state.ntfy_token_set ? 'Token stored. Leave blank to keep it.' : 'Optional bearer token'}"></label><button type="button" class="button small" data-action="notify">Send test notification</button></section>${publicPagesSettings()}`],
   ];
   return header('Settings', '') + `<form id="settings-form" class="workspace-settings">
   <div class="settings-topics" role="group" aria-label="Settings section">${topics.map(([id, label]) => `<button type="button" class="tab" data-settings-topic="${id}" aria-pressed="${settingsTopic === id}">${label}</button>`).join('')}</div>
@@ -2088,6 +2120,7 @@ function bindForms() {
     });
   }
   const form = $('#settings-form');
+  form?.elements.ui_theme?.addEventListener('change', e => setUiTheme(e.currentTarget.value));
   const mode = form?.elements.caption_provider_mode;
   mode?.addEventListener('change', () => {
     const custom = mode.value === 'custom';
@@ -2222,6 +2255,7 @@ async function openJob(id) {
   const localValue = local ? new Date(local.getTime() - local.getTimezoneOffset() * 60000).toISOString().slice(0, 16) : '';
   $('#editor-body').innerHTML = `<video class="editor-video" src="/api/preview/${job.clip_id}?video=true" poster="/api/preview/${job.clip_id}" controls playsinline preload="metadata"></video>
   <p class="editor-name">${esc(agendaTitle(job.name))} ${laneTag(job.lane)} <span>#${job.id}</span></p>
+  ${editable ? inlinePlatformsShell(job.clip_id) : ''}
   <form id="job-form">
     <label class="field">Caption<textarea name="caption" maxlength="2200" ${editable ? '' : 'readonly'}>${esc(job.caption)}</textarea></label>
     ${editable ? `<label class="field">Posting time (${esc(Intl.DateTimeFormat().resolvedOptions().timeZone)})<input type="datetime-local" name="scheduled_at" value="${localValue}"><span>Changing this pins the time. Queue uses ${esc(state.settings.timezone)}.</span></label>
@@ -2240,6 +2274,7 @@ async function openJob(id) {
   ${job.status === 'published' || job.collaborators ? `<section class="clip-history" id="job-extras">${job.collaborators ? `<h3>Collaborators</h3><p class="help">Invited: ${esc(job.collaborators.split(',').map(u => '@' + u).join(', '))}</p>` : ''}</section>` : ''}`;
   icons();
   bindQuickMove();
+  if (editable && job.clip_id) bindInlinePlatforms(job.clip_id, () => openJob(job.id));
   if (job.status === 'published') {
     api(`/api/jobs/${job.id}/collaborators`).then(({ collaborators, story }) => {
       const box = $('#job-extras'); if (!box) return;
@@ -2563,13 +2598,61 @@ function clipHistory(clip) {
   return `<section class="clip-history"><h3>Posting history</h3>${posts.length ? `<ul>${posts.map(p => `<li>${laneTag(p.lane)} <span>${day(p.published_at)} · ${clock(p.published_at)}</span>${p.permalink ? ` <a href="${esc(p.permalink)}" target="_blank" rel="noopener">Open</a>` : ''}</li>`).join('')}</ul>` : '<p class="help">Not posted yet.</p>'}</section>`;
 }
 
+function inlinePlatformsShell(clipId) {
+  return `<section class="inline-platforms" id="inline-platforms" data-clip-id="${esc(clipId)}">
+    <div class="inline-platforms-head"><h3>Platforms</h3><span class="help" id="inline-platforms-note" style="margin:0">Loading…</span></div>
+    <div class="inline-platforms-row" id="inline-platforms-row"></div>
+  </section>`;
+}
+
+async function bindInlinePlatforms(clipId, onRefresh) {
+  const box = $('#inline-platforms');
+  if (!box || box.dataset.clipId !== String(clipId)) return;
+  let clip;
+  try {
+    [clip] = await api('/api/clips?only=' + encodeURIComponent(clipId) + '&limit=1');
+  } catch { box.hidden = true; return; }
+  if (!clip || clip.status !== 'ready' || clip.disabled || clip.rebuilding) { box.hidden = true; return; }
+  const choices = [
+    ['instagram', 'Instagram', true, !!state.account],
+    ['youtube', 'YouTube', clip.duration > 0 && clip.duration <= 180, !!state.youtube_connected],
+    ['tiktok', 'TikTok', clip.duration >= 3 && clip.duration <= 600, !!state.tiktok_connected],
+  ];
+  const defaults = choices.filter(([, , ok, conn]) => ok && conn).map(([id]) => id);
+  const selected = new Set(clip.destinations || defaults);
+  const row = $('#inline-platforms-row'), note = $('#inline-platforms-note');
+  if (!row) return;
+  if (note) note.textContent = 'Select where this clip posts';
+  row.innerHTML = choices.map(([id, label, ok, conn]) => {
+    const dis = !ok;
+    const title = !ok ? 'Duration ineligible for this platform' : !conn ? 'Not connected yet' : '';
+    return `<label class="platform-pill${selected.has(id) ? ' active' : ''}${dis ? ' disabled' : ''}" ${title ? `title="${esc(title)}"` : ''}><input type="checkbox" name="inline_platform" value="${id}" ${selected.has(id) && ok ? 'checked' : ''} ${dis ? 'disabled' : ''}><span>${label}</span></label>`;
+  }).join('') + `<button type="button" class="button small" id="inline-platforms-save" disabled>Save platforms</button>`;
+  const saveBtn = $('#inline-platforms-save');
+  const current = () => [...row.querySelectorAll('input[name="inline_platform"]:checked')].map(i => i.value);
+  row.addEventListener('change', () => {
+    row.querySelectorAll('.platform-pill').forEach(pill => pill.classList.toggle('active', !!pill.querySelector('input')?.checked));
+    const now = current();
+    const same = now.length === selected.size && now.every(id => selected.has(id));
+    if (saveBtn) saveBtn.disabled = same || !now.length;
+  });
+  saveBtn?.addEventListener('click', () => busy(saveBtn, async () => {
+    const destinations = current();
+    if (!destinations.length) throw new Error('Choose at least one platform.');
+    await api('/api/clips/' + encodeURIComponent(clipId) + '/destinations', 'POST', { destinations, action: 'queue' });
+    toast('Platforms updated for this clip.');
+    await refresh(true);
+    if (onRefresh) await onRefresh();
+  }));
+}
+
 async function chooseDestinations(clipId, action, platform, back) {
   const [clip] = await api('/api/clips?only=' + encodeURIComponent(clipId) + '&limit=1');
   if (!clip || clip.status !== 'ready' || clip.disabled || clip.rebuilding) throw new Error('Finish preparing this footage first.');
   const immediate = action === 'now';
   const choices = [
     ['instagram', 'Instagram grid', true, !!state.account && !state.settings.dry_run],
-    ['youtube', 'YouTube Short', clip.duration > 0 && clip.duration <= 180 && clip.width <= clip.height, state.youtube_connected],
+    ['youtube', 'YouTube Short', clip.duration > 0 && clip.duration <= 180, state.youtube_connected],
     ['tiktok', 'TikTok', clip.duration >= 3 && clip.duration <= 600, state.tiktok_connected],
   ];
   const defaults = choices.filter(([, , eligible, connected]) => eligible && connected).map(([id]) => id);
@@ -2580,7 +2663,7 @@ async function chooseDestinations(clipId, action, platform, back) {
  <form id="publishing-form"><fieldset class="field publishing-choices"><legend>Platforms</legend>
  ${choices.map(([id, label, eligible, connected]) => {
     const enabled = eligible && (!immediate || connected);
-    const note = !eligible ? 'Format/duration ineligible' : immediate && !connected ? 'Live posting unavailable' : id === 'tiktok' ? 'Requires TikTok OK' : '';
+    const note = !eligible ? 'Duration ineligible' : immediate && !connected ? 'Live posting unavailable' : '';
     return `<label class="toggle field"><span>${label}${note ? ` <small class="help" style="display:inline">· ${note}</small>` : ''}</span><input type="checkbox" name="platform" value="${id}" ${enabled && selected.includes(id) ? 'checked' : ''} ${enabled ? '' : 'disabled'}></label>`;
   }).join('')}</fieldset>
  <div class="drawer-actions"><button class="primary" type="submit">${immediate ? 'Send now' : 'Save destinations'}</button><button type="button" class="button" id="publishing-back">Back</button></div>
@@ -2694,6 +2777,7 @@ $('#editor')?.addEventListener('close', () => $('#editor video')?.pause());
 $('#editor')?.addEventListener('click', e => { if (e.target === e.currentTarget) e.currentTarget.close(); });
 $('#desk-status-btn')?.addEventListener('click', () => { if (state) openDeskStatusSheet(); });
 $('#pause-button')?.addEventListener('click', () => { if (state) openDeskStatusSheet(); });
+$('#theme-toggle')?.addEventListener('click', () => setUiTheme(document.documentElement.dataset.ui === 'studio' ? 'classic' : 'studio'));
 $('#logout')?.addEventListener('click', () => busy($('#logout'), async () => {
   if (state.demo) { toast('This is a local preview. No account is signed in.'); return; }
   await api('/api/logout', 'POST');

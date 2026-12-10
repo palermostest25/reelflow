@@ -584,6 +584,8 @@ def update_settings(body: SettingsPatch):
         raise HTTPException(422,'Choose which Reels are shared to Stories.')
     if s['gpu_mode'] not in ('auto','off'):
         raise HTTPException(422,'Choose GPU or CPU encoding.')
+    if s['ui_theme'] not in ('studio','classic'):
+        raise HTTPException(422,'Choose Studio or Classic interface.')
     if s['cover_mode'] not in media.COVER_MODES or s['export_quality'] not in media.EXPORT_QUALITIES:
         raise HTTPException(422,'Choose an available cover and export quality setting.')
     if s['caption_avoid_camera'] not in ('guidance','avoid','allow'):
