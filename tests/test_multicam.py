@@ -257,3 +257,9 @@ def test_a_started_edit_tells_the_other_phones_instead_of_erroring():
     multicam.update(job, status='queued')
     state = multicam.draft_state(job)
     assert state['started'] is True and state['status'] == 'queued' and state['files'] == []
+
+
+def test_multicam_has_a_mobile_nav_link_for_the_script_to_reveal():
+    from pathlib import Path
+    html = (Path(__file__).resolve().parent.parent/'app'/'static'/'index.html').read_text()
+    assert 'id="mobile-nav-multicam"' in html and 'href="#multicam"' in html.split('id="mobile-nav-multicam"')[0].rsplit('<a', 1)[1]
