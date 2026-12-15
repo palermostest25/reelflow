@@ -2009,6 +2009,8 @@ dialog::backdrop { background: rgba(24, 30, 25, .52); backdrop-filter: blur(2px)
     font-weight: 600;
   }
   .mobile-nav a svg { width: 20px; height: 20px; }
+  .mobile-nav a { min-width: 0; }
+  .mobile-nav a > span:not(.nav-dot) { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .mobile-nav a.active { color: var(--accent); }
   .mobile-nav a.active svg { stroke-width: 2.1; }
   .mobile-dot {
@@ -2707,7 +2709,7 @@ html[data-ui="studio"] .login-screen {
   .mc-file-actions { margin-left: 44px; flex: 1 1 100%; justify-content: space-between; }
   .mc-chip, .mc-file-actions .icon-button { min-height: 40px; }
   .mc-room-tools .button, .mc-room-tools .text-button { min-height: 40px; }
-  .mc-startbar { flex-direction: column; align-items: stretch; gap: 8px; bottom: calc(60px + env(safe-area-inset-bottom)); padding: 10px 0 12px; box-shadow: 0 -8px 16px -12px rgba(0, 0, 0, .35); }
+  .mc-startbar { flex-direction: column; align-items: stretch; gap: 8px; bottom: calc(var(--mobile-nav-h) + env(safe-area-inset-bottom)); padding: 10px 0 12px; box-shadow: 0 -8px 16px -12px rgba(0, 0, 0, .35); }
   #mc-start { width: 100%; justify-content: center; min-height: 52px; font-size: 16px; }
   .mc-startinfo { font-size: 12.5px; text-align: center; }
   .mc-draft .inline-actions { width: 100%; }
@@ -2721,3 +2723,10 @@ html[data-ui="studio"] .mc-startbar { background: var(--paper); }
 html[data-ui="studio"] .mc-check.ok { color: #5bd198; }
 html[data-ui="studio"] .mc-state.ok { color: #5bd198; }
 html[data-ui="studio"] .mc-state.warn, html[data-ui="studio"] .mc-check.busy { color: #f0b95a; }
+
+/* Six tabs on the narrowest phones (iPhone SE and similar): tighter labels so nothing clips. */
+@media (max-width: 380px) {
+  .mobile-nav { padding-left: 2px; padding-right: 2px; }
+  .mobile-nav a { font-size: 10px; letter-spacing: -.1px; padding: 5px 0; }
+  .mobile-nav a svg { width: 18px; height: 18px; }
+}
