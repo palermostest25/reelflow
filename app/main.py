@@ -480,7 +480,7 @@ def clips(offset: int=0, limit: int=100, view: Literal['all','unposted','posted'
         else:
             params = ()
         rows = [dict(r) for r in db.execute("""SELECT c.id,c.name,c.created_at,c.duration,c.width,c.height,c.status,c.error,c.notes,c.caption,c.caption_source,c.category,c.disabled,
-            c.cover_manual_ms,c.cover_auto_ms,c.cover_color_ms,c.song,c.audio_state,c.batch,c.edit_of,b.name AS batch_name,b.mode AS batch_mode,
+            c.cover_manual_ms,c.cover_auto_ms,c.cover_color_ms,c.song,c.audio_state,c.batch,c.edit_of,c.turn,b.name AS batch_name,b.mode AS batch_mode,
             c.kind AS own_kind,COALESCE(b.kind,'performance') AS set_kind,"""+KIND_SQL+""" AS kind,c.post_on,c.post_at,c.not_before,c.not_after,
             (c.media_version=? AND c.status!='error') AS rebuilding FROM clips c LEFT JOIN intake_batches b ON b.id=c.batch
             WHERE """+where+""" ORDER BY c.created_at DESC,c.id LIMIT ? OFFSET ?""",(media.REBUILD_REQUESTED,*params,limit,offset))]
@@ -629,6 +629,26 @@ def batch_edit(batch_id: str, body: BatchEdit):
 def caption_selection():
     with connect() as db:
         return [dict(r) for r in db.execute("SELECT id,name FROM clips WHERE status IN ('ready','captioning','needs_caption') AND media_version!=? ORDER BY created_at DESC,id",(media.REBUILD_REQUESTED,))]
+
+class ClipTurn(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    turn: Literal[0, 90, 180, 270]
+
+@app.post('/api/clips/{clip_id}/turn')
+def clip_turn(clip_id: str, body: ClipTurn):
+    """Stand up footage filmed on its side: the clip is prepared again from the original, turned."""
+    with connect(True) as db:
+        clip = db.execute('SELECT * FROM clips WHERE id=?',(clip_id,)).fetchone()
+        if not clip:
+            raise HTTPException(404,'Clip not found.')
+        if db.execute("SELECT 1 FROM jobs WHERE clip_id=? AND status IN ('processing','publishing')",(clip_id,)).fetchone():
+            raise HTTPException(409,'This clip is being published. Wait for it to finish, then turn it.')
+        if not Path(clip['source']).is_file():
+            raise HTTPException(409,'The original footage is missing, so the clip cannot be prepared again.')
+        db.execute("""UPDATE clips SET turn=?,media_version=?,status=CASE WHEN status='error' THEN 'processing' ELSE status END,error=''
+            WHERE id=?""",(body.turn,media.REBUILD_REQUESTED,clip_id))
+        event(f'{clip["name"]}: turned {body.turn}°; preparing it again.' if body.turn else f'{clip["name"]}: back to how it was filmed; preparing it again.',db=db)
+    return {'ok':True,'turn':body.turn}
 
 @app.post('/api/clips/rebuild')
 def rebuild_clips():
@@ -1189,6 +1209,7 @@ class MulticamFilePatch(BaseModel):
     model_config = ConfigDict(extra='forbid')
     group: str | None = Field(default=None,pattern=r'^([A-H]|new)$')
     label: str | None = Field(default=None,max_length=60)
+    turn: Literal[0, 90, 180, 270] | None = None
 
 @app.get('/api/multicam/jobs/{job_id}/inputs')
 def multicam_inputs(job_id: str):
@@ -1211,7 +1232,7 @@ def multicam_patch(job_id: str, body: MulticamDraft):
 @app.patch('/api/multicam/jobs/{job_id}/files/{fid}')
 def multicam_file(job_id: str, fid: str, body: MulticamFilePatch):
     from . import multicam
-    multicam_call(multicam.set_file, job_id, fid, body.group, body.label)
+    multicam_call(multicam.set_file, job_id, fid, body.group, body.label, body.turn)
     return multicam_call(multicam.draft_state, job_id)
 
 @app.delete('/api/multicam/jobs/{job_id}/inputs/{name}')

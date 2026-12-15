@@ -94,6 +94,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import dataclasses
 from dataclasses import dataclass
 import itertools
 import hashlib
@@ -260,6 +261,45 @@ def fit_sync(matches, allow_drift):
     return float(offset), float(rate), int(mask.sum())
 
 
+def fit_parts(matches, allow_drift, bounds):
+    """Line a camera up part by part when the mix was recorded in parts.
+
+    A camera that keeps rolling through a recorder break sees one continuous night, but the joined
+    mix holds the break as a measured (or, with nothing to measure it, a missing) silence. If that
+    estimate is off, the camera's line-up jumps at the break: before it one offset fits, after it
+    another. That is not repeated music, so each part gets its own fit, and the pieces are only
+    trusted when they tell one continuous story (each part ends in the camera before the next
+    begins). bounds: [(end_of_part, start_of_next_part)] in mix seconds.
+    Returns [{offset, rate, count, x_from, x_to}] in camera audio seconds, or [] when no part fits."""
+    good = [m for m in matches if m[2] >= MIN_CORRELATION]
+    segments, lo = [], -math.inf
+    for a, b in bounds:
+        segments.append((lo, a))
+        lo = b
+    segments.append((lo, math.inf))
+    pieces = []
+    for lo, hi in segments:
+        group = [m for m in good if lo - SYNC_TOLERANCE <= m[1] <= hi + SYNC_TOLERANCE]
+        if len(group) < 2:
+            continue
+        try:
+            offset, rate, count = fit_sync(group, allow_drift)
+        except RuntimeError:
+            continue
+        inliers = [m[0] for m in group if abs(m[1] - offset - rate*m[0]) <= SYNC_TOLERANCE]
+        pieces.append({"offset": offset, "rate": rate, "count": count, "lo": lo, "hi": hi,
+                       "first": min(inliers), "last": max(inliers),
+                       # where this part of the mix begins and ends in the camera's own time
+                       "x_from": (lo - offset)/rate if math.isfinite(lo) else -math.inf,
+                       "x_to": (hi - offset)/rate if math.isfinite(hi) else math.inf})
+    for p, q in zip(pieces, pieces[1:]):
+        if q["first"] <= p["last"] or q["x_from"] < p["x_to"] - 2.0:
+            return []  # out of order or overlapping: not one recording running through a break
+    for p, q in zip(pieces, pieces[1:]):
+        p["x_to"] = min(p["x_to"], q["x_from"])
+    return [{k: p[k] for k in ("offset", "rate", "count", "x_from", "x_to")} for p in pieces]
+
+
 @dataclass
 class Camera:
     path: Path
@@ -279,6 +319,10 @@ class Camera:
     framing: dict | None = None
     width: int = 0    # displayed (rotation-corrected) size
     height: int = 0
+    turn: int = 0     # extra clockwise turn for footage filmed on its side
+    src_from: float = 0.0        # the part of the file this camera covers (seconds of video):
+    src_to: float = math.inf     # a camera rolling through a recorder break is split at it
+    pieces: list | None = None
 
 
 def read_camera(path, angle):
@@ -410,7 +454,11 @@ def load_project(path):
                 raise ValueError("The same camera recording cannot be selected more than once")
             paths.add(source)
             names.add(source.name)
-            clean_clips.append({"path": str(source), "framing": validate_framing(clip.get("framing", {"mode": "fit"}))})
+            turn = clip.get("turn", 0)
+            if turn not in (0, 90, 180, 270):
+                raise ValueError("A clip's turn must be 0, 90, 180 or 270 degrees")
+            clean_clips.append({"path": str(source), "framing": validate_framing(clip.get("framing", {"mode": "fit"})),
+                                "turn": turn})
         definitions.append({"id": ident, "label": str(camera.get("label") or ident)[:100], "clips": clean_clips})
     raw_overrides = project.get("shot_overrides", [])
     if not isinstance(raw_overrides, list):
@@ -445,7 +493,7 @@ def load_project(path):
     return definitions, overrides
 
 
-def synchronise(camera, reference, work, offsets, drifts, allow_drift, sample_cache=None):
+def synchronise(camera, reference, work, offsets, drifts, allow_drift, sample_cache=None, bounds=()):
     name = camera.path.name
     key = str(camera.path) if str(camera.path) in offsets or str(camera.path) in drifts else name
     if key in offsets:
@@ -490,19 +538,50 @@ def synchronise(camera, reference, work, offsets, drifts, allow_drift, sample_ca
             return matches
 
         matches = find_matches(length)
+        failure = None
         try:
             audio_offset, camera.rate, count = fit_sync(matches, allow_drift)
-        except RuntimeError:
-            if length <= 2*SR:
-                raise
+        except RuntimeError as exc:
+            failure = exc
+        if failure is not None and length > 2*SR:
             # A small clock-rate difference can decorrelate a long waveform
             # window. Shorter anchors tolerate this while consensus across seven
             # distant points still checks the identity and timing of the match.
             print("  Retrying with 2-second anchors to tolerate clock drift …", flush=True)
             matches = find_matches(2*SR, anchors=max(17, spread))
-            audio_offset, camera.rate, count = fit_sync(matches, allow_drift)
-        # Camera source time is measured from its first video frame, not audio.
-        camera.offset = audio_offset + camera.rate * (camera.video_start-camera.audio_start)
+            try:
+                audio_offset, camera.rate, count = fit_sync(matches, allow_drift)
+                failure = None
+            except RuntimeError as exc:
+                failure = exc
+        shift = camera.video_start - camera.audio_start  # source time is measured from the first video frame
+        heard = len(samples) / SR
+        spans = bounds and (failure is not None or any(
+            audio_offset < a and b < audio_offset + camera.rate*heard for a, b in bounds))
+        if spans:
+            # The recording runs across a break between audio parts (or could not be placed as a whole):
+            # look closer, one part at a time.
+            print("  Checking each audio part on its own (this camera may run through a recorder break) …", flush=True)
+            dense = find_matches(min(length, 6*SR), anchors=min(72, max(spread*3, 12*(len(bounds)+1))))
+            pieces = fit_parts(dense, allow_drift, bounds)
+            def apart(p):
+                # Does this part's line-up disagree with the whole-file one where the part sits in the clip?
+                x = (max(0.0, p["x_from"]) + min(heard, p["x_to"])) / 2
+                return abs(p["offset"] + p["rate"]*x - audio_offset - camera.rate*x) > SYNC_TOLERANCE
+            differ = failure is not None or any(apart(p) for p in pieces)
+            if pieces and differ:
+                camera.pieces = [{"offset": p["offset"] + p["rate"]*shift, "rate": p["rate"],
+                                  "from": max(0.0, p["x_from"] - shift), "to": p["x_to"] - shift} for p in pieces]
+                camera.offset, camera.rate = camera.pieces[0]["offset"], camera.pieces[0]["rate"]
+                camera.matched_anchors = sum(p["count"] for p in pieces)
+                camera.sync_method = "automatic (by part)"
+                for p in camera.pieces:
+                    print(f"  part piece {p['from']:.1f}s–{p['to']:.1f}s of the clip: offset {p['offset']:+.3f}s", flush=True)
+                print(f"  {camera.matched_anchors}/{len(dense)} consistent anchors across {len(pieces)} part(s)")
+                return
+        if failure is not None:
+            raise failure
+        camera.offset = audio_offset + camera.rate * shift
         camera.matched_anchors = count
         print(f"  {count}/{len(matches)} consistent anchors")
     ppm = (camera.rate - 1) * 1e6
@@ -528,6 +607,16 @@ def time_range(text):
         return a, b
     except (ValueError, argparse.ArgumentTypeError):
         raise argparse.ArgumentTypeError("Use START,END, e.g. 60,90 or 00:01:00,00:01:30")
+
+
+def time_range_or_point(text):
+    try:
+        a, b = (float(v) for v in text.split(","))
+        if not (math.isfinite(a) and math.isfinite(b)) or b < a or a < 0:
+            raise ValueError()
+        return a, b
+    except ValueError:
+        raise argparse.ArgumentTypeError("Use END,START in seconds, e.g. 3600,3780")
 
 
 def assignments(items):
@@ -824,11 +913,24 @@ def framing_filter(framing, mode="horizontal", focus=None):
             f"scale={width}:{height}:flags=bicubic,setsar=1")
 
 
+TURN_FILTERS = {90: "transpose=1,", 180: "hflip,vflip,", 270: "transpose=2,"}
+
+
+def turn_point(point, turn):
+    """A point (0-1 across, 0-1 down) in the picture as filmed, after turning it clockwise."""
+    if not point or not turn:
+        return point
+    x, y = point
+    return {90: (1-y, x), 180: (1-x, 1-y), 270: (y, 1-x)}[turn]
+
+
 def camera_filter(camera, args, size=None):
     size = size or args.size
+    # Footage filmed on its side is stood up first, so framing works on the picture people see.
+    turn = TURN_FILTERS.get(getattr(camera, "turn", 0), "")
     if camera.framing is not None:
-        return framing_filter(camera.framing, size, getattr(camera, "focus", None))
-    return crop_filter(camera.angle, args.b_center, size, args.a_center)
+        return turn + framing_filter(camera.framing, size, getattr(camera, "focus", None))
+    return turn + crop_filter(camera.angle, args.b_center, size, args.a_center)
 
 
 def camera_shares(shots, cameras):
@@ -1268,6 +1370,8 @@ def build_parser():
     parser.add_argument("--no-auto-sections", action="store_true")
     parser.add_argument("--no-drift", action="store_true")
     parser.add_argument("--offset", action="append", default=[])
+    parser.add_argument("--part-break", dest="part_bounds", type=time_range_or_point, action="append", default=[],
+                        help="END,START of a break between audio parts in the joined mix (END may equal START)")
     parser.add_argument("--drift-ppm", action="append", default=[])
     parser.add_argument("--plan-only", action="store_true")
     parser.add_argument("--overwrite", action="store_true")
@@ -1522,6 +1626,9 @@ def main(argv=None):
                 camera = read_camera(Path(clip["path"]), definition["id"])
                 camera.label = definition["label"]
                 camera.framing = clip["framing"]
+                camera.turn = clip.get("turn", 0)
+                if camera.turn in (90, 270):
+                    camera.width, camera.height = camera.height, camera.width
                 cameras.append(camera)
     else:
         cameras = [read_camera(p, "A") for p in a_inputs] + [read_camera(p, "B") for p in b_inputs]
@@ -1545,23 +1652,33 @@ def main(argv=None):
         kept, kept_previews = [], []
         for c, preview in zip(cameras, previews):
             try:
-                synchronise(c, reference, work, offsets, drifts, not args.no_drift)
+                synchronise(c, reference, work, offsets, drifts, not args.no_drift, bounds=args.part_bounds)
             except RuntimeError as exc:
                 if len(cameras) == 1:
                     raise
                 reason = str(exc).strip().splitlines()[0] if str(exc).strip() else "could not be synced"
                 print(f"SKIPPED: {c.path.name}: {reason}", flush=True)
                 continue
-            c.first = max(0, min(total, math.ceil(c.offset * args.fps - 1e-7)))
-            end = c.offset + c.rate*c.duration
-            c.last = max(0, min(total, math.floor(end * args.fps + 1e-7)))
-            if end >= duration-1e-7:
-                c.last = total
-            if c.last <= c.first:
+            pieces = [c] if not c.pieces else [
+                dataclasses.replace(c, offset=p["offset"], rate=p["rate"], src_from=p["from"], src_to=p["to"], pieces=None)
+                for p in c.pieces]
+            placed = 0
+            for piece in pieces:
+                start = piece.offset + piece.rate*max(0.0, piece.src_from)
+                end = piece.offset + piece.rate*min(piece.duration, piece.src_to)
+                piece.first = max(0, min(total, math.ceil(start * args.fps - 1e-7)))
+                piece.last = max(0, min(total, math.floor(end * args.fps + 1e-7)))
+                if end >= duration-1e-7:
+                    piece.last = total
+                if kept and kept[-1].path == piece.path:
+                    piece.first = max(piece.first, kept[-1].last)  # pieces of one file never overlap
+                if piece.last <= piece.first:
+                    continue
+                kept.append(piece)
+                kept_previews.append(preview)
+                placed += 1
+            if not placed:
                 print(f"SKIPPED: {c.path.name}: recorded outside the mix (no overlap with the audio)", flush=True)
-                continue
-            kept.append(c)
-            kept_previews.append(preview)
         if not kept:
             raise RuntimeError("No camera clip could be synced to the mix. Check that the cameras recorded sound "
                                "and that the mix is from the same set.")
@@ -1592,7 +1709,7 @@ def main(argv=None):
             with ThreadPoolExecutor(max_workers=3) as pool:
                 results = list(pool.map(lambda c: vision.analyse(c.path, cache_dir), cameras))
             for i, (c, result) in enumerate(zip(cameras, results)):
-                c.focus = result.get("focus")
+                c.focus = turn_point(result.get("focus"), c.turn)
                 scored[i] = timeline_scores(c, result, total, args.fps)
                 print(f"  {c.path.name}: auto framing centre {c.focus}", flush=True)
         scores = planner.build_scores(cameras, total, args.fps, scored)

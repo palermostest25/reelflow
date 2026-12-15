@@ -142,9 +142,14 @@ def init():
                             ("post_on","TEXT NOT NULL DEFAULT ''"),("post_at","TEXT NOT NULL DEFAULT ''"),
                             ("not_before","TEXT NOT NULL DEFAULT ''"),("not_after","TEXT NOT NULL DEFAULT ''"),
                             # A multicam redo swaps a clip's file but keeps the clip: the new file's digest.
-                            ("source_key","TEXT NOT NULL DEFAULT ''")):
+                            ("source_key","TEXT NOT NULL DEFAULT ''"),
+                            # Extra clockwise turn for footage filmed on its side; NULL until checked.
+                            ("turn","INTEGER")):
             if column not in clip_columns:
                 db.execute(f'ALTER TABLE clips ADD COLUMN {column} {kind}')
+        if 'turn' not in clip_columns:
+            # Footage already in the library was prepared before the check existed: leave it as it is.
+            db.execute('UPDATE clips SET turn=0')
         if 'batch' not in clip_columns:
             from .media import assign_legacy_batches
             assign_legacy_batches(db)

@@ -38,7 +38,7 @@ DEFAULTS = {
     'posting_start_hour': 8, 'posting_end_hour': 22, 'learn_timing': True,
     'conserve_every_days': 2, 'conserve_main_per_day': 1, 'conserve_trials_per_day': 1,
     'drought_until': '', 'conserve': True, 'ntfy_url': 'https://ntfy.sh',
-    'ntfy_topic': '', 'ai_model': AI_MODEL, 'ai_vision': True,
+    'ntfy_topic': '', 'ai_model': AI_MODEL, 'ai_vision': True, 'auto_rotate': True,
     # Tried in order when the main model fails or runs out (one model ID per line). The backup
     # connection is a second endpoint (for example OpenRouter) with its own models.
     'ai_fallback_models': '', 'ai_backup_models': '', 'ai_retry_hours': 3,

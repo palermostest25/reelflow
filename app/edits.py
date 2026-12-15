@@ -356,8 +356,8 @@ def run(edit_id, clip, spec, replace):
         with connect(True) as db:
             if not db.execute('SELECT 1 FROM clips WHERE id=?', (clip_id,)).fetchone():
                 # The original's caption carries over, so the edit is ready once prepared.
-                db.execute("""INSERT INTO clips(id,name,source,created_at,notes,batch,song,edit_of,status,caption,category,caption_source)
-                    VALUES(?,?,?,?,?,?,?,?,'processing',?,?,?)""",
+                db.execute("""INSERT INTO clips(id,name,source,created_at,notes,batch,song,edit_of,status,caption,category,caption_source,turn)
+                    VALUES(?,?,?,?,?,?,?,?,'processing',?,?,?,0)""",
                     (clip_id, f'{stem} · edit.mp4', str(final), time.time(), clip['notes'], clip['batch'], clip['song'], clip['id'],
                      clip['caption'], clip['category'], 'Copied from original' if clip['caption'] else ''))
                 # Same audio as the original, so the planner keeps them apart.

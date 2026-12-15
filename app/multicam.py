@@ -49,13 +49,13 @@ CLIP_COUNTS = (-1, 0, 6, 12, 20, 30)   # -1 = no clips, 0 = as many as the music
 SHAPES = {'auto': None, '9:16': '9:16', '16:9': '16:9', '1:1': '1:1', '4:5': '4:5'}
 KEEP_SOURCES = 30*86400  # Camera files stay this long after the last render, so an edit can be redone.
 # What each deliverable depends on: change only clip settings and the full edit is left alone, and the other way round.
-FULL_KEYS = ('audio', 'cameras', 'main', 'pace', 'quality', 'trim_talk', 'remove_ranges', 'notes', 'seed', 'offsets')
-CLIP_KEYS = ('audio', 'cameras', 'main', 'pace', 'looks', 'clips', 'shape', 'favourites', 'notes', 'seed', 'offsets',
+FULL_KEYS = ('audio', 'cameras', 'main', 'pace', 'quality', 'trim_talk', 'remove_ranges', 'notes', 'seed', 'offsets', 'turns')
+CLIP_KEYS = ('audio', 'cameras', 'main', 'pace', 'looks', 'clips', 'shape', 'favourites', 'notes', 'seed', 'offsets', 'turns',
              'trim_talk', 'remove_ranges')
 ACTIVE = ('queued', 'running', 'cancelling')
 FINISHED = ('done', 'failed', 'cancelled', 'interrupted')
 REDO_FIELDS = ('clips', 'full', 'youtube', 'queue', 'mode', 'pace', 'looks', 'quality', 'notes', 'trim_talk',
-               'remove_ranges', 'shape', 'favourites', 'offsets', 'main')
+               'remove_ranges', 'shape', 'favourites', 'offsets', 'turns', 'main')
 STALE = 25               # Seconds without new bytes before an upload shows as paused.
 CLIENT = re.compile(r'[A-Za-z0-9-]{8,48}')
 _lock = threading.Lock()
@@ -120,11 +120,49 @@ def get(job_id):
     return row
 
 
+REASONS = (
+    ('equally well', 'The music in it matches two different moments of the set equally well (a repeated track or loop), '
+                     'so ReelFlow would be guessing.'),
+    ('disagree', 'Its sound matches the set in places, but not consistently: it may have been filmed somewhere the '
+                 'mix could not be heard clearly, or across a recorder break that could not be measured.'),
+    ('Too few reliable', 'Too little of its sound matches the set. It may have been filmed far from the speakers, '
+                         'with the microphone covered, or at another set.'),
+    ('no audio', 'It has no sound, so there is nothing to line it up with.'),
+    ('too short', 'It is too short to line up automatically.'),
+    ('clock drift', 'Its clock runs at a different speed from the recorder by more than ReelFlow can correct.'),
+    ('outside the mix', 'It was filmed before or after the recording of the set, so none of it overlaps the mix.'),
+)
+
+
+def plain_reason(reason):
+    """Why a camera clip was left out, in words for people rather than the engine's command-line hints."""
+    for needle, text in REASONS:
+        if needle in reason:
+            return text
+    return re.sub(r'\s*(Check sync and )?(provide|supply|use) --\S+.*$', '', reason).strip() or 'It could not be lined up.'
+
+
+def missed_clips(result, config):
+    """Clips left out of a render, with their camera and a plain reason (older results only kept the log line)."""
+    cameras = {}
+    for i, cam in enumerate(config.get('cameras') or []):
+        for clip in cam.get('clips') or []:
+            cameras[Path(clip.get('upload') or clip.get('source') or '').name] = cam.get('label') or 'Camera '+chr(65+i)
+    out = []
+    for item in result.get('missed') or [{'name': line.partition(': ')[0], 'reason': line.partition(': ')[2]}
+                                         for line in result.get('skipped') or []]:
+        out.append({**item, 'camera': item.get('camera') or cameras.get(item['name'], ''),
+                    'reason': plain_reason(item.get('reason') or ''), 'detail': item.get('reason') or ''})
+    return out
+
+
 def public(row):
     job = dict(row)
     job['config'] = json.loads(job['config'] or '{}')
     job['result'] = json.loads(job['result'] or '{}')
     job['log'] = (job['log'] or '').splitlines()[-12:]
+    if job['result'].get('missed') or job['result'].get('skipped'):
+        job['result']['missed'] = missed_clips(job['result'], job['config'])
     if job['status'] in FINISHED:
         job['sources'] = not missing_sources(job['id'], job['config']) if job['config'].get('audio') else False
     if job['status'] == 'draft':
@@ -338,6 +376,7 @@ def entries(job_id):
                     'kind': kind, 'label': meta.get('label') or '', 'device': meta.get('device') or '',
                     'client': meta.get('client') or '', 'created': meta.get('created', 0),
                     'group': meta.get('group', '') if kind == 'video' else '', 'manual': bool(meta.get('manual')),
+                    'turn': meta.get('turn') or 0, 'turn_manual': bool(meta.get('turn_manual')),
                     'probe': meta.get('probe') if complete else None})
     for path in folder.iterdir():
         if (path.is_file() and not path.is_symlink() and not path.name.startswith('.') and path.name not in records
@@ -347,7 +386,7 @@ def entries(job_id):
             out.append({'fid': '', 'name': path.name, 'original': path.name, 'size': size, 'expected': size,
                         'received': size, 'complete': True, 'active': False, 'kind': kind, 'label': '',
                         'device': '', 'client': '', 'created': path.stat().st_mtime, 'group': '', 'manual': False,
-                        'probe': None})
+                        'turn': 0, 'turn_manual': False, 'probe': None})
     out.sort(key=lambda f: (f['created'], f['name']))
     # Plain files have no stored camera: give each its own, after the registered ones.
     taken = {f['group'] for f in out if f['group']}
@@ -406,7 +445,11 @@ def draft_state(job_id):
                 'cameras': [], 'audio': [], 'main': '', 'ready': False, 'problems': [], 'warnings': [], 'now': time.time()}
     config = json.loads(row['config'] or '{}')
     files = entries(job_id)
-    labels = config.get('labels') or {}
+    # A reopened edit keeps last time's camera names and main camera until they are changed here.
+    labels = {**{chr(65+i): cam.get('label') for i, cam in enumerate(config.get('cameras') or []) if cam.get('label')},
+              **(config.get('labels') or {})}
+    if type(config.get('main')) is int:
+        config['main'] = chr(65+config['main'])
     problems, warnings = [], []
     parts = audio_parts(files, config)
     used = [f for f, skip in parts if not skip]
@@ -451,7 +494,8 @@ def draft_state(job_id):
             problems.append(f'{f["original"]} {f["probe"]["error"]} Remove it.')
         elif f['kind'] == 'video' and f['probe'] and not f['probe'].get('sound'):
             problems.append(f'{f["original"]} has no sound, so it cannot be lined up with the mix. Remove it.')
-    return {'id': job_id, 'name': row['name'], 'status': 'draft', 'started': False, 'files': files,
+    earlier = earlier_files(config, files) if config.get('audio') else []
+    return {'id': job_id, 'name': row['name'], 'status': 'draft', 'started': False, 'files': files, 'earlier': earlier,
             'inputs': [f for f in files if f['complete']], 'cameras': cameras, 'audio': audio, 'main': main,
             'length': round(sum((f['probe'] or {}).get('duration', 0) for f in used), 1),
             'ready': not problems, 'problems': problems, 'warnings': warnings, 'now': time.time()}
@@ -507,12 +551,61 @@ def register_file(job_id, name, size, client='', device=''):
         stored = f'{fid}-{clean}'
         meta = {'fid': fid, 'stored': stored, 'original': clean, 'size': size, 'kind': kind,
                 'client': client, 'device': device, 'created': time.time()}
-        if kind == 'video':
+        earlier = earlier_slot(json.loads(row['config'] or '{}'), clean)
+        if kind == 'video' and earlier:
+            # The same file as last time (a reopened edit): back into its old camera, turned the same way.
+            meta['group'], meta['manual'] = earlier, True
+            turns = {plain_name(k): v for k, v in (json.loads(row['config'] or '{}').get('turns') or {}).items()}
+            if turns.get(clean):
+                meta['turn'], meta['turn_manual'] = turns[clean], True
+        elif kind == 'video':
             # Until the file arrives, guess from who sent it and its name; the probe confirms or corrects it.
             meta['group'] = choose_group(meta, [{**f, 'probe': None} for f in current])
         write_meta(meta_file(folder, stored), meta)
     update(job_id)
     return next(f for f in entries(job_id) if f['fid'] == fid)
+
+
+def found_turn(job_id, name):
+    """The turn the room settled on for an uploaded clip: set by hand, else found on arrival."""
+    try:
+        meta = read_meta(meta_file(job_dir(job_id)/'inputs', name)) or {}
+    except (OSError, ValueError):
+        return 0
+    return meta.get('turn') or 0
+
+
+UPLOAD_PREFIX = re.compile(r'^[0-9a-f]{8}-')
+
+
+def plain_name(name):
+    """A file's own name, without the short id added when it was uploaded."""
+    return UPLOAD_PREFIX.sub('', Path(str(name)).name)
+
+
+def earlier_slot(config, original):
+    """For a reopened edit: the camera (A-H) a file with this name sat in last time, if any."""
+    for index, cam in enumerate(config.get('cameras') or []):
+        for clip in cam.get('clips') or []:
+            if plain_name(clip.get('upload') or clip.get('source') or '') == original:
+                return chr(65+index)
+    return ''
+
+
+def earlier_files(config, files):
+    """Files from the last render of a reopened edit that are not back yet, in camera order."""
+    present = {f['original'] for f in files}
+    out = []
+    for i, ref in enumerate(config.get('audio') or []):
+        name = plain_name(ref.get('upload') or ref.get('source') or '')
+        if name and name not in present:
+            out.append({'kind': 'audio', 'name': name, 'part': i+1})
+    for i, cam in enumerate(config.get('cameras') or []):
+        for clip in cam.get('clips') or []:
+            name = plain_name(clip.get('upload') or clip.get('source') or '')
+            if name and name not in present:
+                out.append({'kind': 'video', 'name': name, 'camera': chr(65+i), 'label': cam.get('label') or 'Camera '+chr(65+i)})
+    return out
 
 
 def finished(job_id, stored):
@@ -523,11 +616,20 @@ def finished(job_id, stored):
     if not meta:
         return
     probe = inspect(folder/stored, meta.get('kind') or 'video')
+    if meta.get('kind') == 'video' and not probe.get('error') and settings().get('auto_rotate', True):
+        # Filmed on its side with no rotation flag (a phone locked in portrait, a camera on its side)?
+        from . import orientation
+        try:
+            probe['turn'], probe['turn_how'] = orientation.detect(folder/stored, probe.get('duration') or 0)
+        except Exception:
+            probe['turn'], probe['turn_how'] = 0, ''
     with _meta_lock:
         meta = read_meta(path)
         if not meta:
             return
         meta['probe'] = probe
+        if probe.get('turn') and not meta.get('turn_manual'):
+            meta['turn'] = probe['turn']
         if meta.get('kind') == 'video' and not meta.get('manual') and not probe.get('error'):
             others = [m for fid, (_, m) in metas(job_id).items() if fid != meta['fid']]
             members = [m for m in others if m.get('group') == meta.get('group') and m.get('kind') == 'video']
@@ -537,8 +639,16 @@ def finished(job_id, stored):
     update(job_id)
 
 
-def set_file(job_id, fid, group=None, label=None):
-    """Move a clip to another camera ('new' for a camera of its own) or rename a legacy per-file label."""
+def set_file(job_id, fid, group=None, label=None, turn=None):
+    """Move a clip to another camera ('new' for a camera of its own), rename a legacy per-file label,
+    or turn a clip filmed on its side (degrees clockwise)."""
+    if turn is not None:
+        if turn not in (0, 90, 180, 270):
+            raise ValueError('Turn a clip by 0, 90, 180 or 270 degrees.')
+        target = next((f for f in entries(job_id) if f['fid'] == fid), None)
+        if not target or target['kind'] != 'video':
+            raise LookupError('That clip was removed from the shared edit.')
+        edit_meta(job_id, fid, turn=turn, turn_manual=True)
     if group is not None:
         files = entries(job_id)
         if group == 'new':
@@ -775,6 +885,11 @@ def validate(job_id, raw):
             favourites.append(round(float(value), 2))
     offsets = {}
     names = {clip['upload'] if 'upload' in clip else clip['source'] for cam in clean for clip in cam['clips']}
+    # A reopened edit gets its files again under new upload ids: carry hand settings over by the file's own name.
+    same = {plain_name(n): n for n in names}
+    def renamed(values):
+        return {(k if k in names else same.get(plain_name(k), k)): v for k, v in values.items()} if isinstance(values, dict) else {}
+    raw = {**raw, 'offsets': renamed(raw.get('offsets')), 'turns': renamed(raw.get('turns'))}
     for name, value in (raw.get('offsets') or {}).items() if isinstance(raw.get('offsets'), dict) else ():
         if name not in names:
             continue  # a clip that is no longer in the edit
@@ -783,11 +898,21 @@ def validate(job_id, raw):
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not -3600 <= value < 48*3600:
             raise ValueError('Line a clip up with a time inside the set, such as 12:30.')
         offsets[name] = round(float(value), 3)
+    turns = {}
+    given = raw.get('turns') if isinstance(raw.get('turns'), dict) else {}
+    for name in sorted(names):
+        value = given.get(name)
+        if value is None:
+            value = found_turn(job_id, name)
+        if value not in (0, 90, 180, 270):
+            raise ValueError('Turn a clip by 0, 90, 180 or 270 degrees.')
+        if value:
+            turns[name] = value
     seed = raw.get('seed')
     options = {
         'audio': audio, 'cameras': clean, 'main': main, 'clips': count, 'full': full,
         'shape': raw.get('shape') if raw.get('shape') in SHAPES else 'auto',
-        'favourites': sorted(favourites), 'offsets': offsets,
+        'favourites': sorted(favourites), 'offsets': offsets, 'turns': turns,
         'youtube': bool(raw.get('youtube', True)) and full, 'queue': queue,
         'mode': raw.get('mode') if raw.get('mode') in ('mix', 'next') else 'mix',
         'pace': raw.get('pace') if raw.get('pace') in PACE else 'balanced',
@@ -960,11 +1085,14 @@ def clip_shape(options, cameras):
     if SHAPES.get(options.get('shape')):
         return SHAPES[options['shape']]
     order = [cameras[options['main']]] + [cam for i, cam in enumerate(cameras) if i != options['main']]
+    turns = {Path(k).name: v for k, v in (options.get('turns') or {}).items()}
     for cam in order:
         for path in cam['paths']:
             probe = inspect(Path(path), 'video')
             if probe.get('width') and probe.get('height'):
                 ratio = probe['width'] / probe['height']
+                if turns.get(Path(path).name) in (90, 270):
+                    ratio = 1 / ratio  # filmed on its side: the shape people see is the other way round
                 return '16:9' if ratio > 1.2 else '9:16' if ratio < 0.85 else '1:1'
     return '9:16'
 
@@ -974,11 +1102,13 @@ def signature(options, keys):
 
 
 def command(job_id, options, cameras, guide, workdir, name, breaks=(), *, full=None, clips=None, shape='9:16',
-            at=lambda t: t):
+            at=lambda t: t, bounds=()):
     full = options['full'] if full is None else full
     clips = (options['clips'] >= 0 or bool(options.get('favourites'))) if clips is None else clips
+    turns = {Path(k).name: v for k, v in (options.get('turns') or {}).items()}
     project = {'cameras': [{'id': cam['id'], 'label': cam['label'],
-                            'clips': [{'path': path, 'framing': {'mode': 'fit'}} for path in cam['paths']]}
+                            'clips': [{'path': path, 'framing': {'mode': 'fit'}, 'turn': turns.get(Path(path).name, 0)}
+                                      for path in cam['paths']]}
                            for cam in cameras],
                'shot_overrides': guide.get('force_cameras', [])}
     (workdir/'project.json').write_text(json.dumps(project), encoding='utf-8')
@@ -1006,6 +1136,8 @@ def command(job_id, options, cameras, guide, workdir, name, breaks=(), *, full=N
         path = paths.get(Path(name_).name)
         if path:
             args += ['--offset', f'{path}={at(heard) if heard >= 0 else heard:.3f}']
+    for a, b in bounds:
+        args += ['--part-break', f'{a:.3f},{b:.3f}']
     if options.get('trim_talk'):
         args += ['--auto-trim-talk']
     for a, b in list(options.get('remove_ranges', [])) + list(breaks):
@@ -1217,8 +1349,10 @@ def run(job_id):
         name = output_name(row['name'])
         shutil.rmtree(workdir/'out', ignore_errors=True)
         shape = clip_shape(options, cameras) if redo_clips else previous.get('shape', '9:16')
+        bounds = [(round(p['start'] + p['duration'], 3), q['start'])
+                  for p, q in zip(report['parts'], report['parts'][1:])] if report else []
         args = command(job_id, options, cameras, guide, workdir, name, breaks,
-                       full=redo_full, clips=redo_clips, shape=shape, at=at)
+                       full=redo_full, clips=redo_clips, shape=shape, at=at, bounds=bounds)
         proc = launch(args)
         cancelled = follow(proc, job_id, progress)
         progress.save()
@@ -1406,7 +1540,7 @@ def deliver(job_id, name, options, out, base, guide, previous=None, full_done=Tr
             key = media.digest(target)
             if row:
                 with connect(True) as db:
-                    db.execute("""UPDATE clips SET source=?,name=?,source_key=?,media_version=?,audio_state=0,audio_fp=NULL,
+                    db.execute("""UPDATE clips SET source=?,name=?,source_key=?,media_version=?,audio_state=0,audio_fp=NULL,turn=0,
                         status=CASE WHEN status IN ('error','processing') THEN 'processing' ELSE status END,error='' WHERE id=?""",
                                (str(target), target.name, key, media.REBUILD_REQUESTED, earlier))
                     db.execute('DELETE FROM song_matches WHERE a=? OR b=?', (earlier, earlier))
@@ -1419,8 +1553,8 @@ def deliver(job_id, name, options, out, base, guide, previous=None, full_done=Tr
                 continue
             with connect(True) as db:
                 if not db.execute('SELECT 1 FROM clips WHERE id=?', (key,)).fetchone():
-                    db.execute("""INSERT INTO clips(id,name,source,created_at,status,notes,batch)
-                        VALUES(?,?,?,?,'processing',?,?)""", (key, target.name, str(target), time.time(), note[:3000], batch))
+                    db.execute("""INSERT INTO clips(id,name,source,created_at,status,notes,batch,turn)
+                        VALUES(?,?,?,?,'processing',?,?,0)""", (key, target.name, str(target), time.time(), note[:3000], batch))
             result['added'] += 1
             result['clips'].append({**entry, 'id': key, 'name': target.name})
         # Earlier clips this render no longer makes leave the queue, unless they were already posted somewhere.

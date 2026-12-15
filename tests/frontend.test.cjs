@@ -258,7 +258,7 @@ test('finished multicam edits show the missing camera, and redo carries favourit
       preview400: mcHeardToPreview(400, preview), trips: [50, 250, 420, 790].map(round), clock: mcClock(3725), secs: mcSeconds('1:02:05')});
   `, context);
   assert.match(out.card, /Camera A<\/strong> · IMG_6792\.mov/);
-  assert.match(out.card, /Could not be lined up with the mix/);
+  assert.match(out.card, /Left out: .*Line it up by hand/);
   assert.match(out.card, /1 left out/);
   assert.match(out.card, /Camera B<\/strong> · IMG_0826\.mov/);
   assert.match(out.card, /0:00–1:38:00 of the set · 21 matching moments/);

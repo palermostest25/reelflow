@@ -25,6 +25,8 @@ const paths = {
   calendar: 'M4 7h16v13H4zM8 3v4M16 3v4M4 11h16',
   sun: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41',
   moon: 'M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z',
+  'rotate-cw': 'M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5',
+  'rotate-ccw': 'M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5',
 };
 const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[name] || paths.film}"/></svg>`;
 function icons() { document.querySelectorAll('[data-icon]').forEach(el => { el.innerHTML = icon(el.dataset.icon); }); }
@@ -2516,7 +2518,8 @@ function mcFileStatus(f) {
   if (f.complete) {
     if (probe.error) return `<span class="mc-state bad">This file ${esc(probe.error)} Remove it.</span>`;
     if (f.kind === 'video' && f.probe && !probe.sound) return '<span class="mc-state bad">No sound, so it can’t be lined up with the mix. Remove it.</span>';
-    return `<span class="mc-state ok">Ready</span>${f.probe ? '' : '<span class="mc-state">Checking the file…</span>'}`;
+    const turned = f.kind === 'video' && f.turn ? `<span class="mc-state warn">${f.turn_manual ? `Turned ${f.turn}° by hand` : `Filmed on its side: turned ${f.turn}° automatically`}</span>` : '';
+    return `<span class="mc-state ok">Ready</span>${turned}${f.probe ? '' : '<span class="mc-state">Checking the file…</span>'}`;
   }
   if (e && e.state === 'error') return `<span class="mc-state bad">${esc(e.error)}</span><button type="button" class="button small" data-mc-retry="${f.fid}">Try again</button>`;
   if (e && e.state === 'retrying') return `<progress max="1" value="${pct / 100}" data-mc-bar="${f.fid}"></progress><span class="mc-state warn" data-mc-info="${f.fid}">${esc(e.note || 'Connection trouble, retrying…')}</span>`;
@@ -2553,7 +2556,7 @@ function mcClipRow(f) {
   return `<li class="mc-file-row ${f.complete ? 'done' : ''}" data-mc-row="${esc(mcKey(f))}">
  <div class="mc-file-top"><span class="mc-kind" aria-hidden="true">${icon('camera')}</span>
  <div class="mc-file-main"><strong class="mc-clip-name">${esc(f.original)}</strong><span class="mc-file-sub">${esc(mcFileSub(f).split(' · ').slice(1).join(' · '))}</span></div>
- <div class="mc-file-actions">${mcGroupSelect(f)}<button type="button" class="icon-button" data-mc-remove="${esc(mcKey(f))}" aria-label="Remove ${esc(f.original)}">${icon('x')}</button></div></div>
+ <div class="mc-file-actions">${mcGroupSelect(f)}${f.fid ? `<button type="button" class="icon-button" data-mc-turn="${esc(f.fid)}" data-turn="${((Number(f.turn) || 0) + 90) % 360}" aria-label="Turn ${esc(f.original)} a quarter turn right" title="Picture on its side? Turn it">${icon('rotate-cw')}</button>` : ''}<button type="button" class="icon-button" data-mc-remove="${esc(mcKey(f))}" aria-label="Remove ${esc(f.original)}">${icon('x')}</button></div></div>
  <div class="mc-file-status">${mcFileStatus(f)}</div></li>`;
 }
 
@@ -2570,13 +2573,25 @@ function mcSrcRow(kind, path, label) {
   return `<li class="mc-file-row done"><div class="mc-file-top"><span class="mc-kind" aria-hidden="true">${icon(kind === 'audio' ? 'activity' : 'camera')}</span><div class="mc-file-main"><strong class="mc-audio-title">${kind === 'audio' ? 'Mix (audio)' : esc(label)}</strong><span class="mc-file-sub">${esc(path)} · on the server</span></div><div class="mc-file-actions"><button type="button" class="icon-button" data-mc-unsource="${esc(path)}" aria-label="Remove ${esc(path)}">${icon('x')}</button></div></div></li>`;
 }
 
+/* A reopened edit whose files were cleared: list what was there, so the same files go back in their places. */
+function mcEarlier() {
+  const left = mcRoom.earlier || []; if (!left.length) return '';
+  const audio = left.filter(x => x.kind === 'audio'), groups = {};
+  left.filter(x => x.kind === 'video').forEach(x => { (groups[x.camera] = groups[x.camera] || { label: x.label, names: [] }).names.push(x.name); });
+  return `<div class="mc-earlier"><h3>${icon('refresh')}Files from last time</h3>
+   <p class="mc-hint">These were cleared from the server after the last render. Add the same files again (from your phone, the camera's card or your computer) and each one goes straight back to its camera, with its name, hand line-up and turn. Leave one out to make the edit without it, or add new files as well.</p>
+   <ul class="mc-earlier-list">${audio.length ? `<li><span class="mc-camera-key">${icon('activity')}</span><div><strong>Mix</strong><small>${audio.map(a => esc(a.name)).join(' · ')}</small></div></li>` : ''}
+   ${Object.entries(groups).map(([key, g]) => `<li><span class="mc-camera-key">${esc(key)}</span><div><strong>${esc(g.label)}</strong><small>${g.names.map(esc).join(' · ')}</small></div></li>`).join('')}</ul>
+   <button type="button" class="button small" data-mc-pick>${icon('plus')}Add these files</button></div>`;
+}
+
 function mcFileList() {
   const files = mcFiles(), audio = mcRoom.audio || [], cams = mcRoom.cameras || [];
   const loose = files.filter(f => f.kind === 'video' && !f.group);
-  if (!files.length && !mcSrc.mix && !mcSrc.cams.length) return '<p class="mc-empty">Nothing here yet. Add the audio of the set and the videos from each camera.</p>';
+  if (!files.length && !mcSrc.mix && !mcSrc.cams.length) return mcEarlier() || '<p class="mc-empty">Nothing here yet. Add the audio of the set and the videos from each camera.</p>';
   const used = audio.filter(a => !a.skip).length;
   const warnings = (mcRoom.warnings || []).map(w => `<p class="mc-warning">${esc(w)}</p>`).join('');
-  return `${warnings}
+  return `${warnings}${mcEarlier()}
  ${audio.length || mcSrc.mix ? `<div class="mc-group-block"><h3>Mix${used > 1 ? ` · ${used} parts${mcRoom.length ? ' · ' + mcLen(mcRoom.length) : ''}` : ''}</h3>${used > 1 ? '<p class="mc-hint">Played in this order. If the recorder was stopped between parts, ReelFlow measures the break from a camera that kept rolling, keeps everything in sync, and cuts the break out.</p>' : ''}
  <ul class="mc-files">${audio.map(mcAudioRow).join('')}${mcSrc.mix ? mcSrcRow('audio', mcSrc.mix) : ''}</ul></div>` : ''}
  ${cams.length || loose.length || mcSrc.cams.length ? `<div class="mc-group-block"><h3>Cameras · ${cams.length}${files.filter(f => f.kind === 'video').length > cams.length ? ` · ${files.filter(f => f.kind === 'video').length} clips` : ''}</h3><p class="mc-hint">Clips from the same camera are grouped automatically, so a camera that was stopped and moved stays one camera. Clips filmed at the same moment are kept apart. Use the menu on a clip to move it.</p>
@@ -2725,7 +2740,7 @@ function mcPaintSoon() { if (!mcRaf) mcRaf = setTimeout(() => { mcRaf = 0; mcPai
 function mcPaint(force = false) {
   const body = $('#mc-room-body'); if (!body || !mcRoom) return;
   const sig = JSON.stringify([mcRoom.name, mcRoom.main, mcRoom.cameras, mcRoom.audio, mcRoom.warnings, mcRoom.problems.filter(p => !/still uploading/.test(p)), mcDevice, mcSrc, mcAuto,
-    mcFiles().map(f => [f.fid, f.name, f.complete, f.active, f.group, f.expected, f.probe]), [...mcUp].map(([k, e]) => [k, e.state, e.error, e.note])]);
+    mcFiles().map(f => [f.fid, f.name, f.complete, f.active, f.group, f.expected, f.probe, f.turn]), mcRoom.earlier, [...mcUp].map(([k, e]) => [k, e.state, e.error, e.note])]);
   const typing = body.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
   if (sig !== mcSig && !typing || force) {
     mcSig = sig; body.innerHTML = mcRoomBody(); icons();
@@ -2986,8 +3001,8 @@ function mcSyncReport(j) {
   if (!(r.sync || []).length && !missed.length) return '';
   const name = n => esc(String(n).replace(/^[0-9a-f]{8}-/, ''));
   return `<details class="mc-sync" ${missed.length ? 'open' : ''}><summary>Cameras${missed.length ? ` · <span class="mc-bad">${missed.length} left out</span>` : ' · all lined up'}</summary><ul>
-   ${missed.map(m => `<li class="mc-bad">${m.camera ? `<strong>${esc(m.camera)}</strong> · ` : ''}${name(m.name)}<br><small>Could not be lined up with the mix: ${esc(m.reason)} ${j.sources ? 'Use Change &amp; redo to line it up by hand.' : ''}</small></li>`).join('')}
-   ${(r.sync || []).map(s => `<li><strong>${esc(s.camera || '')}</strong> · ${name(s.name)}<br><small>${mcClock(s.start)}–${mcClock(s.end)} of the set${s.method === 'manual' ? ' · lined up by hand' : s.anchors ? ` · ${s.anchors} matching moments` : ''}</small></li>`).join('')}
+   ${missed.map(m => `<li class="mc-bad">${m.camera ? `<strong>${esc(m.camera)}</strong> · ` : ''}${name(m.name)}<br><small>Left out: ${esc(m.reason)} ${j.sources ? `<button type="button" class="text-button" data-mc-redo="${j.id}">Line it up by hand</button>` : j.status === 'draft' ? '' : 'Press <strong>Reopen</strong>, add the file again and line it up by hand.'}</small></li>`).join('')}
+   ${(r.sync || []).map(s => `<li><strong>${esc(s.camera || '')}</strong> · ${name(s.name)}<br><small>${mcClock(s.start)}–${mcClock(s.end)} of the set${s.method === 'manual' ? ' · lined up by hand' : String(s.method || '').includes('by part') ? ' · lined up part by part (it kept rolling through a recorder break)' : s.anchors ? ` · ${s.anchors} matching moments` : ''}</small></li>`).join('')}
   </ul></details>`;
 }
 
@@ -2996,7 +3011,9 @@ function openMcRedo(id) {
   const cfg = j.config || {}, r = j.result || {}, pv = r.preview;
   let favourites = [...(cfg.favourites || [])];
   const missed = new Set((r.missed || []).map(m => m.name));
-  const sync = Object.fromEntries((r.sync || []).map(s => [s.name, s]));
+  const sync = {};
+  (r.sync || []).forEach(s => { const o = sync[s.name]; sync[s.name] = o ? { ...o, start: Math.min(o.start, s.start), end: Math.max(o.end, s.end) } : s; });
+  const turns = cfg.turns || {};
   const short = n => String(n).replace(/^[0-9a-f]{8}-/, '');
   const choice = (name, options, checked) => options.map(([v, l, h]) => `<label><input type="radio" name="${name}" value="${v}" ${v === checked ? 'checked' : ''}><span><strong>${l}</strong>${h ? esc(h) : ''}</span></label>`).join('');
   const clipRow = (clip, ci, cami) => {
@@ -3004,6 +3021,7 @@ function openMcRedo(id) {
     const status = missed.has(n) ? `<span class="mc-bad">Left out last time: it could not be lined up automatically.</span>`
       : s ? `${mcClock(s.start)}–${mcClock(s.end)} of the set${s.method === 'manual' ? ' (by hand)' : ''}` : 'Not rendered yet';
     return `<div class="mc-redo-clip ${missed.has(n) ? 'mc-redo-missed' : ''}"><div><strong>${esc(short(n))}</strong><small>${status}</small></div>
+     <label class="mc-redo-turn">Picture<select data-turn-for="${esc(n)}">${[[0, 'As filmed'], [90, 'Turn right (90°)'], [180, 'Upside down (180°)'], [270, 'Turn left (90°)']].map(([v, l]) => `<option value="${v}" ${(turns[n] || 0) === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
      <details ${missed.has(n) ? 'open' : ''}><summary>Line it up by hand</summary>
       <p class="help">Find one moment you can hear in both, such as a drop. Enter where it is in the set (the preview above shows set times) and where it is in this clip.</p>
       <div class="form-row"><label>In the set<input data-off-set="${esc(n)}" inputmode="numeric" placeholder="42:10" value="${off != null ? esc(mcClock(off)) : ''}"></label>
@@ -3075,12 +3093,13 @@ function openMcRedo(id) {
       if (Number.isNaN(set) || Number.isNaN(clip ?? 0)) { toast('Write times like 42:10 or 1:05:30.', true); return; }
       offsets[n] = set - (clip || 0);
     }
+    const turns = Object.fromEntries([...form.querySelectorAll('[data-turn-for]')].map(el => [el.dataset.turnFor, Number(el.value)]));
     const clips = Number(fd.get('clips'));
     if (!form.elements.full.checked && clips < 0 && !favourites.length) { toast('Choose a full edit, social clips or a favourite moment.', true); return; }
     const body = {
       clips, shape: fd.get('shape'), full: form.elements.full.checked, youtube: form.elements.youtube.checked, queue: form.elements.queue.checked,
       mode: fd.get('mode'), pace: fd.get('pace'), looks: fd.get('looks'), quality: fd.get('quality'), notes: fd.get('notes') || '',
-      trim_talk: form.elements.trim_talk.checked, remove_ranges: fd.get('remove_ranges') || '', favourites, offsets,
+      trim_talk: form.elements.trim_talk.checked, remove_ranges: fd.get('remove_ranges') || '', favourites, offsets, turns,
       main: Number(fd.get('main') ?? cfg.main), labels: (cfg.cameras || []).map((_, i) => fd.get('label_' + i) || ''),
     };
     await busy(e.submitter, async () => {
@@ -3123,6 +3142,12 @@ function bindMulticam() {
     const b = e.target.closest('button'); if (!b) return;
     const d = b.dataset;
     if (d.mcPick !== undefined) { input.click(); return; }
+    if (d.mcTurn) {
+      api(`/api/multicam/jobs/${mcRoomId}/files/${d.mcTurn}`, 'PATCH', { turn: Number(d.turn) })
+        .then(st => { mcRoom = st; mcSig = ''; mcPaint(); toast(Number(d.turn) ? `Turned ${d.turn}°. The edit will use it this way up.` : 'Back to how it was filmed.'); })
+        .catch(err => toast(err.message, true));
+      return;
+    }
     if (d.mcJoin) { location.hash = 'multicam/' + d.mcJoin; return; }
     if (d.mcRetry) { const u = mcUp.get(d.mcRetry); if (u) { u.state = 'queued'; u.error = ''; mcPump(); } return; }
     if (d.mcDevice !== undefined) { const v = prompt('Name this device so the others can see who is uploading what:', mcDevice); if (v && v.trim()) { mcDevice = v.trim().slice(0, 40); mcStore.set('rf-device', mcDevice); mcPaint(true); } return; }
@@ -3391,6 +3416,20 @@ function clipSong(clip) {
  </section>`;
 }
 
+/* Footage filmed on its side: Reelflow stands it up on arrival; these buttons put it right by hand. */
+function clipTurn(clip) {
+  if (clip.edit_of || clip.rebuilding) return clip.rebuilding ? '<p class="help clip-turn">Preparing the footage again…</p>' : '';
+  const now = Number(clip.turn) || 0;
+  const turnBy = d => (now + d + 360) % 360;
+  return `<div class="clip-turn field"><span>Picture on its side?</span>
+   <div class="clip-turn-buttons">
+    <button type="button" class="button" data-clip-turn="${clip.id}" data-turn="${turnBy(270)}" title="Turn left">${icon('rotate-ccw')}Turn left</button>
+    <button type="button" class="button" data-clip-turn="${clip.id}" data-turn="${turnBy(90)}" title="Turn right">${icon('rotate-cw')}Turn right</button>
+    ${now ? `<button type="button" class="text-button" data-clip-turn="${clip.id}" data-turn="0">As filmed</button>` : ''}
+   </div>
+   <small class="help">${now ? `Turned ${now}° from how it was filmed. ` : ''}The clip is prepared again from the original; its caption and queue place stay.</small></div>`;
+}
+
 async function openClip(id) {
   let clip = records.find(r => r.id === id);
   if (!clip) { [clip] = await api('/api/clips?only=' + encodeURIComponent(id) + '&limit=1'); }
@@ -3412,6 +3451,7 @@ async function openClip(id) {
    <label class="toggle field"><span>Exclude this clip from future posting</span><input type="checkbox" name="disabled" ${clip.disabled ? 'checked' : ''}></label>
    ${clip.error ? `<p class="editor-error">${esc(clip.error)}</p>` : ''}
    ${clip.status === 'error' ? `<button type="button" class="button" data-retry-clip="${clip.id}">Retry preparation</button>` : ''}
+   ${clipTurn(clip)}
   </form>`;
   icons();
   $('#clip-form').addEventListener('submit', async e => {
@@ -3492,6 +3532,17 @@ document.addEventListener('visibilitychange', () => {
 });
 
 document.addEventListener('click', async e => {
+  const turnButton = e.target.closest?.('[data-clip-turn]');
+  if (turnButton) {
+    await busy(turnButton, async () => {
+      const turn = Number(turnButton.dataset.turn);
+      await api('/api/clips/' + turnButton.dataset.clipTurn + '/turn', 'POST', { turn });
+      $('#editor').close();
+      toast(turn ? `Turning the clip ${turn}°. It will be ready again in a minute.` : 'Putting the clip back as filmed.');
+      await refresh(true);
+    });
+    return;
+  }
   if (e.target.closest?.('[data-open-review]')) instagramView = 'review';
   if (e.target.closest?.('[data-open-yt-drafts]')) youtubeView = 'drafts';
   const settingsLink = e.target.closest?.('[data-settings-link]');

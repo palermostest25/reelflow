@@ -233,14 +233,38 @@ def backfill_covers():
             if prepared == 4:
                 break
 
+def clip_turn(path, clip_id, duration):
+    """The extra turn a clip needs: the one already chosen, or a fresh check for new footage."""
+    from . import orientation
+    with connect() as db:
+        row = db.execute('SELECT turn FROM clips WHERE id=?', (clip_id,)).fetchone()
+    if row is not None and row['turn'] is not None:
+        return int(row['turn']) % 360
+    turn, how = 0, ''
+    if settings().get('auto_rotate', True):
+        try:
+            turn, how = orientation.detect(path, duration)
+        except Exception:
+            turn, how = 0, ''
+    with connect(True) as db:
+        db.execute('UPDATE clips SET turn=? WHERE id=?', (turn, clip_id))
+        if turn:
+            event(f'{path.name} was filmed on its side; turned {turn}° to stand it up '
+                  f'(found by {"faces" if how == "faces" else "the AI model"}). Use Rotate on the clip if that was wrong.', 'warning', db=db)
+    return turn
+
+
 def process(path, clip_id):
     duration, width, height = probe(path)
     quality = settings()['export_quality']
+    from .orientation import video_filter
+    turn = video_filter(clip_turn(path, clip_id, duration))
+    picture = (turn + ',' if turn else '') + fit_frame(1920)
     with TemporaryDirectory(prefix='.encode-',dir=c.DATA) as workspace:
         temp = Path(workspace) / (clip_id + '.mp4')
         def encode(gpu_ok):
             run(['ffmpeg','-hide_banner','-loglevel','error','-y','-i',str(path),'-map','0:v:0','-map','0:a:0?',
-                 '-vf',fit_frame(1920),'-r','30',*video_encoder(quality,gpu_ok),'-pix_fmt','yuv420p',
+                 '-vf',picture,'-r','30',*video_encoder(quality,gpu_ok),'-pix_fmt','yuv420p',
                  '-c:a','aac','-b:a','128k','-ar','48000','-movflags','+faststart','-threads','2',str(temp)])
         try:
             encode(use_gpu())

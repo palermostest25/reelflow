@@ -12,7 +12,7 @@ from app import config as c
 from app.db import init,connect,settings
 
 @pytest.fixture(autouse=True)
-def isolated(tmp_path,monkeypatch):
+def isolated(tmp_path,monkeypatch,request):
     monkeypatch.setattr(c,'DATA',tmp_path/'data')
     monkeypatch.setattr(c,'FOOTAGE',tmp_path/'footage')
     monkeypatch.setattr(c,'DB',tmp_path/'data'/'reelflow.sqlite3')
@@ -22,6 +22,10 @@ def isolated(tmp_path,monkeypatch):
     # Main posts wait for a clip's song check; tests that need that switch it back on.
     import app.planner
     monkeypatch.setattr(app.planner,'songs_available',lambda:False)
+    # Looking for sideways footage takes seconds per file; tests that check it ask for the real thing.
+    if 'real_orientation' not in request.keywords:
+        import app.orientation
+        monkeypatch.setattr(app.orientation,'detect',lambda path,duration,**k:(0,''))
     init()
 
 def seed(count=12,status='ready',prefix='clip'):
@@ -44,3 +48,7 @@ def connected():
     with connect(True) as db:
         db.execute("INSERT INTO account(id,ig_id,username,expires_at) VALUES(1,'123456','trades',?)",(time.time()+30*86400,))
     secret('instagram_token','test-only-token')
+
+
+def pytest_configure(config):
+    config.addinivalue_line('markers', 'real_orientation: run the real sideways-footage check')
