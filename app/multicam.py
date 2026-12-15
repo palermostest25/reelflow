@@ -35,7 +35,9 @@ ENGINE = Path(__file__).resolve().parent/'multicam_engine'/'multicam_edit.py'
 FOLDER = 'multicam'      # Footage subfolder for big source files; the normal intake skips it.
 VIDEO = {'.mp4', '.mov'}
 AUDIO = {'.wav', '.aiff', '.aif', '.flac', '.mp3', '.m4a'}
-MAX_CAMERAS = 8
+MAX_CAMERAS = 8          # Camera angles (A-H); each can have many clips.
+MAX_CLIPS = 64
+MAX_PARTS = 24           # Audio parts joined into one mix.
 CHUNK = 64*1024*1024     # Below Cloudflare's 100 MB request limit.
 MAX_FILE = 200*1024**3
 MARGIN = 512*1024**2     # Free space to keep on the drive beyond the uploads themselves.
@@ -117,8 +119,10 @@ def public(row):
         except (OSError, ValueError):
             files = []
         job['draft'] = {'files': len(files), 'uploading': sum(1 for f in files if not f['complete']),
-                        'cameras': sum(1 for f in files if f['kind'] == 'video' and f['complete']),
+                        'cameras': len({f['group'] for f in files if f['kind'] == 'video' and f['group']}),
+                        'clips': sum(1 for f in files if f['kind'] == 'video'),
                         'mix': any(f['kind'] == 'audio' and f['complete'] for f in files),
+                        'parts': sum(1 for f in files if f['kind'] == 'audio'),
                         'devices': sorted({f['device'] for f in files if f['device']})}
     return job
 
@@ -146,23 +150,162 @@ def write_meta(path, data):
     tmp.replace(path)
 
 
+def metas(job_id):
+    """{fid: (path, record)} for every registered file in a draft."""
+    folder = job_dir(job_id)/'inputs'
+    out = {}
+    if folder.is_dir():
+        for path in folder.glob('.*.json'):
+            meta = read_meta(path)
+            if meta:
+                out[meta['fid']] = (path, meta)
+    return out
+
+
+def edit_meta(job_id, fid, **values):
+    with _meta_lock:
+        found = metas(job_id).get(fid)
+        if not found:
+            raise LookupError('That file was removed from the shared edit.')
+        path, meta = found
+        meta.update(values)
+        write_meta(path, meta)
+    update(job_id)
+    return meta
+
+
+def natural(text):
+    """Sort key that puts Part2 before Part10."""
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r'(\d+)', text or '')]
+
+
+def family(name):
+    """What a camera's own file names have in common: IMG_0012.MOV and IMG_0013.MOV are both img_#.mov."""
+    return re.sub(r'\d+', '#', Path(name).stem.lower()) + Path(name).suffix.lower()
+
+
+def _when(text):
+    from datetime import datetime
+    text = str(text or '').strip()
+    if not text:
+        return None
+    for candidate in (text, text.replace('Z', '+00:00'), re.sub(r'([+-]\d\d)(\d\d)$', r'\1:\2', text)):
+        try:
+            value = datetime.fromisoformat(candidate)
+        except ValueError:
+            continue
+        if value.year < 2005:  # a camera with an unset clock
+            return None
+        return value.timestamp()
+    return None
+
+
+def inspect(path, kind):
+    """Read a finished upload once, so problems show while people are still in the room, not mid-render."""
+    try:
+        out = subprocess.run(['ffprobe', '-v', 'error', '-show_streams', '-show_format', '-of', 'json', str(path)],
+                             capture_output=True, text=True, timeout=180)
+        info = json.loads(out.stdout or '{}')
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        info = {}
+    streams = info.get('streams') or []
+    fmt = info.get('format') or {}
+    video = next((s for s in streams if s.get('codec_type') == 'video'
+                  and not (s.get('disposition') or {}).get('attached_pic')), None)
+    audio = next((s for s in streams if s.get('codec_type') == 'audio'), None)
+    try:
+        duration = float(fmt.get('duration') or (video or audio or {}).get('duration') or 0)
+    except (TypeError, ValueError):
+        duration = 0.0
+    result = {'duration': round(duration, 3), 'sound': audio is not None}
+    if not streams or duration <= 0:
+        result['error'] = 'could not be read. It may be damaged, or was still being copied when it was uploaded.'
+        return result
+    if kind == 'video' and not video:
+        result['error'] = 'has no video in it.'
+        return result
+    if kind == 'audio' and not audio:
+        result['error'] = 'has no sound in it.'
+        return result
+    tags = {k.lower(): v for k, v in (fmt.get('tags') or {}).items()}
+    for stream in (video, audio):
+        for k, v in ((stream or {}).get('tags') or {}).items():
+            tags.setdefault(k.lower(), v)
+    start = _when(tags.get('com.apple.quicktime.creationdate')) or _when(tags.get('creation_time'))
+    if start:
+        result['start'] = round(start, 3)
+    model = tags.get('com.apple.quicktime.model') or tags.get('model') or tags.get('firmware') or ''
+    if model:
+        result['model'] = str(model)[:60]
+    if video:
+        width, height = int(video.get('width') or 0), int(video.get('height') or 0)
+        rotation = next((s.get('rotation', 0) for s in video.get('side_data_list', []) if 'rotation' in s),
+                        (video.get('tags') or {}).get('rotate', 0))
+        try:
+            if abs(round(float(rotation))) % 180 == 90:
+                width, height = height, width
+        except (TypeError, ValueError):
+            pass
+        result.update(width=width, height=height)
+    if audio:
+        result['rate'] = int(audio.get('sample_rate') or 0)
+    return result
+
+
+def overlaps(a, b, slack=1.0):
+    """True when two probed clips were recording at the same moment (so they are different cameras)."""
+    pa, pb = a.get('probe') or {}, b.get('probe') or {}
+    if not pa.get('start') or not pb.get('start'):
+        return False
+    return pa['start'] < pb['start'] + pb.get('duration', 0) - slack and pb['start'] < pa['start'] + pa.get('duration', 0) - slack
+
+
+def fits(meta, members):
+    """Whether a clip can join a camera whose clips are `members`: same device and naming, never at the same time."""
+    probe = meta.get('probe') or {}
+    for other in members:
+        if other.get('client') != meta.get('client') or family(other['original']) != family(meta['original']):
+            return False
+        theirs = other.get('probe') or {}
+        if probe and theirs:
+            if probe.get('model') and theirs.get('model') and probe['model'] != theirs['model']:
+                return False
+            if {probe.get('width'), probe.get('height')} != {theirs.get('width'), theirs.get('height')}:
+                return False
+            if not probe.get('start') or not theirs.get('start'):
+                return False  # cannot tell when they were filmed: keep them apart, which is always safe
+            if overlaps(meta, other) or abs(probe['start'] - theirs['start']) > 12*3600:
+                return False
+    return True
+
+
+def choose_group(meta, others):
+    """The camera a new video belongs to: an existing one it fits, else the first free letter."""
+    groups = {}
+    for other in others:
+        if other['fid'] != meta['fid'] and other.get('kind') == 'video' and other.get('group'):
+            groups.setdefault(other['group'], []).append(other)
+    for key in sorted(groups):
+        if fits(meta, groups[key]):
+            return key
+    free = [chr(65+i) for i in range(MAX_CAMERAS) if chr(65+i) not in groups]
+    return free[0] if free else ''
+
+
 def entries(job_id):
     """Every file in a draft, shared by everyone signed in: finished, still uploading, or paused.
 
     Files registered through register_file() carry a small record (who is sending it, its real
-    size, its camera name). Plain files dropped straight into the draft are listed with no record.
+    size, which camera it belongs to, what the probe found). Plain files dropped straight into the
+    draft are listed with no record.
     """
     folder = job_dir(job_id)/'inputs'
     if not folder.is_dir():
         return []
-    metas = {}
-    for path in folder.glob('.*.json'):
-        meta = read_meta(path)
-        if meta:
-            metas[meta['stored']] = meta
+    records = {meta['stored']: meta for _, meta in metas(job_id).values()}
     now = time.time()
     out = []
-    for stored, meta in metas.items():
+    for stored, meta in records.items():
         final, part = folder/stored, folder/('.'+stored+'.part')
         complete = final.is_file() and not final.is_symlink()
         try:
@@ -170,21 +313,33 @@ def entries(job_id):
             idle = None if complete or not part.is_file() else now-part.stat().st_mtime
         except OSError:
             continue
+        kind = meta.get('kind') or ('audio' if Path(stored).suffix.lower() in AUDIO else 'video')
         out.append({'fid': meta['fid'], 'name': stored, 'original': meta.get('original') or stored,
                     'size': received if complete else meta.get('size', 0), 'expected': meta.get('size', received),
                     'received': received, 'complete': complete, 'active': idle is not None and idle < STALE,
-                    'kind': meta.get('kind') or ('audio' if Path(stored).suffix.lower() in AUDIO else 'video'),
-                    'label': meta.get('label') or '', 'device': meta.get('device') or '',
-                    'client': meta.get('client') or '', 'created': meta.get('created', 0)})
+                    'kind': kind, 'label': meta.get('label') or '', 'device': meta.get('device') or '',
+                    'client': meta.get('client') or '', 'created': meta.get('created', 0),
+                    'group': meta.get('group', '') if kind == 'video' else '', 'manual': bool(meta.get('manual')),
+                    'probe': meta.get('probe') if complete else None})
     for path in folder.iterdir():
-        if (path.is_file() and not path.is_symlink() and not path.name.startswith('.') and path.name not in metas
+        if (path.is_file() and not path.is_symlink() and not path.name.startswith('.') and path.name not in records
                 and path.suffix.lower() in VIDEO | AUDIO):
             size = path.stat().st_size
+            kind = 'audio' if path.suffix.lower() in AUDIO else 'video'
             out.append({'fid': '', 'name': path.name, 'original': path.name, 'size': size, 'expected': size,
-                        'received': size, 'complete': True, 'active': False,
-                        'kind': 'audio' if path.suffix.lower() in AUDIO else 'video', 'label': '', 'device': '',
-                        'client': '', 'created': path.stat().st_mtime})
-    return sorted(out, key=lambda f: (f['created'], f['name']))
+                        'received': size, 'complete': True, 'active': False, 'kind': kind, 'label': '',
+                        'device': '', 'client': '', 'created': path.stat().st_mtime, 'group': '', 'manual': False,
+                        'probe': None})
+    out.sort(key=lambda f: (f['created'], f['name']))
+    # Plain files have no stored camera: give each its own, after the registered ones.
+    taken = {f['group'] for f in out if f['group']}
+    for f in out:
+        if f['kind'] == 'video' and not f['fid']:
+            free = [chr(65+i) for i in range(MAX_CAMERAS) if chr(65+i) not in taken]
+            if free:
+                f['group'] = free[0]
+                taken.add(free[0])
+    return out
 
 
 def inputs(job_id):
@@ -195,31 +350,93 @@ def inputs(job_id):
     return [f for f in entries(job_id) if f['complete']]
 
 
-def pick(files, wanted, kind):
-    done = [f for f in files if f['kind'] == kind and f['complete']]
-    return next((f for f in done if wanted and f['fid'] == wanted), done[0] if done else None)
+def audio_parts(files, config):
+    """Audio files in playing order: the order people set, else by name (Part2 before Part10)."""
+    order = {fid: i for i, fid in enumerate(config.get('audio_order') or [])}
+    skip = set(config.get('audio_skip') or [])
+    audio = sorted((f for f in files if f['kind'] == 'audio'),
+                   key=lambda f: (order.get(f['fid'] or f['name'], 10**6), natural(f['original']), f['created']))
+    return [(f, (f['fid'] or f['name']) in skip) for f in audio]
+
+
+def fmt_length(seconds):
+    seconds = int(round(seconds or 0))
+    return f'{seconds//3600}h {seconds%3600//60:02d}m' if seconds >= 3600 else f'{seconds//60}m {seconds%60:02d}s'
+
+
+def settle(job_id):
+    """Catch up files from before probing and cameras existed: probe finished ones, give videos a camera."""
+    folder = job_dir(job_id)/'inputs'
+    for fid, (path, meta) in metas(job_id).items():
+        if (folder/meta['stored']).is_file() and 'probe' not in meta:
+            finished(job_id, meta['stored'])
+        elif meta.get('kind') == 'video' and 'group' not in meta:
+            with _meta_lock:
+                meta = read_meta(path)
+                if meta and 'group' not in meta:
+                    meta['group'] = choose_group(meta, [m for f, (_, m) in metas(job_id).items() if f != fid])
+                    write_meta(path, meta)
 
 
 def draft_state(job_id):
-    """What the shared room shows: every file and its progress, plus the shared mix and main camera."""
+    """What the shared room shows: every file and its progress, the cameras, the mix parts, and what is missing."""
     row = get(job_id)
+    if row['status'] == 'draft':
+        settle(job_id)
     if row['status'] != 'draft':
         return {'id': job_id, 'name': row['name'], 'status': row['status'], 'started': True, 'files': [], 'inputs': [],
-                'mix': '', 'main': '', 'ready': False, 'problems': [], 'now': time.time()}
+                'cameras': [], 'audio': [], 'main': '', 'ready': False, 'problems': [], 'warnings': [], 'now': time.time()}
     config = json.loads(row['config'] or '{}')
     files = entries(job_id)
-    mix, main = pick(files, config.get('mix'), 'audio'), pick(files, config.get('main'), 'video')
-    problems = []
-    if not mix:
+    labels = config.get('labels') or {}
+    problems, warnings = [], []
+    parts = audio_parts(files, config)
+    used = [f for f, skip in parts if not skip]
+    audio = [{'fid': f['fid'] or f['name'], 'part': (used.index(f)+1) if not skip else 0, 'skip': skip} for f, skip in parts]
+    if not used:
         problems.append('Add the audio of the set (WAV, AIFF, FLAC, MP3 or M4A).')
-    if not main:
+    numbers = [int(m.group(1)) for f in used if (m := re.search(r'(\d+)\D*$', Path(f['original']).stem))]
+    if len(numbers) == len(used) > 1 and len({family(f['original']) for f in used}) == 1:
+        missing = sorted(set(range(min(numbers), max(numbers)+1)) - set(numbers))
+        if missing:
+            warnings.append('Audio part%s %s seem%s to be missing (the names jump from %d to %d).' % (
+                's' if len(missing) > 1 else '', ', '.join(map(str, missing)), '' if len(missing) > 1 else 's',
+                missing[0]-1, missing[-1]+1))
+    groups = {}
+    for f in files:
+        if f['kind'] == 'video':
+            groups.setdefault(f['group'], []).append(f)
+    cameras = []
+    for key in sorted(k for k in groups if k):
+        clips = sorted(groups[key], key=lambda f: ((f['probe'] or {}).get('start') or f['created'], natural(f['original'])))
+        devices = sorted({f['device'] for f in clips if f['device']})
+        default = 'Camera '+key
+        cameras.append({'key': key, 'label': labels.get(key) or next((f['label'] for f in clips if f['label'] and f['label'] != default), default),
+                        'files': [f['fid'] or f['name'] for f in clips], 'devices': devices,
+                        'duration': round(sum((f['probe'] or {}).get('duration', 0) for f in clips), 1)})
+        at_once = [(a, b) for i, a in enumerate(clips) for b in clips[i+1:] if a['probe'] and b['probe'] and overlaps(a, b)]
+        if at_once:
+            a, b = at_once[0]
+            warnings.append(f'{cameras[-1]["label"]} has clips filmed at the same time ({a["original"]} and {b["original"]}). '
+                            'Only one can be shown at a time: move one to its own camera.')
+    keys = [c['key'] for c in cameras]
+    main = config.get('main') if config.get('main') in keys else (keys[0] if keys else '')
+    if not cameras:
         problems.append('Add at least one camera video (MP4 or MOV).')
+    if groups.get(''):
+        problems.append(f'{len(groups[""])} clip{"s" if len(groups[""]) != 1 else ""} need a camera: '
+                        f'there are already {MAX_CAMERAS} cameras. Choose one for each.')
     for f in files:
         if not f['complete']:
             problems.append('%s is still uploading (%d%%).' % (f['original'], 100*f['received']//max(1, f['expected'])))
+        elif f['probe'] and f['probe'].get('error'):
+            problems.append(f'{f["original"]} {f["probe"]["error"]} Remove it.')
+        elif f['kind'] == 'video' and f['probe'] and not f['probe'].get('sound'):
+            problems.append(f'{f["original"]} has no sound, so it cannot be lined up with the mix. Remove it.')
     return {'id': job_id, 'name': row['name'], 'status': 'draft', 'started': False, 'files': files,
-            'inputs': [f for f in files if f['complete']], 'mix': mix['fid'] if mix else '',
-            'main': main['fid'] if main else '', 'ready': not problems, 'problems': problems, 'now': time.time()}
+            'inputs': [f for f in files if f['complete']], 'cameras': cameras, 'audio': audio, 'main': main,
+            'length': round(sum((f['probe'] or {}).get('duration', 0) for f in used), 1),
+            'ready': not problems, 'problems': problems, 'warnings': warnings, 'now': time.time()}
 
 
 def selection(job_id):
@@ -233,17 +450,14 @@ def selection(job_id):
         who = (f['device']+"'s ") if f['device'] else ''
         raise ValueError('%s%s is still uploading (%d%%). Wait for it to finish or remove it.'
                          % (who, f['original'], 100*f['received']//max(1, f['expected'])))
-    files = {f['fid']: f for f in state['files']}
-    if not state['mix']:
-        raise ValueError('Add the mix: the audio recording of the set.')
-    cameras = [f for f in state['files'] if f['kind'] == 'video']
-    if not cameras:
-        raise ValueError('Add at least one camera video.')
-    labelled = []
-    for index, f in enumerate(cameras):
-        labelled.append({'upload': f['name'], 'label': f['label'] or 'Camera '+chr(65+index)})
-    main = next((i for i, f in enumerate(cameras) if f['fid'] == state['main']), 0)
-    return {'audio': {'upload': files[state['mix']]['name']}, 'cameras': labelled, 'main': main}
+    if state['problems']:
+        raise ValueError(state['problems'][0])
+    files = {f['fid'] or f['name']: f for f in state['files']}
+    audio = [{'upload': files[a['fid']]['name']} for a in state['audio'] if not a['skip']]
+    cameras = [{'label': cam['label'], 'clips': [{'upload': files[fid]['name']} for fid in cam['files']]}
+               for cam in state['cameras']]
+    main = next((i for i, cam in enumerate(state['cameras']) if cam['key'] == state['main']), 0)
+    return {'audio': audio, 'cameras': cameras, 'main': main}
 
 
 def register_file(job_id, name, size, client='', device=''):
@@ -264,36 +478,73 @@ def register_file(job_id, name, size, client='', device=''):
         for f in current:
             if f['fid'] and client and f['client'] == client and f['original'] == clean and f['expected'] == size:
                 return f
-        if kind == 'video' and sum(1 for f in current if f['kind'] == 'video') >= MAX_CAMERAS:
-            raise ValueError(f'A shared edit holds up to {MAX_CAMERAS} cameras. Remove one first.')
+        if kind == 'video' and sum(1 for f in current if f['kind'] == 'video') >= MAX_CLIPS:
+            raise ValueError(f'A shared edit holds up to {MAX_CLIPS} camera clips. Remove one first.')
+        if kind == 'audio' and sum(1 for f in current if f['kind'] == 'audio') >= MAX_PARTS:
+            raise ValueError(f'A shared edit holds up to {MAX_PARTS} audio parts. Remove one first.')
         pending = sum(max(0, f['expected']-f['received']) for f in current if not f['complete'])
         if shutil.disk_usage(folder).free < size+pending+MARGIN:
             raise ValueError('The server does not have enough free space for this file.')
         fid = secrets.token_hex(4)
         stored = f'{fid}-{clean}'
-        cameras = sum(1 for f in current if f['kind'] == 'video')
-        write_meta(meta_file(folder, stored), {'fid': fid, 'stored': stored, 'original': clean, 'size': size, 'kind': kind,
-                                               'client': client, 'device': device, 'created': time.time(),
-                                               'label': 'Camera '+chr(65+cameras % 26) if kind == 'video' else ''})
+        meta = {'fid': fid, 'stored': stored, 'original': clean, 'size': size, 'kind': kind,
+                'client': client, 'device': device, 'created': time.time()}
+        if kind == 'video':
+            # Until the file arrives, guess from who sent it and its name; the probe confirms or corrects it.
+            meta['group'] = choose_group(meta, [{**f, 'probe': None} for f in current])
+        write_meta(meta_file(folder, stored), meta)
     update(job_id)
     return next(f for f in entries(job_id) if f['fid'] == fid)
 
 
-def set_label(job_id, fid, label):
+def finished(job_id, stored):
+    """A file just arrived in full: probe it, then settle which camera it belongs to."""
     folder = job_dir(job_id)/'inputs'
+    path = meta_file(folder, stored)
+    meta = read_meta(path)
+    if not meta:
+        return
+    probe = inspect(folder/stored, meta.get('kind') or 'video')
     with _meta_lock:
-        for path in folder.glob('.*.json'):
-            meta = read_meta(path)
-            if meta and meta['fid'] == fid:
-                meta['label'] = ' '.join(str(label or '').split())[:40]
-                write_meta(path, meta)
-                update(job_id)
-                return
-    raise LookupError('That file was removed from the shared edit.')
+        meta = read_meta(path)
+        if not meta:
+            return
+        meta['probe'] = probe
+        if meta.get('kind') == 'video' and not meta.get('manual') and not probe.get('error'):
+            others = [m for fid, (_, m) in metas(job_id).items() if fid != meta['fid']]
+            members = [m for m in others if m.get('group') == meta.get('group') and m.get('kind') == 'video']
+            if not meta.get('group') or not fits(meta, members):
+                meta['group'] = choose_group(meta, others)
+        write_meta(path, meta)
+    update(job_id)
 
 
-def set_draft(job_id, name=None, main=None, mix=None):
-    """Shared settings for the room: its name, the main camera and which audio file is the mix."""
+def set_file(job_id, fid, group=None, label=None):
+    """Move a clip to another camera ('new' for a camera of its own) or rename a legacy per-file label."""
+    if group is not None:
+        files = entries(job_id)
+        if group == 'new':
+            taken = {f['group'] for f in files if f['kind'] == 'video' and f['group'] and f['fid'] != fid}
+            free = [chr(65+i) for i in range(MAX_CAMERAS) if chr(65+i) not in taken]
+            if not free:
+                raise ValueError(f'There are already {MAX_CAMERAS} cameras. Move this clip to one of them.')
+            group = free[0]
+        if not re.fullmatch(r'[A-H]', group):
+            raise ValueError('Choose a camera from A to H.')
+        target = next((f for f in files if f['fid'] == fid), None)
+        if not target or target['kind'] != 'video':
+            raise LookupError('That clip was removed from the shared edit.')
+        edit_meta(job_id, fid, group=group, manual=True)
+    if label is not None:
+        edit_meta(job_id, fid, label=' '.join(str(label).split())[:40])
+
+
+def set_label(job_id, fid, label):
+    set_file(job_id, fid, label=label)
+
+
+def set_draft(job_id, name=None, main=None, label=None, audio_order=None, skip=None, use=None):
+    """Shared settings for the room: its name, the main camera, camera names and the order of the mix parts."""
     with connect(True) as db:
         row = db.execute('SELECT * FROM multicam_jobs WHERE id=?', (job_id,)).fetchone()
         if not row:
@@ -302,17 +553,32 @@ def set_draft(job_id, name=None, main=None, mix=None):
             raise ValueError('This edit has already started.')
         config = json.loads(row['config'] or '{}')
         files = entries(job_id)
+        groups = {f['group'] for f in files if f['kind'] == 'video' and f['group']}
+        audio = {f['fid'] or f['name'] for f in files if f['kind'] == 'audio'}
         if main is not None:
-            if not any(f['fid'] == main and f['kind'] == 'video' for f in files):
-                raise LookupError('That camera was removed from the shared edit.')
+            if main not in groups:
+                raise LookupError('That camera has no clips any more.')
             config['main'] = main
-        if mix is not None:
-            if not any(f['fid'] == mix and f['kind'] == 'audio' for f in files):
-                raise LookupError('That audio file was removed from the shared edit.')
-            config['mix'] = mix
-        label = ' '.join(str(name).split())[:80] if name is not None else row['name']
+        if label is not None:
+            key, text = label
+            if key not in groups:
+                raise LookupError('That camera has no clips any more.')
+            config.setdefault('labels', {})[key] = ' '.join(str(text).split())[:40] or 'Camera '+key
+        if audio_order is not None:
+            if set(audio_order) - audio:
+                raise LookupError('One of those audio parts was removed from the shared edit.')
+            config['audio_order'] = list(dict.fromkeys(audio_order))
+        for fid, value in ((skip, True), (use, False)):
+            if fid is None:
+                continue
+            if fid not in audio:
+                raise LookupError('That audio part was removed from the shared edit.')
+            skipped = set(config.get('audio_skip') or [])
+            skipped = skipped | {fid} if value else skipped - {fid}
+            config['audio_skip'] = sorted(skipped)
+        title = ' '.join(str(name).split())[:80] if name is not None else row['name']
         db.execute('UPDATE multicam_jobs SET name=?,config=?,updated_at=? WHERE id=?',
-                   (label or row['name'], json.dumps(config), time.time(), job_id))
+                   (title or row['name'], json.dumps(config), time.time(), job_id))
 
 
 def delete_input(job_id, name):
@@ -321,12 +587,11 @@ def delete_input(job_id, name):
     if row['status'] != 'draft':
         raise ValueError('Inputs can only be changed before the edit starts.')
     folder = (job_dir(job_id)/'inputs').resolve()
-    fid = ''
     if re.fullmatch(r'[a-f0-9]{8}', name or ''):
-        meta = next((m for m in (read_meta(p) for p in folder.glob('.*.json')) if m and m['fid'] == name), None)
-        if not meta:
+        found = metas(job_id).get(name)
+        if not found:
             raise LookupError('Uploaded file not found in this draft.')
-        clean, fid = meta['stored'], name
+        clean = found[1]['stored']
     else:
         clean = safe_name(name)
     final, part, meta_path = (folder/clean).resolve(), folder/('.'+clean+'.part'), meta_file(folder, clean)
@@ -341,14 +606,7 @@ def delete_input(job_id, name):
     if not removed:
         raise LookupError('Uploaded file not found in this draft.')
     _upload_locks.pop(str(part), None)
-    config = json.loads(row['config'] or '{}')
-    stale = [k for k in ('main', 'mix') if fid and config.get(k) == fid]
-    if stale:
-        for k in stale:
-            config.pop(k)
-        update(job_id, config=json.dumps(config))
-    else:
-        update(job_id)
+    update(job_id)
     return inputs(job_id)
 
 
@@ -392,6 +650,8 @@ async def receive_chunk(job_id, name, offset, stream, final=False, fid=None):
                 raise ValueError('The upload came out the wrong size, so it was discarded. Add the file again.')
             part.replace(target)
             _upload_locks.pop(str(part), None)
+            if meta:
+                await asyncio.to_thread(finished, job_id, name)
         return {'received': have+written, 'complete': final, 'name': name}
 
 
@@ -413,22 +673,59 @@ def resolve(job_id, ref):
     return path
 
 
+def ref_of(item):
+    return {'upload': item['upload']} if item.get('upload') else {'source': item['source']}
+
+
+def normalise(raw):
+    """Today's shape for audio and cameras: a list of audio parts, and cameras that each hold a list of clips.
+
+    Edits saved before parts and multi-clip cameras existed used one audio file and one file per camera.
+    """
+    audio = raw.get('audio')
+    audio = audio if isinstance(audio, list) else [audio] if audio else []
+    cameras = []
+    for camera in raw.get('cameras') or []:
+        if not isinstance(camera, dict):
+            raise ValueError('Choose the files for this edit.')
+        clips = camera.get('clips') if isinstance(camera.get('clips'), list) else [camera]
+        cameras.append({'label': camera.get('label'), 'clips': clips})
+    return audio, cameras
+
+
 def validate(job_id, raw):
-    audio = resolve(job_id, raw.get('audio'))
-    if audio.suffix.lower() not in AUDIO:
-        raise ValueError('The mix must be WAV, AIFF, FLAC, MP3 or M4A.')
-    cameras = raw.get('cameras') or []
-    if not isinstance(cameras, list) or not 1 <= len(cameras) <= MAX_CAMERAS:
+    audio_refs, camera_refs = normalise(raw)
+    if not 1 <= len(audio_refs) <= MAX_PARTS:
+        raise ValueError(f'Add the mix: 1 to {MAX_PARTS} audio parts.')
+    seen = set()
+    audio = []
+    for ref in audio_refs:
+        path = resolve(job_id, ref)
+        if path.suffix.lower() not in AUDIO:
+            raise ValueError('The mix must be WAV, AIFF, FLAC, MP3 or M4A.')
+        if str(path) in seen:
+            raise ValueError('Each audio part can only be added once.')
+        seen.add(str(path))
+        audio.append(ref_of(ref))
+    if not 1 <= len(camera_refs) <= MAX_CAMERAS:
         raise ValueError(f'Add 1 to {MAX_CAMERAS} camera videos.')
     clean = []
-    for index, camera in enumerate(cameras):
-        path = resolve(job_id, camera)
-        if path.suffix.lower() not in VIDEO:
-            raise ValueError('Camera videos must be MP4 or MOV.')
+    for index, camera in enumerate(camera_refs):
+        clips = []
+        if not camera['clips']:
+            raise ValueError('Each camera needs at least one clip.')
+        for clip in camera['clips']:
+            path = resolve(job_id, clip)
+            if path.suffix.lower() not in VIDEO:
+                raise ValueError('Camera videos must be MP4 or MOV.')
+            if str(path) in seen:
+                raise ValueError('Each camera video can only be added once.')
+            seen.add(str(path))
+            clips.append(ref_of(clip))
         label = ' '.join(str(camera.get('label') or '').split())[:40] or 'Camera '+chr(65+index)
-        clean.append({**({'upload': camera['upload']} if camera.get('upload') else {'source': camera['source']}), 'label': label})
-    if len({str(resolve(job_id, cam)) for cam in clean}) != len(clean):
-        raise ValueError('Each camera video can only be added once.')
+        clean.append({'label': label, 'clips': clips})
+    if sum(len(cam['clips']) for cam in clean) > MAX_CLIPS:
+        raise ValueError(f'Use at most {MAX_CLIPS} camera clips.')
     main = raw.get('main', 0)
     count = raw.get('clips', 12)
     if type(main) is not int or not 0 <= main < len(clean):
@@ -453,8 +750,7 @@ def validate(job_id, raw):
     if len(remove_ranges) > 100:
         raise ValueError('Use at most 100 spoken ranges.')
     options = {
-        'audio': {'upload': raw['audio']['upload']} if raw['audio'].get('upload') else {'source': raw['audio']['source']},
-        'cameras': clean, 'main': main, 'clips': count, 'full': full,
+        'audio': audio, 'cameras': clean, 'main': main, 'clips': count, 'full': full,
         'youtube': bool(raw.get('youtube', True)) and full, 'queue': queue,
         'mode': raw.get('mode') if raw.get('mode') in ('mix', 'next') else 'mix',
         'pace': raw.get('pace') if raw.get('pace') in PACE else 'balanced',
@@ -622,8 +918,9 @@ def output_name(name):
     return clean if clean and clean[0].isalnum() else 'Multicam edit'
 
 
-def command(job_id, options, cameras, guide, workdir, name):
-    project = {'cameras': [{'id': cam['id'], 'label': cam['label'], 'clips': [{'path': cam['path'], 'framing': {'mode': 'fit'}}]}
+def command(job_id, options, cameras, guide, workdir, name, breaks=()):
+    project = {'cameras': [{'id': cam['id'], 'label': cam['label'],
+                            'clips': [{'path': path, 'framing': {'mode': 'fit'}} for path in cam['paths']]}
                            for cam in cameras],
                'shot_overrides': guide.get('force_cameras', [])}
     (workdir/'project.json').write_text(json.dumps(project), encoding='utf-8')
@@ -644,7 +941,7 @@ def command(job_id, options, cameras, guide, workdir, name):
         args += ['--clips-only']
     if options.get('trim_talk'):
         args += ['--auto-trim-talk']
-    for a, b in options.get('remove_ranges', []):
+    for a, b in list(options.get('remove_ranges', [])) + list(breaks):
         args += ['--full-exclude', f'{a},{b}', '--clip-exclude', f'{a},{b}']
     for key, flag in (('drops', '--drop'), ('breakdowns', '--breakdown'), ('no_clips', '--clip-exclude')):
         for a, b in guide.get(key, []):
@@ -667,6 +964,7 @@ class Progress:
         self.job_id, self.value, self.stage = job_id, 0.0, 'Starting'
         self.current = None
         self.lines = []
+        self.skipped = []
         self.saved = 0
 
     def feed(self, line):
@@ -674,6 +972,10 @@ class Progress:
         if not line:
             return
         self.lines = (self.lines + [line])[-200:]
+        if line.startswith('PARTS: '):
+            self.stage, self.value = line[7:][:120], max(self.value, 0.02)
+        if line.startswith('SKIPPED: '):
+            self.skipped.append(line[9:][:300])
         for marker, stage, value in PROGRESS:
             if line.startswith(marker) or line.startswith('  '+marker):
                 self.stage, self.value = stage, max(self.value, value)
@@ -707,40 +1009,106 @@ def stop_process(proc):
             pass
 
 
+def follow(proc, job_id, progress):
+    """Feed a running process's output to the progress bar. True when someone cancelled it."""
+    for line in proc.stdout:
+        progress.feed(line)
+        if get(job_id)['status'] == 'cancelling':
+            stop_process(proc)
+            proc.wait()
+            return True
+    proc.wait()
+    return False
+
+
+def launch(args):
+    return subprocess.Popen(args, cwd=str(ENGINE.parent), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, encoding='utf-8', errors='replace', start_new_session=True,
+                            env={**os.environ, 'PYTHONUNBUFFERED': '1', 'PYTHONUTF8': '1'})
+
+
+def failure(progress, fallback):
+    return next((l[7:] for l in reversed(progress.lines) if l.startswith('ERROR: ')), '') or fallback
+
+
+def timeline(report):
+    """Map a time on the mix as people hear it (parts back to back) onto the joined file, which keeps the breaks."""
+    parts = report['parts']
+
+    def at(t):
+        heard = 0.0
+        for index, part in enumerate(parts):
+            if t < heard + part['duration'] or index == len(parts) - 1:
+                return round(part['start'] + min(max(0.0, t - heard), part['duration']), 3)
+            heard += part['duration']
+        return t
+    return at
+
+
+def shift_guide(guide, at):
+    for key in ('drops', 'breakdowns', 'no_clips'):
+        guide[key] = [[at(a), at(b)] for a, b in guide.get(key, [])]
+    guide['force_cameras'] = [{**f, 'start': at(f['start']), 'end': at(f['end'])} for f in guide.get('force_cameras', [])]
+    return guide
+
+
 def run(job_id):
     row = get(job_id)
     options = json.loads(row['config'])
     workdir = job_dir(job_id)
     update(job_id, status='running', stage='Getting ready', progress=0.01, message='')
+    joined = workdir/'mix.wav'
     try:
-        options['_audio'] = resolve(job_id, options['audio'])
-        cameras = [{'id': chr(65+i), 'label': cam['label'], 'path': str(resolve(job_id, cam))} for i, cam in enumerate(options['cameras'])]
-        duration = audio_duration(options['_audio'])
+        audio_refs, camera_refs = normalise(options)
+        parts = [resolve(job_id, ref) for ref in audio_refs]
+        cameras = [{'id': chr(65+i), 'label': cam['label'], 'paths': [str(resolve(job_id, clip)) for clip in cam['clips']]}
+                   for i, cam in enumerate(camera_refs)]
+        progress = Progress(job_id)
+        breaks, report, at = [], None, (lambda t: t)
+        if len(parts) > 1:
+            update(job_id, stage=f'Joining {len(parts)} audio parts')
+            report_path = workdir/'parts.json'
+            args = [sys.executable, str(ENGINE.parent/'parts.py'), '--out', str(joined), '--report', str(report_path)]
+            for path in parts:
+                args += ['--audio', str(path)]
+            for cam in cameras:
+                for path in cam['paths']:
+                    args += ['--camera', path]
+            proc = launch(args)
+            if follow(proc, job_id, progress):
+                progress.save()
+                update(job_id, status='cancelled', stage='Cancelled', message='Cancelled. Press Retry to start again.')
+                return
+            if proc.returncode or not report_path.is_file():
+                raise RuntimeError(failure(progress, 'Joining the audio parts failed. Check the log below.'))
+            report = json.loads(report_path.read_text(encoding='utf-8'))
+            breaks, at = report['silences'], timeline(report)
+            options['_audio'] = joined
+            heard = sum(p['duration'] for p in report['parts'])
+        else:
+            options['_audio'] = parts[0]
+            heard = audio_duration(parts[0])
+        options['remove_ranges'] = [[at(a), at(b)] for a, b in options.get('remove_ranges', [])]
         update(job_id, stage='Reading your notes' if options['notes'] else 'Getting ready')
-        guide = guidance(options, [{'id': cam['id'], 'label': cam['label']} for cam in cameras], duration)
+        guide = shift_guide(guidance(options, [{'id': cam['id'], 'label': cam['label']} for cam in cameras], heard), at)
         name = output_name(row['name'])
         shutil.rmtree(workdir/'out', ignore_errors=True)
-        args = command(job_id, options, cameras, guide, workdir, name)
-        progress = Progress(job_id)
-        proc = subprocess.Popen(args, cwd=str(ENGINE.parent), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, encoding='utf-8', errors='replace', start_new_session=True,
-                                env={**os.environ, 'PYTHONUNBUFFERED': '1', 'PYTHONUTF8': '1'})
-        cancelled = False
-        for line in proc.stdout:
-            progress.feed(line)
-            if get(job_id)['status'] == 'cancelling':
-                cancelled = True
-                stop_process(proc)
-                break
-        proc.wait()
+        args = command(job_id, options, cameras, guide, workdir, name, breaks)
+        proc = launch(args)
+        cancelled = follow(proc, job_id, progress)
         progress.save()
         if cancelled:
             update(job_id, status='cancelled', stage='Cancelled', message='Cancelled. Press Retry to start again.')
             return
         if proc.returncode:
-            error = next((l[7:] for l in reversed(progress.lines) if l.startswith('ERROR: ')), '')
-            raise RuntimeError(error or 'The editing engine stopped unexpectedly. Check the log below.')
+            raise RuntimeError(failure(progress, 'The editing engine stopped unexpectedly. Check the log below.'))
         result = deliver(job_id, row['name'], options, workdir/'out', name, guide)
+        close = lambda r: any(abs(r[0]-a) < 0.01 and abs(r[1]-b) < 0.01 for a, b in breaks)
+        result['removed_ranges'] = [r for r in result.get('removed_ranges', []) if not close(r)]
+        result['skipped'] = progress.skipped
+        if report:
+            result['parts'] = len(report['parts'])
+            result['breaks'] = [g['seconds'] for g in report['gaps']]
         update(job_id, status='done', stage='Finished', progress=1, result=json.dumps(result),
                message=summary(result))
         event('Multicam edit finished: '+row['name']+'. '+summary(result))
@@ -751,6 +1119,8 @@ def run(job_id):
         from . import notifications
         notifications.enqueue('multicam-error:'+job_id, f'Multicam edit "{row["name"]}" failed: {message}',
                               title='Reelflow · Multicam failed', priority='high', tags='warning,movie_camera')
+    finally:
+        joined.unlink(missing_ok=True)
 
 
 def summary(result):
@@ -761,6 +1131,12 @@ def summary(result):
     if result.get('full'):
         bits.append('full edit added to YouTube review' if result.get('youtube') else 'full edit ready to download')
     note = ' and '.join(bits) + '.' if bits else 'Nothing was rendered.'
+    if result.get('parts', 0) > 1:
+        cut = [g for g in result.get('breaks', []) if g]
+        note += f" Joined {result['parts']} audio parts" + (f", cutting {len(cut)} recorder break{'s' if len(cut) != 1 else ''}." if cut else '.')
+    if result.get('skipped'):
+        n = len(result['skipped'])
+        note += f" {n} camera clip{'s' if n != 1 else ''} could not be lined up with the mix and {'were' if n != 1 else 'was'} left out."
     if result.get('youtube_note'):
         note += ' ' + result['youtube_note']
     return note[0].upper() + note[1:]
@@ -861,9 +1237,9 @@ def control(job_id, action):
         if not options.get('audio'):
             raise ValueError('Start this edit from the form.')
         try:
-            resolve(job_id, options['audio'])
-            for cam in options['cameras']:
-                resolve(job_id, cam)
+            audio, cameras = normalise(options)
+            for ref in audio + [clip for cam in cameras for clip in cam['clips']]:
+                resolve(job_id, ref)
         except ValueError as exc:
             raise ValueError(str(exc)+' Start a new edit with the files.') from None
         update(job_id, status='queued', stage='Queued', progress=0, message='')

@@ -188,13 +188,21 @@ test('schedule diagnostics, tiktok workspace, and multicam shared drafts render 
     const ttAutoHtml = tiktokWorkspace({jobs:[], more:false, connected:true, auto_approve:true, mirror_grid:true, mirrors:{linked:1}});
     const ttManualHtml = tiktokWorkspace({jobs:[], more:false, connected:true, auto_approve:false, mirror_grid:true, mirrors:{waiting:2}});
     mcRoomId = 'abcdef0123456789';
-    mcData = {jobs:[{id:'abcdef0123456789', name:'Mojo Set', status:'draft', progress:0, draft:{files:3, cameras:1, mix:true, uploading:1, devices:['Sam iPhone']}, result:{}},
+    mcData = {jobs:[{id:'abcdef0123456789', name:'Mojo Set', status:'draft', progress:0, draft:{files:6, cameras:2, clips:3, parts:2, mix:true, uploading:1, devices:['Sam iPhone']}, result:{}},
                     {id:'1111111111111111', name:'Done Set', status:'done', progress:1, result:{removed_ranges:[[10,45],[120,160]]}}], sources:[], source_folder:'/footage/multicam', chunk:67108864};
-    mcRoom = {id:'abcdef0123456789', name:'Mojo Set', status:'draft', started:false, mix:'aaaa0001', main:'bbbb0002', files:[
-      {fid:'aaaa0001', name:'aaaa0001-set.wav', original:'set.wav', size:10485760, expected:10485760, received:10485760, complete:true, active:false, kind:'audio', label:'', device:'MacBook', client:'other-client-0001', created:1},
-      {fid:'bbbb0002', name:'bbbb0002-wide.mp4', original:'wide.mp4', size:20971520, expected:20971520, received:20971520, complete:true, active:false, kind:'video', label:'Wide', device:'Sam iPhone', client:'other-client-0002', created:2},
-      {fid:'cccc0003', name:'cccc0003-booth.mp4', original:'booth.mp4', size:40000000, expected:40000000, received:10000000, complete:false, active:true, kind:'video', label:'Booth', device:'Dan Pixel', client:'other-client-0003', created:3},
-      {fid:'dddd0004', name:'dddd0004-dj.mp4', original:'dj.mp4', size:40000000, expected:40000000, received:20000000, complete:false, active:false, kind:'video', label:'DJ', device:'Pixel 2', client:'other-client-0004', created:4}]};
+    mcRoom = {id:'abcdef0123456789', name:'Mojo Set', status:'draft', started:false, main:'B', length:3700,
+      audio:[{fid:'aaaa0001', part:1, skip:false}, {fid:'aaaa0005', part:2, skip:false}, {fid:'aaaa0006', part:0, skip:true}],
+      cameras:[{key:'A', label:'Wide', files:['bbbb0002'], devices:['Sam iPhone'], duration:600},
+               {key:'B', label:'Booth', files:['cccc0003', 'dddd0004'], devices:['Dan Pixel', 'Pixel 2'], duration:1200}],
+      warnings:['Booth has clips filmed at the same time (booth.mp4 and dj.mp4). Only one can be shown at a time: move one to its own camera.'],
+      problems:['booth.mp4 is still uploading (25%).', 'dj.mp4 is still uploading (50%).'],
+      files:[
+      {fid:'aaaa0001', name:'aaaa0001-Part1.wav', original:'Part1.wav', size:10485760, expected:10485760, received:10485760, complete:true, active:false, kind:'audio', group:'', device:'MacBook', client:'other-client-0001', created:1, probe:{duration:1800, sound:true}},
+      {fid:'aaaa0005', name:'aaaa0005-Part2.wav', original:'Part2.wav', size:10485760, expected:10485760, received:10485760, complete:true, active:false, kind:'audio', group:'', device:'MacBook', client:'other-client-0001', created:1, probe:{duration:1900, sound:true}},
+      {fid:'aaaa0006', name:'aaaa0006-phone.m4a', original:'phone.m4a', size:1048576, expected:1048576, received:1048576, complete:true, active:false, kind:'audio', group:'', device:'MacBook', client:'other-client-0001', created:1, probe:{duration:60, sound:true}},
+      {fid:'bbbb0002', name:'bbbb0002-wide.mp4', original:'wide.mp4', size:20971520, expected:20971520, received:20971520, complete:true, active:false, kind:'video', group:'A', device:'Sam iPhone', client:'other-client-0002', created:2, probe:{duration:600, sound:true}},
+      {fid:'cccc0003', name:'cccc0003-booth.mp4', original:'booth.mp4', size:40000000, expected:40000000, received:10000000, complete:false, active:true, kind:'video', group:'B', device:'Dan Pixel', client:'other-client-0003', created:3, probe:null},
+      {fid:'dddd0004', name:'dddd0004-dj.mp4', original:'dj.mp4', size:40000000, expected:40000000, received:20000000, complete:false, active:false, kind:'video', group:'B', device:'Pixel 2', client:'other-client-0004', created:4, probe:null}]};
     const mcHtml = multicamView(mcData);
     mcRoomId = null; mcRoom = null;
     const mcStartHtml = multicamView(mcData);
@@ -206,8 +214,17 @@ test('schedule diagnostics, tiktok workspace, and multicam shared drafts render 
   assert.match(out.ttAutoHtml, /Build from footage/);
   assert.match(out.ttManualHtml, /require your OK/);
   assert.match(out.mcHtml, /Add files/);
-  assert.match(out.mcHtml, /Mix added/);
-  assert.match(out.mcHtml, /1 camera ready/);
+  assert.match(out.mcHtml, /Mix in 2 parts/);
+  assert.match(out.mcHtml, /2 cameras · 3 clips/);
+  assert.match(out.mcHtml, /Part 1 of 2/);
+  assert.match(out.mcHtml, /Part 2 of 2/);
+  assert.match(out.mcHtml, /Not used/);
+  assert.match(out.mcHtml, /data-mc-up="aaaa0005"/);
+  assert.match(out.mcHtml, /recorder was stopped between parts/);
+  assert.match(out.mcHtml, /<option value="B" selected>Booth<\/option>/);
+  assert.match(out.mcHtml, /New camera/);
+  assert.match(out.mcHtml, /filmed at the same time/);
+  assert.match(out.mcHtml, /2 clips · 20:00 · Dan Pixel, Pixel 2/);
   assert.match(out.mcHtml, /2 uploading/);
   assert.match(out.mcHtml, /Dan Pixel is sending this/);
   assert.match(out.mcHtml, /Paused at 50%\. Pixel 2 needs to open ReelFlow again/);
@@ -215,7 +232,7 @@ test('schedule diagnostics, tiktok workspace, and multicam shared drafts render 
   assert.match(out.mcHtml, /Start when uploads finish/);
   assert.match(out.mcStartHtml, /Edits waiting for files/);
   assert.match(out.mcStartHtml, /data-mc-join="abcdef0123456789"[^>]*>Join/);
-  assert.match(out.mcStartHtml, /1 camera · 1 uploading · Sam iPhone/);
+  assert.match(out.mcStartHtml, /Mix in 2 parts · 2 cameras · 3 clips · 1 uploading · Sam iPhone/);
   assert.match(out.mcHtml, /2 spoken gaps cut \(1m 15s\)/);
 });
 

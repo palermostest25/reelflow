@@ -1515,13 +1515,39 @@ def main(argv=None):
               f"format: {args.aspect} {args.size[0]}x{args.size[1]} {args.codec}", flush=True)
         print("Preparing audio bounce for correlation …", flush=True)
         reference = extract_audio(bounce, work / "bounce.f32")
-        for c in cameras:
-            synchronise(c, reference, work, offsets, drifts, not args.no_drift)
+        # One clip that cannot be placed (filmed while the recorder was off, no sound, another
+        # night's footage) must not sink the whole edit: skip it and say so. Only fail when nothing syncs.
+        kept, kept_previews = [], []
+        for c, preview in zip(cameras, previews):
+            try:
+                synchronise(c, reference, work, offsets, drifts, not args.no_drift)
+            except RuntimeError as exc:
+                if len(cameras) == 1:
+                    raise
+                reason = str(exc).strip().splitlines()[0] if str(exc).strip() else "could not be synced"
+                print(f"SKIPPED: {c.path.name}: {reason}", flush=True)
+                continue
             c.first = max(0, min(total, math.ceil(c.offset * args.fps - 1e-7)))
             end = c.offset + c.rate*c.duration
             c.last = max(0, min(total, math.floor(end * args.fps + 1e-7)))
             if end >= duration-1e-7:
                 c.last = total
+            if c.last <= c.first:
+                print(f"SKIPPED: {c.path.name}: recorded outside the mix (no overlap with the audio)", flush=True)
+                continue
+            kept.append(c)
+            kept_previews.append(preview)
+        if not kept:
+            raise RuntimeError("No camera clip could be synced to the mix. Check that the cameras recorded sound "
+                               "and that the mix is from the same set.")
+        cameras, previews = kept, kept_previews
+        angles = [c.angle for c in cameras]
+        if args.main_camera not in angles:
+            print(f"WARNING: main camera {args.main_camera} had no usable clips; using {angles[0]}", flush=True)
+            args.main_camera = angles[0]
+        if args.shot_overrides:
+            args.shot_overrides = [o for o in args.shot_overrides if o["camera_id"] in angles]
+            shot_overrides = args.shot_overrides
         args.music = None
         if args.planner == "smart" or args.clips:
             print("Analysing the music: tempo, bars, breakdowns and drops …", flush=True)

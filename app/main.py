@@ -1140,15 +1140,24 @@ class MulticamFile(BaseModel):
     client: str = Field(default='',max_length=60)
     device: str = Field(default='',max_length=60)
 
+class MulticamCameraName(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    key: str = Field(pattern=r'^[A-H]$')
+    text: str = Field(max_length=60)
+
 class MulticamDraft(BaseModel):
     model_config = ConfigDict(extra='forbid')
     name: str | None = Field(default=None,max_length=80)
-    main: str | None = Field(default=None,max_length=16)
-    mix: str | None = Field(default=None,max_length=16)
+    main: str | None = Field(default=None,pattern=r'^[A-H]$')
+    label: MulticamCameraName | None = None
+    audio_order: list[str] | None = Field(default=None,max_length=64)
+    skip: str | None = Field(default=None,max_length=200)
+    use: str | None = Field(default=None,max_length=200)
 
-class MulticamLabel(BaseModel):
+class MulticamFilePatch(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    label: str = Field(max_length=60)
+    group: str | None = Field(default=None,pattern=r'^([A-H]|new)$')
+    label: str | None = Field(default=None,max_length=60)
 
 @app.get('/api/multicam/jobs/{job_id}/inputs')
 def multicam_inputs(job_id: str):
@@ -1164,13 +1173,14 @@ def multicam_register(job_id: str, body: MulticamFile):
 @app.patch('/api/multicam/jobs/{job_id}')
 def multicam_patch(job_id: str, body: MulticamDraft):
     from . import multicam
-    multicam_call(multicam.set_draft, job_id, body.name, body.main, body.mix)
+    multicam_call(multicam.set_draft, job_id, body.name, body.main,
+                  (body.label.key, body.label.text) if body.label else None, body.audio_order, body.skip, body.use)
     return multicam_call(multicam.draft_state, job_id)
 
 @app.patch('/api/multicam/jobs/{job_id}/files/{fid}')
-def multicam_label(job_id: str, fid: str, body: MulticamLabel):
+def multicam_file(job_id: str, fid: str, body: MulticamFilePatch):
     from . import multicam
-    multicam_call(multicam.set_label, job_id, fid, body.label)
+    multicam_call(multicam.set_file, job_id, fid, body.group, body.label)
     return multicam_call(multicam.draft_state, job_id)
 
 @app.delete('/api/multicam/jobs/{job_id}/inputs/{name}')

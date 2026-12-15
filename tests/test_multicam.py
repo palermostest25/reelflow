@@ -1,5 +1,6 @@
 """Multicam tab: chunked uploads, validation, AI notes, engine command, progress and a real edit."""
 import json
+from pathlib import Path
 import shutil
 import subprocess
 import time
@@ -89,7 +90,7 @@ def test_engine_command_carries_the_choices(tmp_path):
     job = multicam.create('Late set!')
     options = {'main': 1, 'pace': 'energetic', 'seed': 7, 'quality': '1080', 'looks': 'auto', 'clips': 12, 'full': False,
                '_audio': tmp_path/'mix.wav'}
-    cameras = [{'id': 'A', 'label': 'Wide', 'path': '/x/a.mp4'}, {'id': 'B', 'label': 'Booth', 'path': '/x/b.mp4'}]
+    cameras = [{'id': 'A', 'label': 'Wide', 'paths': ['/x/a.mp4', '/x/a2.mp4']}, {'id': 'B', 'label': 'Booth', 'paths': ['/x/b.mp4']}]
     guide = {'pace': 2.0, 'drops': [[60, 90]], 'no_clips': [[0, 30]], 'force_cameras': [{'start': 5, 'end': 9, 'camera_id': 'A'}]}
     args = multicam.command(job, options, cameras, guide, tmp_path, multicam.output_name('Late set!'))
     joined = ' '.join(args)
@@ -98,6 +99,7 @@ def test_engine_command_carries_the_choices(tmp_path):
     assert '--clip-filters auto' in joined and '--engine 2' in joined and '--output-name Late set' in joined
     project = json.loads((tmp_path/'project.json').read_text())
     assert [cam['id'] for cam in project['cameras']] == ['A', 'B'] and project['shot_overrides'][0]['camera_id'] == 'A'
+    assert [c['path'] for c in project['cameras'][0]['clips']] == ['/x/a.mp4', '/x/a2.mp4']
 
 def test_manual_spoken_ranges_reach_full_and_short_outputs(tmp_path):
     job = multicam.create('Shared set')
@@ -108,7 +110,7 @@ def test_manual_spoken_ranges_reach_full_and_short_outputs(tmp_path):
         'remove_ranges':'12:30-13:15\n1:02:00-1:03:10','trim_talk':True})
     assert options['remove_ranges'] == [(750,795),(3720,3790)]
     options['_audio'] = inputs/'mix.wav'
-    args = multicam.command(job,options,[{'id':'A','label':'Wide','path':str(inputs/'wide.mp4')}],{},tmp_path,'Shared set')
+    args = multicam.command(job,options,[{'id':'A','label':'Wide','paths':[str(inputs/'wide.mp4')]}],{},tmp_path,'Shared set')
     assert '--auto-trim-talk' in args
     assert args.count('--full-exclude') == args.count('--clip-exclude') == 2
     with pytest.raises(ValueError,match='spoken range'):
@@ -190,7 +192,68 @@ def test_a_real_multicam_edit_lands_in_the_library(tmp_path):
     assert not any((multicam.job_dir(job)/'inputs').iterdir())  # Uploaded sources are cleaned up.
 
 
-def test_four_phones_can_fill_one_shared_room_at_once():
+@needs_ffmpeg
+def test_a_mix_in_parts_with_a_moving_camera_and_a_stray_clip_makes_one_edit(tmp_path):
+    """The recorder was stopped for 6 s between parts; the wide camera rolled straight through; the booth
+    phone was stopped and moved (two clips); someone filmed a few seconds during the break (cannot sync)."""
+    set_settings(multicam_enabled=True)
+    job = multicam.create('Parts night')
+    inputs = multicam.job_dir(job)/'inputs'
+    night = tmp_path/'night.wav'
+    music(night, 72)
+    with wave.open(str(night)) as w:
+        rate, x = w.getframerate(), np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float32)
+    x += np.random.default_rng(5).normal(size=len(x)) * 1500  # the room: no real set repeats exactly
+    with wave.open(str(night), 'wb') as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
+        w.writeframes(np.clip(x, -32000, 32000).astype(np.int16).tobytes())
+    def audio(name, a, b):
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-ss', str(a), '-t', str(b-a), '-i', str(night), str(inputs/name)], check=True)
+    def camera(name, src, a, b):
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', f'{src}:r=30:d={b-a}', '-ss', str(a), '-t', str(b-a),
+                        '-i', str(night), '-map', '0:v', '-map', '1:a', '-shortest', '-c:v', 'libx264', '-preset', 'ultrafast',
+                        '-c:a', 'aac', str(inputs/name)], check=True)
+    audio('Set-Part1.wav', 0, 32)
+    audio('Set-Part2.wav', 38, 72)
+    camera('wide.mp4', 'testsrc2=s=320x180', 1, 71)
+    camera('booth1.mp4', 'smptebars=s=180x320', 2, 30)
+    camera('booth2.mp4', 'smptebars=s=180x320', 40, 70)
+    camera('chat.mp4', 'testsrc=s=320x180', 33, 37)
+    multicam.kick = lambda: None
+    multicam.start(job, {'audio': [{'upload': 'Set-Part1.wav'}, {'upload': 'Set-Part2.wav'}],
+                         'cameras': [{'label': 'Wide', 'clips': [{'upload': 'wide.mp4'}]},
+                                     {'label': 'Booth', 'clips': [{'upload': 'booth1.mp4'}, {'upload': 'booth2.mp4'}]},
+                                     {'label': 'Phone', 'clips': [{'upload': 'chat.mp4'}]}],
+                         'main': 0, 'clips': 0, 'full': True, 'youtube': False, 'queue': False, 'mode': 'mix',
+                         'pace': 'balanced', 'looks': 'off', 'quality': '1080', 'notes': '', 'trim_talk': False})
+    multicam.run(job)
+    row = multicam.public(multicam.get(job))
+    assert row['status'] == 'done', row['message']+'\n'+'\n'.join(row['log'])
+    result = row['result']
+    assert result['parts'] == 2 and len(result['breaks']) == 1 and abs(result['breaks'][0] - 6) < 0.1, result
+    assert len(result['skipped']) == 1 and result['skipped'][0].startswith('chat.mp4'), result['skipped']
+    assert 'Joined 2 audio parts, cutting 1 recorder break' in row['message'] and 'left out' in row['message']
+    full = multicam.full_path(job)
+    duration = media.video_info(full)[0]
+    assert abs(duration - 66) < 1.0, duration  # 32 s + 34 s of music; the 6 s break is gone
+    assert not (multicam.job_dir(job)/'mix.wav').exists()
+
+
+def fake_probe(monkeypatch, table):
+    """Stand in for ffprobe: metadata by original file name (the stored name carries an 8-character prefix)."""
+    def inspect(path, kind):
+        original = Path(path).name.split('-', 1)[1]
+        return dict(table.get(original, {'duration': 60, 'sound': True}))
+    monkeypatch.setattr(multicam, 'inspect', inspect)
+
+
+def test_four_phones_can_fill_one_shared_room_at_once(monkeypatch):
+    night = 1795000000.0
+    fake_probe(monkeypatch, {
+        'IMG_0001.mov': {'duration': 600, 'sound': True, 'start': night, 'width': 1080, 'height': 1920, 'model': 'iPhone 15'},
+        'IMG_0002.mov': {'duration': 600, 'sound': True, 'start': night+900, 'width': 1080, 'height': 1920, 'model': 'iPhone 15'},
+        'set.wav': {'duration': 3600, 'sound': True},
+    })
     with TestClient(app) as client:
         h = login(client)
         set_settings(multicam_enabled=True)
@@ -203,12 +266,12 @@ def test_four_phones_can_fill_one_shared_room_at_once():
         def send(file, offset, data, final=False):
             return client.post(f'/api/multicam/jobs/{job}/upload?name={file["name"]}&fid={file["fid"]}&offset={offset}&final={str(final).lower()}',
                                headers=binary, content=data).json()
-        # Two phones both call their clip IMG_0001.MOV: they stay separate files.
+        # Two phones both call their clip IMG_0001.MOV: they stay separate files and separate cameras.
         a = register('IMG_0001.MOV', 6, 'Sam iPhone', 'phone-aaaa1111')
         b = register('IMG_0001.MOV', 6, 'Dan Pixel', 'phone-bbbb2222')
         mix = register('set.wav', 4, 'MacBook', 'mac-cccc3333')
         assert len({a['fid'], b['fid'], mix['fid']}) == 3 and a['name'] != b['name']
-        assert [a['label'], b['label']] == ['Camera A', 'Camera B']
+        assert [a['group'], b['group']] == ['A', 'B']
         # Registering the same file again from the same browser resumes it instead of starting over.
         assert send(a, 0, b'abc')['received'] == 3
         again = register('IMG_0001.MOV', 6, 'Sam iPhone', 'phone-aaaa1111')
@@ -222,6 +285,9 @@ def test_four_phones_can_fill_one_shared_room_at_once():
         assert send(a, 3, b'def', True) == {'received': 6, 'complete': True, 'name': a['name']}
         assert send(b, 0, b'123456', True)['complete'] is True
         assert send(mix, 0, b'wxyz', True)['complete'] is True
+        # Sam stopped, moved the phone and filmed again: the new clip joins Sam's camera, not a new one.
+        a2 = register('IMG_0002.MOV', 6, 'Sam iPhone', 'phone-aaaa1111')
+        assert a2['group'] == 'A' and send(a2, 0, b'123456', True)['complete'] is True
         # A file of the wrong size is thrown away instead of silently corrupting the edit.
         c3 = register('cam3.mp4', 9, 'Sam iPhone', 'phone-aaaa1111')
         assert client.post(f'/api/multicam/jobs/{job}/upload?name={c3["name"]}&fid={c3["fid"]}&offset=0&final=true',
@@ -230,22 +296,107 @@ def test_four_phones_can_fill_one_shared_room_at_once():
         gone = client.post(f'/api/multicam/jobs/{job}/upload?name={c3["name"]}&fid={c3["fid"]}&offset=0', headers=binary, content=b'x')
         assert gone.status_code == 404 and 'removed' in gone.json()['detail']
         # Camera names and the main camera are shared, not per browser.
-        assert client.patch(f'/api/multicam/jobs/{job}/files/{b["fid"]}', headers=h, json={'label': 'Booth'}).status_code == 200
-        shared = client.patch(f'/api/multicam/jobs/{job}', headers=h, json={'name': 'Mojo 14 Nov', 'main': b['fid']}).json()
-        assert shared['main'] == b['fid'] and shared['name'] == 'Mojo 14 Nov' and shared['ready'] is True and shared['mix'] == mix['fid']
+        assert client.patch(f'/api/multicam/jobs/{job}', headers=h, json={'label': {'key': 'B', 'text': 'Booth'}}).status_code == 200
+        shared = client.patch(f'/api/multicam/jobs/{job}', headers=h, json={'name': 'Mojo 14 Nov', 'main': 'B'}).json()
+        assert shared['main'] == 'B' and shared['name'] == 'Mojo 14 Nov' and shared['ready'] is True, shared['problems']
+        assert [(cam['key'], cam['label'], len(cam['files'])) for cam in shared['cameras']] == [('A', 'Camera A', 2), ('B', 'Booth', 1)]
+        assert shared['cameras'][0]['duration'] == 1200
         picked = multicam.selection(job)
-        assert picked['audio'] == {'upload': mix['name']} and picked['main'] == 1
-        assert [cam['label'] for cam in picked['cameras']] == ['Camera A', 'Booth']
+        assert picked['audio'] == [{'upload': mix['name']}] and picked['main'] == 1
+        assert [(cam['label'], [c['upload'] for c in cam['clips']]) for cam in picked['cameras']] == [
+            ('Camera A', [a['name'], a2['name']]), ('Booth', [b['name']])]
+        options = multicam.validate(job, picked)
+        assert len(options['cameras'][0]['clips']) == 2 and len(options['audio']) == 1
         listing = client.get('/api/multicam').json()['jobs'][0]
-        assert listing['draft']['cameras'] == 2 and listing['draft']['mix'] is True and listing['draft']['uploading'] == 0
+        assert listing['draft']['cameras'] == 2 and listing['draft']['clips'] == 3 and listing['draft']['mix'] is True
 
 
-def test_a_ninth_camera_and_a_full_disk_are_refused_clearly(monkeypatch):
+def test_cameras_rolling_at_the_same_time_are_kept_apart_and_people_can_regroup(monkeypatch):
+    night = 1795000000.0
+    fake_probe(monkeypatch, {
+        'GX010001.mp4': {'duration': 1800, 'sound': True, 'start': night, 'width': 3840, 'height': 2160},
+        'GX010002.mp4': {'duration': 1800, 'sound': True, 'start': night+60, 'width': 3840, 'height': 2160},
+        'GX010003.mp4': {'duration': 600, 'sound': True, 'start': night+1900, 'width': 3840, 'height': 2160},
+        'wide.mp4': {'duration': 600, 'sound': True, 'width': 1920, 'height': 1080},
+        'silent.mp4': {'duration': 600, 'sound': False, 'width': 1920, 'height': 1080},
+        'broken.mp4': {'duration': 0, 'sound': False, 'error': 'could not be read.'},
+    })
+    job = multicam.create('Two GoPros')
+    folder = multicam.job_dir(job)/'inputs'
+    def add(name, client='laptop-0000aaaa'):
+        f = multicam.register_file(job, name, 3, client, 'Laptop')
+        (folder/f['name']).write_bytes(b'abc')
+        multicam.finished(job, f['name'])
+        return next(x for x in multicam.entries(job) if x['fid'] == f['fid'])
+    first, second, third = add('GX010001.MP4'), add('GX010002.MP4'), add('GX010003.MP4')
+    # Same laptop, same naming, but filmed at the same moment: two cameras. The later clip follows the first one.
+    assert (first['group'], second['group'], third['group']) == ('A', 'B', 'A')
+    # No recording time to check against: kept apart, which is always safe.
+    assert add('wide.mp4')['group'] == 'C'
+    # Someone knows better: their choice sticks.
+    multicam.set_file(job, third['fid'], group='B')
+    assert next(x for x in multicam.entries(job) if x['fid'] == third['fid'])['group'] == 'B'
+    multicam.set_file(job, third['fid'], group='new')
+    assert next(x for x in multicam.entries(job) if x['fid'] == third['fid'])['group'] == 'D'
+    multicam.set_file(job, third['fid'], group='A')
+    state = multicam.draft_state(job)
+    assert state['warnings'] == [] and [c['key'] for c in state['cameras']] == ['A', 'B', 'C']
+    # Two clips of one camera filmed at once are flagged; files with no sound or no picture block the start.
+    multicam.set_file(job, second['fid'], group='A')
+    add('silent.mp4', 'phone-0000bbbb'); add('broken.mp4', 'phone-0000cccc')
+    state = multicam.draft_state(job)
+    assert any('filmed at the same time' in w for w in state['warnings'])
+    assert any('silent.mp4 has no sound' in p for p in state['problems'])
+    assert any('broken.mp4 could not be read.' in p for p in state['problems'])
+    assert state['ready'] is False
+
+
+def test_audio_parts_play_in_name_order_can_be_reordered_or_skipped_and_gaps_are_noticed(monkeypatch):
+    fake_probe(monkeypatch, {})
+    job = multicam.create('Parts')
+    folder = multicam.job_dir(job)/'inputs'
+    fids = {}
+    for name in ('TRADES-Part10.wav', 'TRADES-Part2.wav', 'TRADES-Part1.wav', 'TRADES-Part4.wav'):
+        f = multicam.register_file(job, name, 3, 'mac-0000dddd', 'Mac')
+        (folder/f['name']).write_bytes(b'abc')
+        multicam.finished(job, f['name'])
+        fids[name] = f['fid']
+    cam = multicam.register_file(job, 'cam.mp4', 3, 'mac-0000dddd', 'Mac')
+    (folder/cam['name']).write_bytes(b'abc'); multicam.finished(job, cam['name'])
+    names = {v: k for k, v in fids.items()}
+    state = multicam.draft_state(job)
+    assert [names[a['fid']] for a in state['audio']] == ['TRADES-Part1.wav', 'TRADES-Part2.wav', 'TRADES-Part4.wav', 'TRADES-Part10.wav']
+    assert [a['part'] for a in state['audio']] == [1, 2, 3, 4]
+    assert any('Audio parts 3, 5, 6, 7, 8, 9 seem to be missing' in w for w in state['warnings'])
+    multicam.set_draft(job, skip=fids['TRADES-Part10.wav'])
+    state = multicam.draft_state(job)
+    assert [a['part'] for a in state['audio']] == [1, 2, 3, 0]
+    assert any('Audio part 3 seems to be missing (the names jump from 2 to 4)' in w for w in state['warnings'])
+    multicam.set_draft(job, audio_order=[fids['TRADES-Part2.wav'], fids['TRADES-Part1.wav']])
+    assert [names[a['fid']] for a in multicam.draft_state(job)['audio']][:2] == ['TRADES-Part2.wav', 'TRADES-Part1.wav']
+    picked = multicam.selection(job)
+    assert len(picked['audio']) == 3 and picked['audio'][0]['upload'].endswith('TRADES-Part2.wav')
+    multicam.set_draft(job, use=fids['TRADES-Part10.wav'])
+    assert len(multicam.selection(job)['audio']) == 4
+
+
+def test_times_on_the_heard_mix_map_onto_the_joined_file_with_its_breaks():
+    at = multicam.timeline({'parts': [{'start': 0, 'duration': 40}, {'start': 55, 'duration': 45}, {'start': 100, 'duration': 30}]})
+    assert [at(10), at(40), at(41), at(84.5), at(85), at(200)] == [10, 55, 56, 99.5, 100, 130]
+    guide = multicam.shift_guide({'drops': [[45, 50]], 'force_cameras': [{'start': 30, 'end': 50, 'camera_id': 'A'}]}, at)
+    assert guide['drops'] == [[60, 65]] and guide['force_cameras'][0]['end'] == 65
+
+
+def test_a_ninth_camera_waits_for_a_choice_and_a_full_disk_is_refused_clearly(monkeypatch):
+    fake_probe(monkeypatch, {})
     job = multicam.create('Busy')
     for i in range(multicam.MAX_CAMERAS):
-        multicam.register_file(job, f'cam{i}.mp4', 10, 'client-%04d' % i)
-    with pytest.raises(ValueError, match='up to 8 cameras'):
-        multicam.register_file(job, 'extra.mp4', 10, 'client-9999')
+        multicam.register_file(job, f'angle{chr(97+i)}.mp4', 10, 'client-%04d' % i)
+    extra = multicam.register_file(job, 'extra.mp4', 10, 'client-9999')
+    assert extra['group'] == ''
+    assert any('need a camera' in p for p in multicam.draft_state(job)['problems'])
+    with pytest.raises(ValueError, match='already 8 cameras'):
+        multicam.set_file(job, extra['fid'], group='new')
     other = multicam.create('Tiny disk')
     monkeypatch.setattr(multicam.shutil, 'disk_usage', lambda p: shutil._ntuple_diskusage(100, 99, 1))
     with pytest.raises(ValueError, match='free space'):
@@ -263,3 +414,17 @@ def test_multicam_has_a_mobile_nav_link_for_the_script_to_reveal():
     from pathlib import Path
     html = (Path(__file__).resolve().parent.parent/'app'/'static'/'index.html').read_text()
     assert 'id="mobile-nav-multicam"' in html and 'href="#multicam"' in html.split('id="mobile-nav-multicam"')[0].rsplit('<a', 1)[1]
+
+
+def test_files_uploaded_before_cameras_and_probing_existed_are_caught_up(monkeypatch):
+    fake_probe(monkeypatch, {'wide.mp4': {'duration': 60, 'sound': True}, 'Part1.wav': {'duration': 900, 'sound': True}})
+    job = multicam.create('Older draft')
+    folder = multicam.job_dir(job)/'inputs'
+    for fid, name, kind in (('0000aaaa', 'wide.mp4', 'video'), ('0000bbbb', 'Part1.wav', 'audio')):
+        stored = fid+'-'+name
+        (folder/stored).write_bytes(b'abc')
+        multicam.write_meta(multicam.meta_file(folder, stored), {'fid': fid, 'stored': stored, 'original': name, 'size': 3,
+                                                                 'kind': kind, 'client': 'mac-0000eeee', 'device': 'Mac', 'created': 1})
+    state = multicam.draft_state(job)
+    assert [c['key'] for c in state['cameras']] == ['A'] and state['ready'] is True, state['problems']
+    assert all(f['probe'] for f in state['files'])

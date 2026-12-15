@@ -2454,13 +2454,25 @@ const mcLocal = f => mcUp.get(f.fid);
 const mcGot = f => { const e = mcLocal(f); return e ? (e.live ?? e.sent) : f.received; };
 const mcTotal = f => mcLocal(f)?.size ?? f.expected ?? f.size;
 
+const mcLen = s => !s ? '' : s >= 3600 ? `${Math.floor(s / 3600)}h ${String(Math.floor(s % 3600 / 60)).padStart(2, '0')}m` : `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, '0')}`;
+const mcKey = f => f.fid || f.name;
+const mcById = () => new Map(mcFiles().map(f => [mcKey(f), f]));
+// Problems the server reports that are not "still uploading": damaged files, clips with no sound, too many cameras.
+const mcBlockers = () => (mcRoom?.problems || []).filter(p => !/still uploading|^Add the audio|^Add at least one camera/.test(p));
+
 function mcStatus() {
   const files = mcFiles(), pending = files.filter(f => !f.complete);
-  const hasMix = !!(mcSrc.mix || files.some(f => f.kind === 'audio'));
+  const hasMix = !!(mcSrc.mix || (mcRoom?.audio || []).some(a => !a.skip));
   const hasCam = !!(mcSrc.cams.length || files.some(f => f.kind === 'video'));
   const failed = [...mcUp.values()].filter(e => e.state === 'error').length;
-  const state = !hasMix || !hasCam ? 'missing' : pending.length ? 'waiting' : 'ready';
-  return { state, pending, hasMix, hasCam, failed, cameras: files.filter(f => f.kind === 'video' && f.complete).length + mcSrc.cams.length };
+  const blockers = mcBlockers();
+  const state = !hasMix || !hasCam ? 'missing' : pending.length ? 'waiting' : blockers.length ? 'blocked' : 'ready';
+  return {
+    state, pending, hasMix, hasCam, failed, blockers,
+    cameras: (mcRoom?.cameras || []).length + mcSrc.cams.length,
+    clips: files.filter(f => f.kind === 'video').length + mcSrc.cams.length,
+    parts: (mcRoom?.audio || []).filter(a => !a.skip).length,
+  };
 }
 
 function mcOverall() {
@@ -2470,48 +2482,87 @@ function mcOverall() {
   return { got, total, pct: Math.min(100, Math.floor(100 * got / total)), speed, eta: speed > 50e3 ? (total - got) / speed : NaN };
 }
 
-function mcRow(f) {
-  const e = mcLocal(f), mine = f.client === mcClient, who = mine ? 'this device' : f.device || 'another device';
+// Upload / readiness line for one file, shared by audio parts and camera clips.
+function mcFileStatus(f) {
+  const e = mcLocal(f), mine = f.client === mcClient;
   const pct = Math.min(100, Math.floor(100 * mcGot(f) / (mcTotal(f) || 1)));
-  const isMix = f.fid && f.fid === mcRoom.mix, isMain = f.fid && f.fid === mcRoom.main;
-  const audios = mcFiles().filter(x => x.kind === 'audio' && x.complete);
-  let status;
-  if (f.complete) status = '<span class="mc-state ok">Ready</span>';
-  else if (e && e.state === 'error') status = `<span class="mc-state bad">${esc(e.error)}</span><button type="button" class="button small" data-mc-retry="${f.fid}">Try again</button>`;
-  else if (e && e.state === 'retrying') status = `<progress max="1" value="${pct / 100}" data-mc-bar="${f.fid}"></progress><span class="mc-state warn" data-mc-info="${f.fid}">${esc(e.note || 'Connection trouble, retrying…')}</span>`;
-  else if (e && e.state === 'queued') status = `<span class="mc-state">Waiting for its turn · ${pct}% already sent</span>`;
-  else if (e || f.active) status = `<progress max="1" value="${pct / 100}" data-mc-bar="${f.fid}"></progress><span class="mc-state" data-mc-info="${f.fid}">${pct}%${e ? '' : ` · ${esc(f.device || 'Another device')} is sending this`}</span>`;
-  else status = mine
+  const probe = f.probe || {};
+  if (f.complete) {
+    if (probe.error) return `<span class="mc-state bad">This file ${esc(probe.error)} Remove it.</span>`;
+    if (f.kind === 'video' && f.probe && !probe.sound) return '<span class="mc-state bad">No sound, so it can’t be lined up with the mix. Remove it.</span>';
+    return `<span class="mc-state ok">Ready</span>${f.probe ? '' : '<span class="mc-state">Checking the file…</span>'}`;
+  }
+  if (e && e.state === 'error') return `<span class="mc-state bad">${esc(e.error)}</span><button type="button" class="button small" data-mc-retry="${f.fid}">Try again</button>`;
+  if (e && e.state === 'retrying') return `<progress max="1" value="${pct / 100}" data-mc-bar="${f.fid}"></progress><span class="mc-state warn" data-mc-info="${f.fid}">${esc(e.note || 'Connection trouble, retrying…')}</span>`;
+  if (e && e.state === 'queued') return `<span class="mc-state">Waiting for its turn · ${pct}% already sent</span>`;
+  if (e || f.active) return `<progress max="1" value="${pct / 100}" data-mc-bar="${f.fid}"></progress><span class="mc-state" data-mc-info="${f.fid}">${pct}%${e ? '' : ` · ${esc(f.device || 'Another device')} is sending this`}</span>`;
+  return mine
     ? `<span class="mc-state warn">Paused at ${pct}%. Choose the same file again to carry on from here.</span><button type="button" class="button small" data-mc-pick>Choose file</button>`
     : `<span class="mc-state warn">Paused at ${pct}%. ${esc(f.device || 'The other device')} needs to open ReelFlow again to finish it.</span>`;
-  const name = f.kind === 'video'
-    ? `<input class="mc-label" data-mc-label="${f.fid}" maxlength="40" value="${esc(f.label)}" aria-label="Camera name" ${f.fid ? '' : 'disabled'}>`
-    : `<strong class="mc-audio-title">${isMix || audios.length < 2 ? 'Mix (audio)' : 'Extra audio'}</strong>`;
-  const role = f.kind === 'video'
-    ? (f.complete && f.fid ? `<button type="button" class="mc-chip ${isMain ? 'on' : ''}" data-mc-main="${f.fid}" aria-pressed="${isMain}">${isMain ? '★ Main camera' : 'Make main'}</button>` : '')
-    : (audios.length > 1 && f.complete && f.fid ? `<button type="button" class="mc-chip ${isMix ? 'on' : ''}" data-mc-mix="${f.fid}" aria-pressed="${isMix}">${isMix ? 'Using as mix' : 'Use as mix'}</button>` : '');
-  const sub = [f.original, fmtSize(mcTotal(f)), mine ? 'from this device' : f.device ? 'from ' + f.device : ''].filter(Boolean).join(' · ');
-  return `<li class="mc-file-row ${f.complete ? 'done' : ''}" data-mc-row="${f.fid || f.name}">
- <div class="mc-file-top"><span class="mc-kind" aria-hidden="true">${icon(f.kind === 'audio' ? 'activity' : 'camera')}</span>
- <div class="mc-file-main">${name}<span class="mc-file-sub">${esc(sub)}</span></div>
- <div class="mc-file-actions">${role}<button type="button" class="icon-button" data-mc-remove="${esc(f.fid || f.name)}" aria-label="Remove ${esc(f.original)}">${icon('x')}</button></div></div>
- <div class="mc-file-status">${status}</div></li>`;
 }
 
-function mcSrcRows() {
-  const row = (kind, path, label) => `<li class="mc-file-row done"><div class="mc-file-top"><span class="mc-kind" aria-hidden="true">${icon(kind === 'audio' ? 'activity' : 'camera')}</span><div class="mc-file-main"><strong class="mc-audio-title">${kind === 'audio' ? 'Mix (audio)' : esc(label)}</strong><span class="mc-file-sub">${esc(path)} · on the server</span></div><div class="mc-file-actions"><button type="button" class="icon-button" data-mc-unsource="${esc(path)}" aria-label="Remove ${esc(path)}">${icon('x')}</button></div></div></li>`;
-  return (mcSrc.mix ? row('audio', mcSrc.mix) : '') + mcSrc.cams.map(c => row('video', c.path, c.label)).join('');
+function mcFileSub(f) {
+  const mine = f.client === mcClient;
+  return [f.original, fmtSize(mcTotal(f)), mcLen(f.probe?.duration), mine ? 'from this device' : f.device ? 'from ' + f.device : ''].filter(Boolean).join(' · ');
+}
+
+function mcAudioRow(a, index, list) {
+  const f = mcById().get(a.fid); if (!f) return '';
+  const used = list.filter(x => !x.skip).length;
+  const title = a.skip ? 'Not used' : used > 1 ? `Part ${a.part} of ${used}` : 'Mix (audio)';
+  return `<li class="mc-file-row ${f.complete ? 'done' : ''} ${a.skip ? 'skipped' : ''}" data-mc-row="${esc(a.fid)}">
+ <div class="mc-file-top"><span class="mc-kind" aria-hidden="true">${icon('activity')}</span>
+ <div class="mc-file-main"><strong class="mc-audio-title">${title}</strong><span class="mc-file-sub">${esc(mcFileSub(f))}</span></div>
+ <div class="mc-file-actions">${list.length > 1 ? `<button type="button" class="icon-button mc-move" data-mc-up="${esc(a.fid)}" aria-label="Play earlier" ${index ? '' : 'disabled'}>↑</button><button type="button" class="icon-button mc-move" data-mc-down="${esc(a.fid)}" aria-label="Play later" ${index < list.length - 1 ? '' : 'disabled'}>↓</button><button type="button" class="mc-chip" data-mc-${a.skip ? 'use' : 'skip'}="${esc(a.fid)}">${a.skip ? 'Use' : 'Don’t use'}</button>` : ''}<button type="button" class="icon-button" data-mc-remove="${esc(a.fid)}" aria-label="Remove ${esc(f.original)}">${icon('x')}</button></div></div>
+ <div class="mc-file-status">${mcFileStatus(f)}</div></li>`;
+}
+
+function mcGroupSelect(f) {
+  const cams = mcRoom.cameras || [];
+  const opts = cams.map(c => `<option value="${c.key}" ${c.key === f.group ? 'selected' : ''}>${esc(c.label)}</option>`).join('');
+  return `<select class="mc-group" data-mc-group="${esc(mcKey(f))}" aria-label="Camera for ${esc(f.original)}" ${f.fid ? '' : 'disabled'}>${f.group ? '' : '<option value="" selected>Choose a camera</option>'}${opts}${cams.length < 8 ? '<option value="new">New camera</option>' : ''}</select>`;
+}
+
+function mcClipRow(f) {
+  return `<li class="mc-file-row ${f.complete ? 'done' : ''}" data-mc-row="${esc(mcKey(f))}">
+ <div class="mc-file-top"><span class="mc-kind" aria-hidden="true">${icon('camera')}</span>
+ <div class="mc-file-main"><strong class="mc-clip-name">${esc(f.original)}</strong><span class="mc-file-sub">${esc(mcFileSub(f).split(' · ').slice(1).join(' · '))}</span></div>
+ <div class="mc-file-actions">${mcGroupSelect(f)}<button type="button" class="icon-button" data-mc-remove="${esc(mcKey(f))}" aria-label="Remove ${esc(f.original)}">${icon('x')}</button></div></div>
+ <div class="mc-file-status">${mcFileStatus(f)}</div></li>`;
+}
+
+function mcCameraCard(cam) {
+  const byId = mcById(), clips = cam.files.map(id => byId.get(id)).filter(Boolean), isMain = cam.key === mcRoom.main;
+  const facts = [`${clips.length} clip${clips.length === 1 ? '' : 's'}`, mcLen(cam.duration), cam.devices.join(', ')].filter(Boolean).join(' · ');
+  return `<section class="mc-camera ${isMain ? 'main' : ''}" data-mc-camera="${cam.key}"><header class="mc-camera-head"><span class="mc-camera-key">${cam.key}</span>
+ <input class="mc-label" data-mc-camlabel="${cam.key}" maxlength="40" value="${esc(cam.label)}" aria-label="Name for camera ${cam.key}">
+ <button type="button" class="mc-chip ${isMain ? 'on' : ''}" data-mc-main="${cam.key}" aria-pressed="${isMain}">${isMain ? '★ Main camera' : 'Make main'}</button></header>
+ <p class="mc-camera-facts">${esc(facts)}</p><ul class="mc-files">${clips.map(mcClipRow).join('')}</ul></section>`;
+}
+
+function mcSrcRow(kind, path, label) {
+  return `<li class="mc-file-row done"><div class="mc-file-top"><span class="mc-kind" aria-hidden="true">${icon(kind === 'audio' ? 'activity' : 'camera')}</span><div class="mc-file-main"><strong class="mc-audio-title">${kind === 'audio' ? 'Mix (audio)' : esc(label)}</strong><span class="mc-file-sub">${esc(path)} · on the server</span></div><div class="mc-file-actions"><button type="button" class="icon-button" data-mc-unsource="${esc(path)}" aria-label="Remove ${esc(path)}">${icon('x')}</button></div></div></li>`;
 }
 
 function mcFileList() {
-  const files = [...mcFiles()].sort((a, b) => (a.kind === b.kind ? 0 : a.kind === 'audio' ? -1 : 1));
-  return files.length || mcSrc.mix || mcSrc.cams.length ? `<ul class="mc-files">${files.map(mcRow).join('')}${mcSrcRows()}</ul>` : '<p class="mc-empty">Nothing here yet. Add the audio of the set and a video from each camera.</p>';
+  const files = mcFiles(), audio = mcRoom.audio || [], cams = mcRoom.cameras || [];
+  const loose = files.filter(f => f.kind === 'video' && !f.group);
+  if (!files.length && !mcSrc.mix && !mcSrc.cams.length) return '<p class="mc-empty">Nothing here yet. Add the audio of the set and the videos from each camera.</p>';
+  const used = audio.filter(a => !a.skip).length;
+  const warnings = (mcRoom.warnings || []).map(w => `<p class="mc-warning">${esc(w)}</p>`).join('');
+  return `${warnings}
+ ${audio.length || mcSrc.mix ? `<div class="mc-group-block"><h3>Mix${used > 1 ? ` · ${used} parts${mcRoom.length ? ' · ' + mcLen(mcRoom.length) : ''}` : ''}</h3>${used > 1 ? '<p class="mc-hint">Played in this order. If the recorder was stopped between parts, ReelFlow measures the break from a camera that kept rolling, keeps everything in sync, and cuts the break out.</p>' : ''}
+ <ul class="mc-files">${audio.map(mcAudioRow).join('')}${mcSrc.mix ? mcSrcRow('audio', mcSrc.mix) : ''}</ul></div>` : ''}
+ ${cams.length || loose.length || mcSrc.cams.length ? `<div class="mc-group-block"><h3>Cameras · ${cams.length}${files.filter(f => f.kind === 'video').length > cams.length ? ` · ${files.filter(f => f.kind === 'video').length} clips` : ''}</h3><p class="mc-hint">Clips from the same camera are grouped automatically, so a camera that was stopped and moved stays one camera. Clips filmed at the same moment are kept apart. Use the menu on a clip to move it.</p>
+ ${cams.map(mcCameraCard).join('')}
+ ${loose.length ? `<section class="mc-camera loose"><header class="mc-camera-head"><strong>Needs a camera</strong></header><ul class="mc-files">${loose.map(mcClipRow).join('')}</ul></section>` : ''}
+ ${mcSrc.cams.length ? `<ul class="mc-files">${mcSrc.cams.map(c => mcSrcRow('video', c.path, c.label)).join('')}</ul>` : ''}</div>` : ''}`;
 }
 
 function mcChecklist() {
-  const s = mcStatus(), files = mcFiles(), o = mcOverall();
+  const s = mcStatus(), o = mcOverall();
   const chip = (ok, text) => `<span class="mc-check ${ok ? 'ok' : ''}">${ok ? icon('check') : '<i></i>'}${esc(text)}</span>`;
-  return `<div class="mc-checklist">${chip(s.hasMix, s.hasMix ? 'Mix added' : 'Mix needed')}${chip(s.cameras > 0, s.cameras ? `${s.cameras} camera${s.cameras === 1 ? '' : 's'} ready` : 'Camera needed')}${s.pending.length ? `<span class="mc-check busy"><i></i><span id="mc-overall">${s.pending.length} uploading · ${o.pct}%${o.speed ? ' · ' + mcRate(o.speed) : ''}${o.eta ? ' · ' + mcEta(o.eta) : ''}</span></span>` : ''}</div>`;
+  return `<div class="mc-checklist">${chip(s.hasMix, s.hasMix ? (s.parts > 1 ? `Mix in ${s.parts} parts` : 'Mix added') : 'Mix needed')}${chip(s.cameras > 0, s.cameras ? `${s.cameras} camera${s.cameras === 1 ? '' : 's'}${s.clips > s.cameras ? ` · ${s.clips} clips` : ''}` : 'Camera needed')}${s.pending.length ? `<span class="mc-check busy"><i></i><span id="mc-overall">${s.pending.length} uploading · ${o.pct}%${o.speed ? ' · ' + mcRate(o.speed) : ''}${o.eta ? ' · ' + mcEta(o.eta) : ''}</span></span>` : ''}${s.blockers.length ? `<span class="mc-check bad"><i></i>${s.blockers.length} to fix</span>` : ''}</div>`;
 }
 
 function mcRoomBody() {
@@ -2534,7 +2585,7 @@ function mcStartPanel(data) {
 
 function mcDraftCard(j) {
   const d = j.draft || {};
-  const bits = [d.mix ? 'Mix ✓' : 'No mix yet', `${d.cameras || 0} camera${d.cameras === 1 ? '' : 's'}`, d.uploading ? `${d.uploading} uploading` : '', (d.devices || []).join(', ')].filter(Boolean).join(' · ');
+  const bits = [d.mix ? (d.parts > 1 ? `Mix in ${d.parts} parts` : 'Mix ✓') : 'No mix yet', `${d.cameras || 0} camera${d.cameras === 1 ? '' : 's'}`, d.clips > d.cameras ? `${d.clips} clips` : '', d.uploading ? `${d.uploading} uploading` : '', (d.devices || []).join(', ')].filter(Boolean).join(' · ');
   return `<div class="mc-draft"><div><strong>${esc(j.name)}</strong><span class="help">${esc(bits)}</span></div><div class="inline-actions"><button type="button" class="button small" data-mc-join="${j.id}" ${mcRoomId === j.id ? 'disabled' : ''}>${mcRoomId === j.id ? 'You’re in' : 'Join'}</button><button type="button" class="text-button" data-mc-action="delete" data-id="${j.id}">Discard</button></div></div>`;
 }
 
@@ -2595,10 +2646,11 @@ function multicamView(data) {
 function mcStartText() {
   const s = mcStatus(), o = mcOverall();
   return {
-    disabled: s.state === 'missing', armed: mcAuto && s.state !== 'ready',
+    disabled: s.state === 'missing' || s.state === 'blocked', armed: mcAuto && s.state !== 'ready',
     label: s.state === 'waiting' ? (mcAuto ? 'Cancel auto-start' : 'Start when uploads finish') : 'Make the edit',
     info: s.state === 'missing' ? (!s.hasMix && !s.hasCam ? 'Add the audio of the set and at least one camera video.' : !s.hasMix ? 'Add the audio of the set.' : 'Add at least one camera video.')
       : s.state === 'waiting' ? (mcAuto ? 'The edit will start by itself as soon as every upload finishes.' : `${s.pending.length} file${s.pending.length === 1 ? ' is' : 's are'} still uploading (${o.pct}%). Everyone can leave this page open and it will carry on.`)
+      : s.state === 'blocked' ? s.blockers[0]
       : 'Everything is in. Make the edit when you are ready.',
   };
 }
@@ -2630,8 +2682,9 @@ function mcPaintSoon() { if (!mcRaf) mcRaf = setTimeout(() => { mcRaf = 0; mcPai
 
 function mcPaint(force = false) {
   const body = $('#mc-room-body'); if (!body || !mcRoom) return;
-  const sig = JSON.stringify([mcRoom.name, mcRoom.main, mcRoom.mix, mcDevice, mcSrc, mcAuto, mcFiles().map(f => [f.fid, f.name, f.complete, f.active, f.label, f.expected]), [...mcUp].map(([k, e]) => [k, e.state, e.error, e.note])]);
-  const typing = body.contains(document.activeElement) && /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName);
+  const sig = JSON.stringify([mcRoom.name, mcRoom.main, mcRoom.cameras, mcRoom.audio, mcRoom.warnings, mcRoom.problems.filter(p => !/still uploading/.test(p)), mcDevice, mcSrc, mcAuto,
+    mcFiles().map(f => [f.fid, f.name, f.complete, f.active, f.group, f.expected, f.probe]), [...mcUp].map(([k, e]) => [k, e.state, e.error, e.note])]);
+  const typing = body.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
   if (sig !== mcSig && !typing || force) {
     mcSig = sig; body.innerHTML = mcRoomBody(); icons();
   } else if (typing && sig !== mcSig) {
@@ -2796,7 +2849,7 @@ async function mcWakeSync() {
 async function mcStart() {
   const form = $('#mc-form'); if (!form || !mcRoom) return;
   const s = mcStatus();
-  if (s.state === 'missing') { toast($('#mc-startinfo')?.textContent || 'Add the mix and a camera first.', true); return; }
+  if (s.state === 'missing' || s.state === 'blocked') { toast($('#mc-startinfo')?.textContent || 'Add the mix and a camera first.', true); return; }
   if (s.state === 'waiting') { mcAuto = !mcAuto; mcPaint(true); return; }
   mcAuto = false;
   const fd = new FormData(form), clips = Number(fd.get('clips'));
@@ -2807,11 +2860,13 @@ async function mcStart() {
     trim_talk: form.elements.trim_talk.checked, remove_ranges: fd.get('remove_ranges') || '',
   };
   if (mcSrc.mix || mcSrc.cams.length) {
-    const vids = mcFiles().filter(f => f.kind === 'video' && f.complete), mix = mcFiles().find(f => f.fid === mcRoom.mix);
+    const byId = mcById(), cams = mcRoom.cameras || [];
     body = {
-      ...body, audio: mcSrc.mix ? { source: mcSrc.mix } : mix ? { upload: mix.name } : null,
-      cameras: [...vids.map(f => ({ upload: f.name, label: f.label })), ...mcSrc.cams.map(c => ({ source: c.path, label: c.label }))],
-      main: Math.max(0, vids.findIndex(f => f.fid === mcRoom.main)),
+      ...body,
+      audio: mcSrc.mix ? [{ source: mcSrc.mix }] : (mcRoom.audio || []).filter(a => !a.skip).map(a => ({ upload: byId.get(a.fid).name })),
+      cameras: [...cams.map(c => ({ label: c.label, clips: c.files.map(id => ({ upload: byId.get(id).name })) })),
+        ...mcSrc.cams.map(c => ({ label: c.label, clips: [{ source: c.path }] }))],
+      main: Math.max(0, cams.findIndex(c => c.key === mcRoom.main)),
     };
   }
   const btn = $('#mc-start'); if (btn) btn.disabled = true;
@@ -2833,7 +2888,9 @@ function bindMulticam() {
   form.addEventListener('change', e => {
     const t = e.target;
     if (t.name === 'name' && mcRoomId) api(`/api/multicam/jobs/${mcRoomId}`, 'PATCH', { name: t.value }).then(st => { mcRoom = st; }).catch(err => toast(err.message, true));
-    if (t.dataset.mcLabel) api(`/api/multicam/jobs/${mcRoomId}/files/${t.dataset.mcLabel}`, 'PATCH', { label: t.value }).then(st => { mcRoom = st; mcSig = ''; }).catch(err => toast(err.message, true));
+    const save = (path, data) => api(`/api/multicam/jobs/${mcRoomId}${path}`, 'PATCH', data).then(st => { mcRoom = st; mcSig = ''; mcPaint(); }).catch(err => { toast(err.message, true); mcSig = ''; mcPaint(); });
+    if (t.dataset.mcCamlabel) save('', { label: { key: t.dataset.mcCamlabel, text: t.value } });
+    if (t.dataset.mcGroup && t.value) { t.blur(); save(`/files/${t.dataset.mcGroup}`, { group: t.value }); }
   });
   form.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.matches('input:not([type=checkbox])')) { e.preventDefault(); e.target.blur(); } });
   form.addEventListener('click', e => {
@@ -2856,7 +2913,15 @@ function bindMulticam() {
       return;
     }
     if (d.mcMain) { api(`/api/multicam/jobs/${mcRoomId}`, 'PATCH', { main: d.mcMain }).then(st => { mcRoom = st; mcPaint(); }).catch(err => toast(err.message, true)); return; }
-    if (d.mcMix) { api(`/api/multicam/jobs/${mcRoomId}`, 'PATCH', { mix: d.mcMix }).then(st => { mcRoom = st; mcPaint(); }).catch(err => toast(err.message, true)); return; }
+    const patch = data => api(`/api/multicam/jobs/${mcRoomId}`, 'PATCH', data).then(st => { mcRoom = st; mcPaint(); }).catch(err => toast(err.message, true));
+    if (d.mcUp || d.mcDown) {
+      const order = (mcRoom.audio || []).map(a => a.fid), id = d.mcUp || d.mcDown, i = order.indexOf(id), j = i + (d.mcUp ? -1 : 1);
+      if (i < 0 || j < 0 || j >= order.length) return;
+      [order[i], order[j]] = [order[j], order[i]];
+      patch({ audio_order: order }); return;
+    }
+    if (d.mcSkip) { patch({ skip: d.mcSkip }); return; }
+    if (d.mcUse) { patch({ use: d.mcUse }); return; }
     if (d.mcRemove) {
       const f = mcFiles().find(x => (x.fid || x.name) === d.mcRemove);
       if (f && !f.complete && !mcLocal(f) && f.active && !confirm(`${f.device || 'Another device'} is still sending this file. Remove it anyway?`)) return;

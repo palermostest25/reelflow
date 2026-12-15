@@ -2730,3 +2730,36 @@ html[data-ui="studio"] .mc-state.warn, html[data-ui="studio"] .mc-check.busy { c
   .mobile-nav a { font-size: 10px; letter-spacing: -.1px; padding: 5px 0; }
   .mobile-nav a svg { width: 18px; height: 18px; }
 }
+
+/* Multicam: mix parts and cameras made of several clips */
+.mc-group-block { margin-top: 16px; }
+.mc-group-block > h3 { font-size: 15px; margin: 0 0 2px; }
+.mc-hint { font-size: 12.5px; color: var(--muted); margin: 0 0 8px; line-height: 1.45; }
+.mc-warning { font-size: 13px; color: var(--amber); background: var(--amber-soft); border-radius: 8px; padding: 8px 11px; margin: 8px 0 0; line-height: 1.4; }
+.mc-check.bad { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+.mc-file-row.skipped { opacity: .6; }
+.mc-file-row.skipped .mc-audio-title { text-decoration: line-through; }
+.mc-move { font-size: 15px; font-weight: 700; width: 34px; }
+.mc-move:disabled { opacity: .3; }
+.mc-camera { border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px 12px; margin-top: 10px; background: var(--surface); }
+.mc-camera.main { border-color: var(--ink); }
+.mc-camera.loose { border-style: dashed; border-color: var(--accent); }
+.mc-camera-head { display: flex; align-items: center; gap: 10px; }
+.mc-camera-key { flex: none; width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; font-weight: 800; font-size: 14px; background: var(--ink); color: var(--paper); }
+.mc-camera-head .mc-label { flex: 1; min-width: 0; min-height: 36px; margin: 0; font-weight: 700; }
+.mc-camera-facts { font-size: 12px; color: var(--muted); margin: 6px 0 0 40px; }
+.mc-camera .mc-files { margin-top: 8px; }
+.mc-clip-name { font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mc-group { min-height: 32px; font-size: 12.5px; padding: 0 8px; border-radius: 8px; max-width: 150px; }
+@media (max-width: 760px) {
+  .mc-camera { padding: 10px; }
+  .mc-camera-head { flex-wrap: wrap; }
+  .mc-camera-head .mc-label { flex-basis: calc(100% - 40px); font-size: 16px; }
+  .mc-camera-head .mc-chip { margin-left: 40px; }
+  .mc-camera-facts { margin-left: 0; }
+  .mc-group { min-height: 40px; font-size: 16px; max-width: none; flex: 1; }
+  .mc-move { width: 40px; min-height: 40px; }
+}
+html[data-ui="studio"] .mc-warning { color: #f0b95a; }
+html[data-ui="studio"] .mc-camera.main { border-color: rgba(255, 255, 255, .45); }
+html[data-ui="studio"] .mc-camera { background: var(--surface-well, var(--surface)); }
