@@ -245,7 +245,7 @@ async function refresh(preserveScroll = false) {
 
 async function render() {
   const version = ++renderVersion;
-  const route = location.hash.slice(1) || 'queue';
+  const route = (location.hash.slice(1) || 'queue').split('/')[0];
   const page = Object.hasOwn(titles, route) ? route : 'queue';
   const changed = page !== currentPage;
   currentPage = page;
@@ -395,6 +395,8 @@ async function renderPage(page, version) {
       const data = await api('/api/multicam');
       if (version !== renderVersion) return;
       mcData = data;
+      await mcEnter(data);
+      if (version !== renderVersion) return;
       html = multicamView(data);
     }
   }
@@ -2415,19 +2417,125 @@ const fmtTime = t => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStar
 
 /* ============================================================
    MULTICAM STUDIO
+   One shared "edit" collects files from any number of phones and computers signed in with the same
+   ReelFlow login. Files upload the moment they are chosen, resume after drops, and everyone sees
+   everyone else's progress.
    ============================================================ */
-let mcData = null, mcMix = null, mcCams = [], mcMain = 0, mcBusy = false, mcPoll = null, mcDraftId = null;
 const AUDIO_EXT = /\.(wav|aiff?|flac|mp3|m4a)$/i, VIDEO_EXT = /\.(mp4|mov)$/i;
 const fmtSize = b => b >= 1e9 ? (b / 1e9).toFixed(1) + ' GB' : Math.max(1, Math.round(b / 1e6)) + ' MB';
-const prettyMcName = name => String(name || '').replace(/^[a-f0-9]{8}-/, '');
-const fileName = f => f.file ? f.file.name : f.upload ? prettyMcName(f.upload) : f.source;
-const mcFileState = f => f.upload ? '<span class="mc-file-badge saved">Saved</span>' : f.file ? '<span class="mc-file-badge pending">Not uploaded</span>' : '<span class="mc-file-badge">Server folder</span>';
 const mcActive = j => ['queued', 'running', 'cancelling'].includes(j.status);
+const mcStore = {
+  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+  set(k, v) { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} },
+};
+const mcTouch = () => { try { return matchMedia('(pointer:coarse)').matches; } catch { return false; } };
+const mcClient = (() => {
+  let id = mcStore.get('rf-client');
+  if (!id || !/^[A-Za-z0-9-]{8,48}$/.test(id)) {
+    id = ((typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID() : Math.random().toString(36).slice(2) + Date.now().toString(36) + '00000000').slice(0, 36);
+    mcStore.set('rf-client', id);
+  }
+  return id;
+})();
+function mcDeviceGuess() {
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+  return /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) ? 'iPad' : /Android/.test(ua) ? 'Android phone' : /Mac/.test(ua) ? 'Mac' : /Windows/.test(ua) ? 'Windows PC' : /Linux/.test(ua) ? 'Linux PC' : 'This device';
+}
+let mcDevice = mcStore.get('rf-device') || mcDeviceGuess();
+let mcData = null, mcRoom = null, mcRoomId = null, mcPoll = null, mcTick = 0, mcAuto = false, mcWake = null, mcSig = '', mcRaf = 0;
+let mcSrc = { mix: null, cams: [] };
+const mcUp = new Map();   // fid -> local upload this browser is running
+const mcConcurrency = () => mcTouch() ? 1 : 2;
+const mcChunkSize = () => Math.min((mcData && mcData.chunk) || 64 * 1024 * 1024, (mcTouch() ? 8 : 16) * 1024 * 1024);
+const mcRate = b => b >= 1e6 ? (b / 1e6).toFixed(1) + ' MB/s' : Math.max(1, Math.round(b / 1e3)) + ' KB/s';
+const mcEta = s => !isFinite(s) ? '' : s < 90 ? 'under a minute left' : s < 5400 ? `about ${Math.ceil(s / 60)} min left` : `about ${(s / 3600).toFixed(1)} h left`;
+const mcFiles = () => mcRoom?.files || [];
+const mcLocal = f => mcUp.get(f.fid);
+const mcGot = f => { const e = mcLocal(f); return e ? (e.live ?? e.sent) : f.received; };
+const mcTotal = f => mcLocal(f)?.size ?? f.expected ?? f.size;
 
-function mcInputs() {
-  const cam = (c, i) => `<li class="mc-cam"><label class="mc-main" title="Main camera"><input type="radio" name="mc-main" value="${i}" ${mcMain === i ? 'checked' : ''}>Main</label><input class="mc-label" data-mc-label="${i}" maxlength="40" value="${esc(c.label)}" aria-label="Name for camera ${i + 1}"><span class="mc-file">${esc(fileName(c))}${c.size ? ` · ${fmtSize(c.size)}` : ''}</span>${mcFileState(c)}<button type="button" class="icon-button" data-mc-remove="cam:${i}" aria-label="Remove camera ${i + 1}">${icon('x')}</button></li>`;
-  return `<div class="mc-slot"><strong>Mix</strong>${mcMix ? `<span class="mc-file">${esc(fileName(mcMix))}${mcMix.size ? ` · ${fmtSize(mcMix.size)}` : ''}</span>${mcFileState(mcMix)}<button type="button" class="icon-button" data-mc-remove="mix" aria-label="Remove the mix">${icon('x')}</button>` : '<span class="help" style="margin:0">Add the audio recording of the set.</span>'}</div>
- <div class="mc-slot mc-cams"><strong>Cameras</strong>${mcCams.length ? `<ol>${mcCams.map(cam).join('')}</ol>` : '<span class="help" style="margin:0">Add 1–8 camera videos (MP4 or MOV).</span>'}</div>`;
+function mcStatus() {
+  const files = mcFiles(), pending = files.filter(f => !f.complete);
+  const hasMix = !!(mcSrc.mix || files.some(f => f.kind === 'audio'));
+  const hasCam = !!(mcSrc.cams.length || files.some(f => f.kind === 'video'));
+  const failed = [...mcUp.values()].filter(e => e.state === 'error').length;
+  const state = !hasMix || !hasCam ? 'missing' : pending.length ? 'waiting' : 'ready';
+  return { state, pending, hasMix, hasCam, failed, cameras: files.filter(f => f.kind === 'video' && f.complete).length + mcSrc.cams.length };
+}
+
+function mcOverall() {
+  const pending = mcStatus().pending; if (!pending.length) return null;
+  const got = pending.reduce((n, f) => n + mcGot(f), 0), total = pending.reduce((n, f) => n + mcTotal(f), 0) || 1;
+  const speed = [...mcUp.values()].reduce((n, e) => n + (e.state === 'uploading' ? e.speed || 0 : 0), 0);
+  return { got, total, pct: Math.min(100, Math.floor(100 * got / total)), speed, eta: speed > 50e3 ? (total - got) / speed : NaN };
+}
+
+function mcRow(f) {
+  const e = mcLocal(f), mine = f.client === mcClient, who = mine ? 'this device' : f.device || 'another device';
+  const pct = Math.min(100, Math.floor(100 * mcGot(f) / (mcTotal(f) || 1)));
+  const isMix = f.fid && f.fid === mcRoom.mix, isMain = f.fid && f.fid === mcRoom.main;
+  const audios = mcFiles().filter(x => x.kind === 'audio' && x.complete);
+  let status;
+  if (f.complete) status = '<span class="mc-state ok">Ready</span>';
+  else if (e && e.state === 'error') status = `<span class="mc-state bad">${esc(e.error)}</span><button type="button" class="button small" data-mc-retry="${f.fid}">Try again</button>`;
+  else if (e && e.state === 'retrying') status = `<progress max="1" value="${pct / 100}" data-mc-bar="${f.fid}"></progress><span class="mc-state warn" data-mc-info="${f.fid}">${esc(e.note || 'Connection trouble, retrying…')}</span>`;
+  else if (e && e.state === 'queued') status = `<span class="mc-state">Waiting for its turn · ${pct}% already sent</span>`;
+  else if (e || f.active) status = `<progress max="1" value="${pct / 100}" data-mc-bar="${f.fid}"></progress><span class="mc-state" data-mc-info="${f.fid}">${pct}%${e ? '' : ` · ${esc(f.device || 'Another device')} is sending this`}</span>`;
+  else status = mine
+    ? `<span class="mc-state warn">Paused at ${pct}%. Choose the same file again to carry on from here.</span><button type="button" class="button small" data-mc-pick>Choose file</button>`
+    : `<span class="mc-state warn">Paused at ${pct}%. ${esc(f.device || 'The other device')} needs to open ReelFlow again to finish it.</span>`;
+  const name = f.kind === 'video'
+    ? `<input class="mc-label" data-mc-label="${f.fid}" maxlength="40" value="${esc(f.label)}" aria-label="Camera name" ${f.fid ? '' : 'disabled'}>`
+    : `<strong class="mc-audio-title">${isMix || audios.length < 2 ? 'Mix (audio)' : 'Extra audio'}</strong>`;
+  const role = f.kind === 'video'
+    ? (f.complete && f.fid ? `<button type="button" class="mc-chip ${isMain ? 'on' : ''}" data-mc-main="${f.fid}" aria-pressed="${isMain}">${isMain ? '★ Main camera' : 'Make main'}</button>` : '')
+    : (audios.length > 1 && f.complete && f.fid ? `<button type="button" class="mc-chip ${isMix ? 'on' : ''}" data-mc-mix="${f.fid}" aria-pressed="${isMix}">${isMix ? 'Using as mix' : 'Use as mix'}</button>` : '');
+  const sub = [f.original, fmtSize(mcTotal(f)), mine ? 'from this device' : f.device ? 'from ' + f.device : ''].filter(Boolean).join(' · ');
+  return `<li class="mc-file-row ${f.complete ? 'done' : ''}" data-mc-row="${f.fid || f.name}">
+ <div class="mc-file-top"><span class="mc-kind" aria-hidden="true">${icon(f.kind === 'audio' ? 'activity' : 'camera')}</span>
+ <div class="mc-file-main">${name}<span class="mc-file-sub">${esc(sub)}</span></div>
+ <div class="mc-file-actions">${role}<button type="button" class="icon-button" data-mc-remove="${esc(f.fid || f.name)}" aria-label="Remove ${esc(f.original)}">${icon('x')}</button></div></div>
+ <div class="mc-file-status">${status}</div></li>`;
+}
+
+function mcSrcRows() {
+  const row = (kind, path, label) => `<li class="mc-file-row done"><div class="mc-file-top"><span class="mc-kind" aria-hidden="true">${icon(kind === 'audio' ? 'activity' : 'camera')}</span><div class="mc-file-main"><strong class="mc-audio-title">${kind === 'audio' ? 'Mix (audio)' : esc(label)}</strong><span class="mc-file-sub">${esc(path)} · on the server</span></div><div class="mc-file-actions"><button type="button" class="icon-button" data-mc-unsource="${esc(path)}" aria-label="Remove ${esc(path)}">${icon('x')}</button></div></div></li>`;
+  return (mcSrc.mix ? row('audio', mcSrc.mix) : '') + mcSrc.cams.map(c => row('video', c.path, c.label)).join('');
+}
+
+function mcFileList() {
+  const files = [...mcFiles()].sort((a, b) => (a.kind === b.kind ? 0 : a.kind === 'audio' ? -1 : 1));
+  return files.length || mcSrc.mix || mcSrc.cams.length ? `<ul class="mc-files">${files.map(mcRow).join('')}${mcSrcRows()}</ul>` : '<p class="mc-empty">Nothing here yet. Add the audio of the set and a video from each camera.</p>';
+}
+
+function mcChecklist() {
+  const s = mcStatus(), files = mcFiles(), o = mcOverall();
+  const chip = (ok, text) => `<span class="mc-check ${ok ? 'ok' : ''}">${ok ? icon('check') : '<i></i>'}${esc(text)}</span>`;
+  return `<div class="mc-checklist">${chip(s.hasMix, s.hasMix ? 'Mix added' : 'Mix needed')}${chip(s.cameras > 0, s.cameras ? `${s.cameras} camera${s.cameras === 1 ? '' : 's'} ready` : 'Camera needed')}${s.pending.length ? `<span class="mc-check busy"><i></i><span id="mc-overall">${s.pending.length} uploading · ${o.pct}%${o.speed ? ' · ' + mcRate(o.speed) : ''}${o.eta ? ' · ' + mcEta(o.eta) : ''}</span></span>` : ''}</div>`;
+}
+
+function mcRoomBody() {
+  const keep = mcUp.size ? `<p class="mc-note">${'wakeLock' in navigator ? 'Keep ReelFlow open while files upload. Your screen will stay awake.' : 'Keep ReelFlow open and your screen on while files upload.'}</p>` : '';
+  return `<div class="mc-room-head"><label class="field mc-room-name"><span>Edit name</span><input name="name" maxlength="80" value="${esc(mcRoom.name)}" placeholder="e.g. Mojo’s · 14 Nov" enterkeyhint="done"></label>
+ <div class="mc-room-tools"><button type="button" class="button small" data-mc-invite>${icon('external')}Invite</button><button type="button" class="text-button" data-mc-leave>Close</button><button type="button" class="text-button danger" data-mc-discard>Discard</button></div></div>
+ <p class="mc-invite">Another phone or computer? Sign in with this same ReelFlow login, open <strong>Multicam</strong> and tap <strong>Join</strong> on this edit, or send them the invite link. Everyone's files land here.</p>
+ <div class="mc-add"><button type="button" class="primary mc-add-btn" data-mc-pick>${icon('plus')}Add files</button><span class="mc-add-hint">${mcTouch() ? 'Choose videos and audio from your phone. They upload right away.' : 'Or drop files anywhere in this box. They upload right away.'}</span></div>
+ <p class="mc-device">Uploading as <button type="button" class="text-button" data-mc-device>${esc(mcDevice)} ${icon('edit')}</button></p>
+ ${mcChecklist()}${keep}<div id="mc-file-list">${mcFileList()}</div>`;
+}
+
+function mcStartPanel(data) {
+  const drafts = data.jobs.filter(j => j.status === 'draft');
+  return `<div class="mc-hero"><h2>Start an edit</h2><p>Add the audio of the set and a video from each camera. Files upload as soon as you choose them, from as many phones or computers as you like.</p>
+ <label class="field">Edit name<input name="name" maxlength="80" placeholder="e.g. Mojo’s · 14 Nov" value=""></label>
+ <div class="mc-add"><button type="button" class="primary mc-add-btn" data-mc-pick>${icon('plus')}Add files</button><span class="mc-add-hint">${mcTouch() ? 'Choose videos and audio from your phone.' : 'Or drop files anywhere in this box.'}</span></div></div>
+ ${drafts.length ? `<div class="mc-joinlist"><h3>Edits waiting for files</h3>${drafts.map(mcDraftCard).join('')}</div>` : ''}`;
+}
+
+function mcDraftCard(j) {
+  const d = j.draft || {};
+  const bits = [d.mix ? 'Mix ✓' : 'No mix yet', `${d.cameras || 0} camera${d.cameras === 1 ? '' : 's'}`, d.uploading ? `${d.uploading} uploading` : '', (d.devices || []).join(', ')].filter(Boolean).join(' · ');
+  return `<div class="mc-draft"><div><strong>${esc(j.name)}</strong><span class="help">${esc(bits)}</span></div><div class="inline-actions"><button type="button" class="button small" data-mc-join="${j.id}" ${mcRoomId === j.id ? 'disabled' : ''}>${mcRoomId === j.id ? 'You’re in' : 'Join'}</button><button type="button" class="text-button" data-mc-action="delete" data-id="${j.id}">Discard</button></div></div>`;
 }
 
 function fmtRemovedGaps(ranges) {
@@ -2438,220 +2546,351 @@ function fmtRemovedGaps(ranges) {
 }
 
 function mcJob(j) {
+  if (j.status === 'draft') return mcDraftCard(j);
   const r = j.result || {}, active = mcActive(j);
   const tone = j.status === 'done' ? 'green' : ['failed', 'interrupted'].includes(j.status) ? 'rust' : '';
-  const label = { draft: 'Collecting files', queued: 'Queued', running: 'Working', cancelling: 'Cancelling', done: 'Finished', failed: 'Failed', interrupted: 'Interrupted', cancelled: 'Cancelled' }[j.status] || j.status;
+  const label = { queued: 'Queued', running: 'Working', cancelling: 'Cancelling', done: 'Finished', failed: 'Failed', interrupted: 'Interrupted', cancelled: 'Cancelled' }[j.status] || j.status;
   const facts = [r.bpm ? `${Math.round(r.bpm)} BPM` : '', r.drops ? `${r.drops} drop${r.drops === 1 ? '' : 's'}` : '', r.clips?.length ? `${r.clips.length} clip${r.clips.length === 1 ? '' : 's'}` : '', fmtRemovedGaps(r.removed_ranges)].filter(Boolean).join(' · ');
   return `<article class="mc-job" data-mc-job="${j.id}"><div class="mc-job-head"><h3>${esc(j.name)}</h3>${badge(label, tone)}</div>
  ${active ? `<p class="help">${esc(j.stage)}</p><progress max="1" value="${j.progress}"></progress><p class="help">${Math.round(j.progress * 100)}%</p>` : ''}
  ${j.message ? `<p class="${['failed', 'interrupted'].includes(j.status) ? 'editor-error' : 'help'}">${esc(j.message)}</p>` : ''}
  ${facts ? `<p class="help">${esc(facts)}</p>` : ''}${r.guide ? `<p class="help">AI: ${esc(r.guide)}</p>` : ''}
  ${r.clips?.length ? `<ul class="mc-clips">${r.clips.map(c => `<li>${esc(c.title || 'Clip')} <span>${Math.round(c.duration || 0)}s${c.look && c.look !== 'none' ? ' · ' + esc(c.look) : ''}</span></li>`).join('')}</ul>` : ''}
- <div class="inline-actions" style="margin-top:8px">${j.status === 'draft' ? `<button type="button" class="button small" data-mc-open="${j.id}">${mcDraftId === j.id ? 'Opened' : 'Open shared draft'}</button>` : ''}${active ? `<button type="button" class="text-button" data-mc-action="cancel" data-id="${j.id}">Cancel</button>` : ''}${['failed', 'interrupted', 'cancelled'].includes(j.status) ? `<button type="button" class="button small" data-mc-action="retry" data-id="${j.id}">Retry</button>` : ''}${r.full && !r.youtube && j.status === 'done' ? `<a class="button small" href="/api/multicam/jobs/${j.id}/full" download>${icon('upload')}Download full edit</a>` : ''}${r.queued ? `<a class="text-button" href="#library">See clips</a>` : ''}${r.youtube_job_id ? `<button type="button" class="text-button" data-mc-youtube="${r.youtube_job_id}">Review on YouTube</button>` : r.youtube ? '<a class="text-button" href="#youtube">Open YouTube</a>' : ''}${!active ? `<button type="button" class="text-button" data-mc-action="delete" data-id="${j.id}">Delete</button>` : ''}</div>
+ <div class="inline-actions" style="margin-top:8px">${active ? `<button type="button" class="text-button" data-mc-action="cancel" data-id="${j.id}">Cancel</button>` : ''}${['failed', 'interrupted', 'cancelled'].includes(j.status) ? `<button type="button" class="button small" data-mc-action="retry" data-id="${j.id}">Retry</button>` : ''}${r.full && !r.youtube && j.status === 'done' ? `<a class="button small" href="/api/multicam/jobs/${j.id}/full" download>${icon('upload')}Download full edit</a>` : ''}${r.queued ? `<a class="text-button" href="#library">See clips</a>` : ''}${r.youtube_job_id ? `<button type="button" class="text-button" data-mc-youtube="${r.youtube_job_id}">Review on YouTube</button>` : r.youtube ? '<a class="text-button" href="#youtube">Open YouTube</a>' : ''}${!active ? `<button type="button" class="text-button" data-mc-action="delete" data-id="${j.id}">Delete</button>` : ''}</div>
  ${j.log?.length ? `<details class="mc-log"><summary>Engine log</summary><pre>${esc(j.log.join('\n'))}</pre></details>` : ''}</article>`;
 }
 
-function mcJobs(data) { return data.jobs.length ? data.jobs.map(mcJob).join('') : '<p class="help">Finished edits and progress appear here.</p>'; }
+function mcJobs(data) {
+  const jobs = data.jobs.filter(j => j.status !== 'draft');
+  return jobs.length ? jobs.map(mcJob).join('') : '<p class="help">Finished edits and progress appear here.</p>';
+}
 
 function multicamView(data) {
   const sources = data.sources || [];
   const choice = (name, options, checked) => options.map(([v, l, h]) => `<label><input type="radio" name="${name}" value="${v}" ${v === checked ? 'checked' : ''}><span><strong>${l}</strong>${h ? esc(h) : ''}</span></label>`).join('');
-  const pendingCount = [mcMix, ...mcCams].filter(x => x?.file).length;
-  return header('Multicam', 'Sync camera angles to a mix and create a full set and social clips.') + `<div class="mc-layout">
- <form id="mc-form" class="mc-form">
- <section class="mc-step"><h2><span>1</span>The set</h2><label class="field">Name<input name="name" maxlength="80" placeholder="e.g. Mojo’s · 14 Nov" value="${esc(mcData?.draftName || '')}"></label></section>
- <section class="mc-step"><h2><span>2</span>Mix &amp; cameras</h2>
- <div class="mc-shared"><p class="help">${mcDraftId ? `<strong>Shared draft open</strong> (${esc(mcData?.draftName || mcDraftId)}). Both people sign in with the same Reelflow login, upload their own audio or cameras, and press <strong>Upload my files</strong>. Either person can press <strong>Make the edit</strong> once all parts are saved.` : 'Uploading from two computers (e.g. one person has the audio and each has two cameras)? Both sign in with the same Reelflow login and create a shared edit first.'}</p><div class="inline-actions" style="margin-top:8px">${mcDraftId ? `<button type="button" class="primary small" data-mc-save ${pendingCount ? '' : 'disabled'}>Upload my files${pendingCount ? ` (${pendingCount})` : ''}</button><button type="button" class="button small" data-mc-refresh>Refresh inputs</button><button type="button" class="text-button" data-mc-new>Start a new edit</button>` : '<button type="button" class="button small" data-mc-create>Create shared edit</button>'}</div></div>
- <div class="mc-drop" id="mc-drop">${icon('upload')}<p><strong>Drop the mix and camera videos here</strong><br>Audio becomes the mix; MP4/MOV become cameras.</p><button type="button" class="button small" data-mc-pick>Choose files</button><input type="file" id="mc-files" multiple accept=".wav,.aif,.aiff,.flac,.mp3,.m4a,.mp4,.mov" hidden></div>
- ${sources.length ? `<details class="mc-sources"><summary>Use files already on the server (${sources.length})</summary><ul>${sources.map(f => `<li><span>${esc(f.path)} · ${fmtSize(f.size)}</span><button type="button" class="text-button" data-mc-source="${esc(f.path)}" data-kind="${f.kind}">${f.kind === 'audio' ? 'Use as mix' : 'Add camera'}</button></li>`).join('')}</ul></details>` : `<p class="help">Huge files? Copy them into <code>${esc(data.source_folder)}</code> on the server.</p>`}
- <div id="mc-inputs">${mcInputs()}</div></section>
- <section class="mc-step"><h2><span>3</span>What to make</h2>
+  const room = !!(mcRoomId && mcRoom);
+  const wide = typeof window.innerWidth === 'number' ? window.innerWidth > 760 : true;
+  const options = `<details class="mc-options" ${wide ? 'open' : ''}><summary>What to make <span class="help">The defaults are a good start.</span></summary>
  <label class="toggle field"><span>Full edit (16:9)</span><input type="checkbox" name="full" checked></label>
  <label class="toggle field"><span>Add full set to YouTube for review</span><input type="checkbox" name="youtube" checked></label>
  <label class="field">Social clips (9:16)<select name="clips">${[[12, '12 clips'], [6, '6 clips'], [20, '20 clips'], [30, '30 clips'], [0, 'As many as the music offers'], [-1, 'None']].map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select></label>
  <label class="toggle field"><span>Add clips to queue (Instagram, mirrored to YouTube &amp; TikTok)</span><input type="checkbox" name="queue" checked></label>
- <label class="toggle field"><span>Cut stretches with no consistent song (talking between sets) — applies to both full set &amp; short clips</span><input type="checkbox" name="trim_talk" checked></label>
- <label class="field">Extra spoken ranges to remove<textarea name="remove_ranges" rows="2" placeholder="12:30-13:15&#10;28:00-28:40"></textarea><span>Optional start–end ranges from mix start, cut from both full set and short clips.</span></label>
- <label class="field">In the queue<select name="mode"><option value="mix">Mix in with everything else</option><option value="next">Keep together, post next</option></select></label></section>
- <section class="mc-step"><h2><span>4</span>Style</h2>
+ <label class="toggle field"><span>Cut stretches with no consistent song (talking between sets) from both the full set &amp; clips</span><input type="checkbox" name="trim_talk" checked></label>
+ <label class="field">Extra spoken ranges to remove<textarea name="remove_ranges" rows="2" placeholder="12:30-13:15&#10;28:00-28:40"></textarea><span>Optional start–end ranges from mix start.</span></label>
+ <label class="field">In the queue<select name="mode"><option value="mix">Mix in with everything else</option><option value="next">Keep together, post next</option></select></label>
  <fieldset class="field choice"><legend>Pace</legend>${choice('pace', [['chilled', 'Chilled', 'Longer holds, fewer cuts.'], ['balanced', 'Balanced', 'Quick in drops, long in breakdowns.'], ['energetic', 'Energetic', 'More cuts, still on the beat.']], 'balanced')}</fieldset>
  <fieldset class="field choice"><legend>Looks on the clips</legend>${choice('looks', [['auto', 'Mix it up', 'About a third B&W, the rest rotating looks.'], ['off', 'Natural colour', '']], 'auto')}</fieldset>
  <label class="field">Quality<select name="quality"><option value="1080">1080p · fastest</option><option value="2160">4K · slower</option></select></label>
- <label class="field">Notes for the AI (optional)<textarea name="notes" maxlength="2000" rows="3" placeholder="e.g. Big drop at 42:10. Skip the first five minutes."></textarea></label></section>
- <div class="drawer-actions"><button class="primary" type="submit" id="mc-start">${icon('spark')}Make the edit</button></div>
- <progress id="mc-upload" max="1" value="0" hidden></progress><p id="mc-status" class="help" role="status"></p>
+ <label class="field">Notes for the AI (optional)<textarea name="notes" maxlength="2000" rows="3" placeholder="e.g. Big drop at 42:10. Skip the first five minutes."></textarea></label>
+ ${sources.length ? `<details class="mc-sources"><summary>Use files already on the server (${sources.length})</summary><ul>${sources.map(f => `<li><span>${esc(f.path)} · ${fmtSize(f.size)}</span><button type="button" class="text-button" data-mc-source="${esc(f.path)}" data-kind="${f.kind}">${f.kind === 'audio' ? 'Use as mix' : 'Add camera'}</button></li>`).join('')}</ul></details>` : `<p class="help">Huge files? Copy them into <code>${esc(data.source_folder)}</code> on the server.</p>`}</details>`;
+  return header('Multicam', 'Sync camera angles to a mix and create a full set and social clips.') + `<div class="mc-layout">
+ <form id="mc-form" class="mc-form" novalidate>
+ <section class="mc-room ${room ? '' : 'mc-room-new'}" id="mc-room-box"><div id="mc-room-body">${room ? mcRoomBody() : mcStartPanel(data)}</div>
+ <input type="file" id="mc-files" multiple accept="video/mp4,video/quicktime,audio/*,.mp4,.mov,.wav,.aif,.aiff,.flac,.mp3,.m4a" hidden></section>
+ ${room ? options + (() => { const t = mcStartText(); return `<div class="mc-startbar" id="mc-startbar"><p class="mc-startinfo" id="mc-startinfo" role="status">${esc(t.info)}</p><button class="primary ${t.armed ? 'armed' : ''}" type="submit" id="mc-start" ${t.disabled ? 'disabled' : ''}>${icon('spark')}<span>${t.label}</span></button></div>`; })() : ''}
  </form>
  <aside class="mc-side"><h2>Edits</h2><div id="mc-jobs">${mcJobs(data)}</div></aside></div>`;
 }
 
-function mcSyncSaveButton() {
-  const btn = document.querySelector('[data-mc-save]');
-  if (!btn) return;
-  const n = [mcMix, ...mcCams].filter(x => x?.file).length;
-  btn.disabled = !n;
-  btn.textContent = n ? `Upload my files (${n})` : 'Upload my files';
+function mcStartText() {
+  const s = mcStatus(), o = mcOverall();
+  return {
+    disabled: s.state === 'missing', armed: mcAuto && s.state !== 'ready',
+    label: s.state === 'waiting' ? (mcAuto ? 'Cancel auto-start' : 'Start when uploads finish') : 'Make the edit',
+    info: s.state === 'missing' ? (!s.hasMix && !s.hasCam ? 'Add the audio of the set and at least one camera video.' : !s.hasMix ? 'Add the audio of the set.' : 'Add at least one camera video.')
+      : s.state === 'waiting' ? (mcAuto ? 'The edit will start by itself as soon as every upload finishes.' : `${s.pending.length} file${s.pending.length === 1 ? ' is' : 's are'} still uploading (${o.pct}%). Everyone can leave this page open and it will carry on.`)
+      : 'Everything is in. Make the edit when you are ready.',
+  };
 }
 
-function mcAddFiles(files) {
-  let skipped = 0;
-  for (const file of files) {
-    if (AUDIO_EXT.test(file.name)) mcMix = { file, size: file.size };
-    else if (VIDEO_EXT.test(file.name) && mcCams.length < 8) mcCams.push({ file, size: file.size, label: 'Camera ' + String.fromCharCode(65 + mcCams.length) });
-    else skipped++;
-  }
-  if (skipped) toast(`Skipped ${skipped} unsupported file${skipped === 1 ? '' : 's'}.`, true);
-  $('#mc-inputs').innerHTML = mcInputs();
-  mcSyncSaveButton();
-  icons();
+function mcPaintStart() {
+  const btn = $('#mc-start'), info = $('#mc-startinfo'); if (!btn || !info) return;
+  const t = mcStartText();
+  btn.disabled = t.disabled; btn.classList.toggle('armed', t.armed);
+  btn.querySelector('span').textContent = t.label; info.textContent = t.info;
 }
 
-async function mcUpload(jobId, file, onProgress) {
-  const chunk = mcData.chunk || 64 * 1024 * 1024; let off = 0, name = file.name;
-  const uploadName = crypto.randomUUID().slice(0, 8) + '-' + file.name;
-  while (true) {
-    const end = Math.min(file.size, off + chunk), final = end >= file.size; let tries = 0, res;
-    for (;;) {
-      try {
-        const r = await fetch(`/api/multicam/jobs/${jobId}/upload?name=${encodeURIComponent(uploadName)}&offset=${off}&final=${final}`, { method: 'POST', headers: { 'X-CSRF-Token': state.csrf, 'Content-Type': 'application/octet-stream' }, body: file.slice(off, end) });
-        res = await r.json().catch(() => ({ detail: `Upload failed (HTTP ${r.status}).` }));
-        if (!r.ok) throw new Error(typeof res.detail === 'string' ? res.detail : 'Upload failed.');
-        break;
-      } catch (e) { if (++tries >= 5) throw e; await new Promise(r => setTimeout(r, 2000 * tries)); }
+function mcPaintProgress() {
+  document.querySelectorAll('[data-mc-bar]').forEach(bar => {
+    const f = mcFiles().find(x => x.fid === bar.dataset.mcBar); if (!f) return;
+    const e = mcLocal(f), got = mcGot(f), total = mcTotal(f) || 1, pct = Math.min(100, Math.floor(100 * got / total));
+    bar.value = got / total;
+    const info = document.querySelector(`[data-mc-info="${f.fid}"]`);
+    if (info && !(e && e.state === 'retrying')) {
+      const extra = e && e.speed ? ` · ${mcRate(e.speed)}${e.speed > 50e3 ? ' · ' + mcEta((total - got) / e.speed) : ''}` : '';
+      info.textContent = `${pct}%${e ? extra : ` · ${f.device || 'Another device'} is sending this`}`;
     }
-    if (res.resend_from !== undefined) { off = res.resend_from; continue; }
-    off = end; onProgress(off); if (res.name) name = res.name;
-    if (final) return name;
-  }
+  });
+  const all = $('#mc-overall'), o = mcOverall(), s = mcStatus();
+  if (all && o) all.textContent = `${s.pending.length} uploading · ${o.pct}%${o.speed ? ' · ' + mcRate(o.speed) : ''}${o.eta ? ' · ' + mcEta(o.eta) : ''}`;
+  mcPaintStart();
 }
 
-async function mcOpenDraft(id, silent = false) {
-  const data = await api(`/api/multicam/jobs/${id}/inputs`);
-  const keepLocal = id === mcDraftId, localMix = keepLocal && mcMix?.file ? mcMix : null, localCams = keepLocal ? mcCams.filter(x => x.file) : [];
-  const prevLabels = new Map(mcCams.filter(x => x.upload).map(x => [x.upload, x.label]));
-  mcDraftId = id;
-  const match = mcData?.jobs?.find(j => j.id === id);
-  if (mcData && match?.name) mcData.draftName = match.name;
-  const mix = data.inputs.find(x => x.kind === 'audio');
-  mcMix = localMix || (mix ? { upload: mix.name, size: mix.size } : null);
-  mcCams = [
-    ...data.inputs.filter(x => x.kind === 'video').map((x, i) => ({ upload: x.name, size: x.size, label: prevLabels.get(x.name) || 'Camera ' + String.fromCharCode(65 + i) })),
-    ...localCams,
-  ].slice(0, 8);
-  if (mcMain >= mcCams.length) mcMain = 0;
-  if (silent) {
-    const box = $('#mc-inputs');
-    if (box) { box.innerHTML = mcInputs(); mcSyncSaveButton(); icons(); }
+function mcPaintSoon() { if (!mcRaf) mcRaf = setTimeout(() => { mcRaf = 0; mcPaintProgress(); }, 250); }
+
+function mcPaint(force = false) {
+  const body = $('#mc-room-body'); if (!body || !mcRoom) return;
+  const sig = JSON.stringify([mcRoom.name, mcRoom.main, mcRoom.mix, mcDevice, mcSrc, mcAuto, mcFiles().map(f => [f.fid, f.name, f.complete, f.active, f.label, f.expected]), [...mcUp].map(([k, e]) => [k, e.state, e.error, e.note])]);
+  const typing = body.contains(document.activeElement) && /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName);
+  if (sig !== mcSig && !typing || force) {
+    mcSig = sig; body.innerHTML = mcRoomBody(); icons();
+  } else if (typing && sig !== mcSig) {
+    // Someone else changed the list while this person is typing: update everything except the box they are in.
+    const list = $('#mc-file-list'), check = $('.mc-checklist');
+    if (list && !list.contains(document.activeElement)) { list.innerHTML = mcFileList(); icons(); mcSig = sig; }
+    if (check) check.outerHTML = mcChecklist();
+  }
+  mcPaintProgress();
+}
+
+function mcRoomStore(id) { mcStore.set('rf-mc-room', id || null); }
+
+function mcLeave(silent = false) {
+  for (const [fid, e] of mcUp) { e.cancelled = true; try { e.xhr?.abort(); } catch {} mcUp.delete(fid); }
+  mcRoomId = null; mcRoom = null; mcAuto = false; mcSrc = { mix: null, cams: [] }; mcSig = ''; mcRoomStore(null);
+  mcWakeSync();
+  if (!silent && currentPage === 'multicam') { try { history.replaceState(null, '', '#multicam'); } catch {} }
+}
+
+async function mcEnter(data) {
+  const fromLink = (location.hash.split('/')[1] || '').trim();
+  const wanted = fromLink || mcRoomId || mcStore.get('rf-mc-room');
+  const open = wanted && data.jobs.find(j => j.id === wanted && j.status === 'draft');
+  if (!open) {
+    if (fromLink) toast('That shared edit has already started or was deleted.', true);
+    if (mcRoomId || wanted) mcLeave(true);
+    if (fromLink) { try { history.replaceState(null, '', '#multicam'); } catch {} }
     return;
   }
-  await render();
+  if (mcRoomId !== open.id) { mcLeave(true); mcRoomId = open.id; }
+  try { mcRoom = await api(`/api/multicam/jobs/${open.id}/inputs`); }
+  catch { mcLeave(true); return; }
+  if (mcRoom.started) { mcLeave(true); return; }
+  mcRoomStore(open.id);
+  try { history.replaceState(null, '', '#multicam/' + open.id); } catch {}
 }
 
-async function mcSaveInputs() {
-  if (!mcDraftId) return;
-  const files = [mcMix, ...mcCams].filter(x => x?.file);
-  if (!files.length) { toast('Choose an audio or camera file first.', true); return; }
-  const status = $('#mc-status'), bar = $('#mc-upload'); bar.hidden = false;
-  const total = files.reduce((n, x) => n + x.file.size, 0) || 1; let done = 0;
-  mcBusy = true;
+async function mcRefreshRoom() {
+  if (!mcRoomId) return;
+  const id = mcRoomId;
   try {
-    for (const item of files) {
-      status.textContent = `Uploading ${item.file.name}…`;
-      const base = done; const name = await mcUpload(mcDraftId, item.file, sent => {
-        bar.value = (base + sent) / total;
-        status.textContent = `Uploading ${item.file.name} · ${Math.round(bar.value * 100)}%`;
-      });
-      done += item.file.size; delete item.file; item.upload = name;
-    }
-    status.textContent = 'Files uploaded to the shared edit.';
-    toast('Files uploaded to the shared edit.');
-    await mcOpenDraft(mcDraftId, true);
-  } catch (e) { status.textContent = e.message; toast(e.message, true); }
-  finally { mcBusy = false; bar.hidden = true; }
+    const st = await api(`/api/multicam/jobs/${id}/inputs`);
+    if (id !== mcRoomId) return;
+    if (st.started) { toast('This edit has been started. Follow it under Edits.'); mcLeave(); await render(); return; }
+    mcRoom = st; mcPaint();
+    if (mcAuto && mcStatus().state === 'ready') mcStart();
+  } catch (e) {
+    if (/not found/i.test(e.message)) { toast('This shared edit was deleted.', true); mcLeave(); await render(); }
+  }
 }
 
-async function mcSubmit(form) {
-  if (mcBusy) return;
-  if (!mcMix) { toast('Add the mix (audio file).', true); return; }
-  if (!mcCams.length) { toast('Add at least one camera video.', true); return; }
-  const fd = new FormData(form); const clips = Number(fd.get('clips'));
+async function mcCreateRoom() {
+  const typed = ($('#mc-form [name="name"]')?.value || '').trim();
+  const name = typed || 'Multicam edit · ' + new Date().toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  const { id } = await api('/api/multicam/jobs', 'POST', { name });
+  mcRoomId = id; mcRoomStore(id); mcSrc = { mix: null, cams: [] };
+  mcRoom = await api(`/api/multicam/jobs/${id}/inputs`);
+  try { history.replaceState(null, '', '#multicam/' + id); } catch {}
+  mcData.jobs.unshift({ id, name, status: 'draft', draft: {} });
+  const body = $('#mc-room-body');
+  if (!$('#mc-startbar')) await render();
+  else if (body) { body.innerHTML = mcRoomBody(); icons(); }
+}
+
+async function mcAddFiles(fileList) {
+  const files = [...fileList]; if (!files.length) return;
+  const ok = files.filter(f => AUDIO_EXT.test(f.name) || VIDEO_EXT.test(f.name));
+  if (ok.length < files.length) toast(`Skipped ${files.length - ok.length} file${files.length - ok.length === 1 ? '' : 's'} that ${files.length - ok.length === 1 ? 'is' : 'are'} not MP4, MOV, WAV, AIFF, FLAC, MP3 or M4A.`, true);
+  if (!ok.length) return;
+  try {
+    if (!mcRoomId) await mcCreateRoom();
+    const room = mcRoomId;
+    for (const file of ok) {
+      const { file: rec } = await api(`/api/multicam/jobs/${room}/files`, 'POST', { name: file.name, size: file.size, client: mcClient, device: mcDevice });
+      if (rec.complete) { toast(`${file.name} is already uploaded.`); continue; }
+      mcUp.set(rec.fid, { file, room, name: rec.name, size: file.size, sent: rec.received, live: rec.received, state: 'queued', samples: [], speed: 0 });
+    }
+  } catch (e) { toast(e.message, true); }
+  await mcRefreshRoom(); mcPump();
+}
+
+function mcSample(e, bytes) {
+  const now = Date.now(); e.live = bytes; e.samples.push([now, bytes]);
+  while (e.samples.length > 2 && now - e.samples[0][0] > 8000) e.samples.shift();
+  const [t0, b0] = e.samples[0], span = (now - t0) / 1000;
+  if (span >= 1) e.speed = Math.max(0, (bytes - b0) / span);
+  mcPaintSoon();
+}
+
+function mcXhr(url, blob, e) {
+  return new Promise(resolve => {
+    const xhr = new XMLHttpRequest(); e.xhr = xhr;
+    xhr.open('POST', url);
+    xhr.setRequestHeader('X-CSRF-Token', state.csrf);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.timeout = Math.max(120000, blob.size / 20);
+    const base = e.sent;
+    xhr.upload.onprogress = ev => mcSample(e, base + ev.loaded);
+    xhr.onload = () => { let json = null; try { json = JSON.parse(xhr.responseText); } catch {} resolve({ status: xhr.status, json }); };
+    xhr.onerror = xhr.ontimeout = () => resolve({ status: 0 });
+    xhr.onabort = () => resolve({ status: -1 });
+    xhr.send(blob);
+  });
+}
+
+const mcSleep = ms => new Promise(r => setTimeout(r, ms));
+const mcOnline = () => new Promise(r => { const done = () => { window.removeEventListener('online', done); r(); }; window.addEventListener('online', done); setTimeout(done, 5000); });
+
+async function mcRun(fid) {
+  const e = mcUp.get(fid); if (!e) return;
+  const chunk = mcChunkSize(); let tries = 0; e.state = 'uploading'; e.samples = []; mcPaint();
+  while (!e.cancelled) {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) { e.state = 'retrying'; e.note = 'Waiting for a connection…'; mcPaint(); await mcOnline(); continue; }
+    e.state = 'uploading';
+    const off = e.sent, end = Math.min(e.size, off + chunk), final = end >= e.size;
+    const res = await mcXhr(`/api/multicam/jobs/${e.room}/upload?name=${encodeURIComponent(e.name)}&fid=${fid}&offset=${off}&final=${final}`, e.file.slice(off, end), e);
+    if (e.cancelled || res.status === -1) return;
+    if (res.status === 200 && res.json) {
+      tries = 0;
+      if (res.json.resend_from !== undefined) { e.sent = e.live = Math.min(e.size, res.json.resend_from); continue; }
+      e.sent = e.live = final ? e.size : end; mcPaintSoon();
+      if (res.json.complete || final) break;
+      continue;
+    }
+    const detail = (res.json && typeof res.json.detail === 'string') ? res.json.detail : '';
+    if (res.status === 404 || res.status === 409) { mcUp.delete(fid); toast(detail || 'This file was removed from the shared edit.', true); mcRefreshRoom(); return; }
+    if (res.status === 401) { showLogin(); e.state = 'error'; e.error = 'Signed out. Sign in again, then tap Try again.'; mcPaint(); return; }
+    if (res.status === 422 || res.status === 413) { e.state = 'error'; e.error = detail || 'The server refused this file.'; e.sent = e.live = 0; mcPaint(); return; }
+    if (++tries > 30) { e.state = 'error'; e.error = 'Could not reach ReelFlow. Check the connection, then try again.'; mcPaint(); return; }
+    e.state = 'retrying'; e.live = e.sent;
+    for (let wait = Math.min(30, 2 * tries); wait > 0 && !e.cancelled; wait--) { e.note = `Connection trouble. Trying again in ${wait}s…`; mcPaint(); await mcSleep(1000); }
+    e.samples = [];
+  }
+  if (e.cancelled) return;
+  mcUp.delete(fid);
+  await mcRefreshRoom();
+}
+
+function mcPump() {
+  let running = [...mcUp.values()].filter(e => e.running).length;
+  for (const [fid, e] of mcUp) {
+    if (running >= mcConcurrency()) break;
+    if (!e.running && e.state === 'queued') {
+      e.running = true; running++;
+      mcRun(fid).catch(err => { e.state = 'error'; e.error = err.message; }).finally(() => { e.running = false; mcPump(); mcPaint(); });
+    }
+  }
+  mcWakeSync(); mcPaint();
+}
+
+async function mcWakeSync() {
+  const need = [...mcUp.values()].some(e => !e.cancelled && e.state !== 'error');
+  try {
+    if (need && !mcWake && !document.hidden && navigator.wakeLock) {
+      mcWake = await navigator.wakeLock.request('screen');
+      mcWake.addEventListener('release', () => { mcWake = null; });
+    } else if (!need && mcWake) { await mcWake.release(); mcWake = null; }
+  } catch {}
+}
+
+async function mcStart() {
+  const form = $('#mc-form'); if (!form || !mcRoom) return;
+  const s = mcStatus();
+  if (s.state === 'missing') { toast($('#mc-startinfo')?.textContent || 'Add the mix and a camera first.', true); return; }
+  if (s.state === 'waiting') { mcAuto = !mcAuto; mcPaint(true); return; }
+  mcAuto = false;
+  const fd = new FormData(form), clips = Number(fd.get('clips'));
   if (!form.elements.full.checked && clips < 0) { toast('Choose a full edit, social clips, or both.', true); return; }
-  mcBusy = true; $('#mc-start').disabled = true; const bar = $('#mc-upload'), status = $('#mc-status');
+  let body = {
+    clips, full: form.elements.full.checked, youtube: form.elements.youtube.checked, queue: form.elements.queue.checked, mode: fd.get('mode'),
+    pace: fd.get('pace'), looks: fd.get('looks'), quality: fd.get('quality'), notes: fd.get('notes') || '',
+    trim_talk: form.elements.trim_talk.checked, remove_ranges: fd.get('remove_ranges') || '',
+  };
+  if (mcSrc.mix || mcSrc.cams.length) {
+    const vids = mcFiles().filter(f => f.kind === 'video' && f.complete), mix = mcFiles().find(f => f.fid === mcRoom.mix);
+    body = {
+      ...body, audio: mcSrc.mix ? { source: mcSrc.mix } : mix ? { upload: mix.name } : null,
+      cameras: [...vids.map(f => ({ upload: f.name, label: f.label })), ...mcSrc.cams.map(c => ({ source: c.path, label: c.label }))],
+      main: Math.max(0, vids.findIndex(f => f.fid === mcRoom.main)),
+    };
+  }
+  const btn = $('#mc-start'); if (btn) btn.disabled = true;
   try {
-    const id = mcDraftId || (await api('/api/multicam/jobs', 'POST', { name: fd.get('name') || '' })).id;
-    mcDraftId = id;
-    const uploads = [mcMix, ...mcCams].filter(x => x.file); const total = uploads.reduce((n, x) => n + x.file.size, 0) || 1; let done = 0;
-    bar.hidden = !uploads.length;
-    for (const item of uploads) {
-      status.textContent = `Uploading ${item.file.name}…`;
-      const base = done; item.upload = await mcUpload(id, item.file, sent => { bar.value = (base + sent) / total; status.textContent = `Uploading ${item.file.name} · ${Math.round(bar.value * 100)}%`; });
-      done += item.file.size;
-    }
-    const ref = x => x.upload ? { upload: x.upload } : { source: x.source };
-    status.textContent = 'Starting the edit…';
-    await api(`/api/multicam/jobs/${id}/start`, 'POST', {
-      audio: ref(mcMix), cameras: mcCams.map(cam => ({ ...ref(cam), label: cam.label })), main: Math.min(mcMain, mcCams.length - 1),
-      clips, full: form.elements.full.checked, youtube: form.elements.youtube.checked, queue: form.elements.queue.checked, mode: fd.get('mode'),
-      pace: fd.get('pace'), looks: fd.get('looks'), quality: fd.get('quality'), notes: fd.get('notes') || '',
-      trim_talk: form.elements.trim_talk.checked, remove_ranges: fd.get('remove_ranges') || '',
-    });
-    mcMix = null; mcCams = []; mcMain = 0; mcDraftId = null; status.textContent = ''; bar.hidden = true;
-    toast('Edit started on the server.');
+    await api(`/api/multicam/jobs/${mcRoomId}/start`, 'POST', body);
+    mcLeave(); toast('Edit started on the server.');
     await render();
-  } catch (e) { status.textContent = e.message; toast(e.message, true); }
-  finally { mcBusy = false; const b = $('#mc-start'); if (b) b.disabled = false; }
+  } catch (e) { toast(e.message, true); mcPaintStart(); }
 }
 
 function bindMulticam() {
   const form = $('#mc-form'); if (!form) return;
-  const input = $('#mc-files'), zone = $('#mc-drop');
+  const input = $('#mc-files'), zone = $('#mc-room-box');
   input.addEventListener('change', () => { mcAddFiles(input.files); input.value = ''; });
   zone.addEventListener('dragover', e => { e.preventDefault(); zone.classList.add('dragging'); });
-  zone.addEventListener('dragleave', () => zone.classList.remove('dragging'));
+  zone.addEventListener('dragleave', e => { if (!zone.contains(e.relatedTarget)) zone.classList.remove('dragging'); });
   zone.addEventListener('drop', e => { e.preventDefault(); zone.classList.remove('dragging'); mcAddFiles(e.dataTransfer.files); });
-  form.addEventListener('input', e => { if (e.target.dataset.mcLabel !== undefined) mcCams[Number(e.target.dataset.mcLabel)].label = e.target.value; if (e.target.name === 'name') mcData.draftName = e.target.value; });
-  form.addEventListener('change', e => { if (e.target.name === 'mc-main') mcMain = Number(e.target.value); });
-  form.addEventListener('submit', e => { e.preventDefault(); mcSubmit(form); });
+  form.addEventListener('submit', e => { e.preventDefault(); mcStart(); });
+  form.addEventListener('change', e => {
+    const t = e.target;
+    if (t.name === 'name' && mcRoomId) api(`/api/multicam/jobs/${mcRoomId}`, 'PATCH', { name: t.value }).then(st => { mcRoom = st; }).catch(err => toast(err.message, true));
+    if (t.dataset.mcLabel) api(`/api/multicam/jobs/${mcRoomId}/files/${t.dataset.mcLabel}`, 'PATCH', { label: t.value }).then(st => { mcRoom = st; mcSig = ''; }).catch(err => toast(err.message, true));
+  });
+  form.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.matches('input:not([type=checkbox])')) { e.preventDefault(); e.target.blur(); } });
   form.addEventListener('click', e => {
     const b = e.target.closest('button'); if (!b) return;
-    if (b.dataset.mcCreate !== undefined) { busy(b, async () => { const name = form.elements.name.value || ''; const { id } = await api('/api/multicam/jobs', 'POST', { name }); mcDraftId = id; if (mcData) mcData.draftName = name; toast('Shared edit created. Upload your files or have your collaborator open it under Edits.'); await render(); }); return; }
-    if (b.dataset.mcNew !== undefined) { mcDraftId = null; mcMix = null; mcCams = []; mcMain = 0; if (mcData) mcData.draftName = ''; render(); return; }
-    if (b.dataset.mcSave !== undefined) { busy(b, mcSaveInputs); return; }
-    if (b.dataset.mcRefresh !== undefined) { busy(b, () => mcOpenDraft(mcDraftId)); return; }
-    if (b.dataset.mcPick !== undefined) { input.click(); return; }
-    if (b.dataset.mcRemove) {
-      const [kind, i] = b.dataset.mcRemove.split(':');
-      const target = kind === 'mix' ? mcMix : mcCams[Number(i)];
+    const d = b.dataset;
+    if (d.mcPick !== undefined) { input.click(); return; }
+    if (d.mcJoin) { location.hash = 'multicam/' + d.mcJoin; return; }
+    if (d.mcRetry) { const u = mcUp.get(d.mcRetry); if (u) { u.state = 'queued'; u.error = ''; mcPump(); } return; }
+    if (d.mcDevice !== undefined) { const v = prompt('Name this device so the others can see who is uploading what:', mcDevice); if (v && v.trim()) { mcDevice = v.trim().slice(0, 40); mcStore.set('rf-device', mcDevice); mcPaint(true); } return; }
+    if (d.mcInvite !== undefined) {
+      const url = location.origin + location.pathname + '#multicam/' + mcRoomId;
+      if (navigator.share) navigator.share({ title: mcRoom.name, text: 'Add your files to this Multicam edit in ReelFlow (sign in with the shared login).', url }).catch(() => {});
+      else navigator.clipboard?.writeText(url).then(() => toast('Invite link copied. Sign in with the same login to join.'), () => toast(url));
+      return;
+    }
+    if (d.mcLeave !== undefined) { if (mcUp.size && !confirm('Uploads from this device will stop. Close this edit anyway? You can join it again later and carry on.')) return; mcLeave(); render(); return; }
+    if (d.mcDiscard !== undefined) {
+      if (!confirm('Discard this edit and everything uploaded to it, including files from the other devices?')) return;
+      busy(b, async () => { const id = mcRoomId; mcLeave(); await api(`/api/multicam/jobs/${id}/delete`, 'POST'); toast('Edit discarded.'); await render(); });
+      return;
+    }
+    if (d.mcMain) { api(`/api/multicam/jobs/${mcRoomId}`, 'PATCH', { main: d.mcMain }).then(st => { mcRoom = st; mcPaint(); }).catch(err => toast(err.message, true)); return; }
+    if (d.mcMix) { api(`/api/multicam/jobs/${mcRoomId}`, 'PATCH', { mix: d.mcMix }).then(st => { mcRoom = st; mcPaint(); }).catch(err => toast(err.message, true)); return; }
+    if (d.mcRemove) {
+      const f = mcFiles().find(x => (x.fid || x.name) === d.mcRemove);
+      if (f && !f.complete && !mcLocal(f) && f.active && !confirm(`${f.device || 'Another device'} is still sending this file. Remove it anyway?`)) return;
       busy(b, async () => {
-        if (mcDraftId && target?.upload) {
-          await api(`/api/multicam/jobs/${mcDraftId}/inputs/${encodeURIComponent(target.upload)}`, 'DELETE');
-          toast('Removed uploaded file from shared draft.');
-        }
-        if (kind === 'mix') mcMix = null;
-        else { mcCams.splice(Number(i), 1); if (mcMain >= mcCams.length) mcMain = 0; }
-        $('#mc-inputs').innerHTML = mcInputs();
-        mcSyncSaveButton();
-        icons();
+        const u = f && mcUp.get(f.fid); if (u) { u.cancelled = true; try { u.xhr?.abort(); } catch {} mcUp.delete(f.fid); }
+        mcRoom = await api(`/api/multicam/jobs/${mcRoomId}/inputs/${encodeURIComponent(d.mcRemove)}`, 'DELETE'); mcPaint(true); mcPump();
       });
       return;
     }
-    if (b.dataset.mcSource) { const path = b.dataset.mcSource; if (b.dataset.kind === 'audio') mcMix = { source: path }; else if (mcCams.length < 8 && !mcCams.some(c => c.source === path)) mcCams.push({ source: path, label: 'Camera ' + String.fromCharCode(65 + mcCams.length) }); $('#mc-inputs').innerHTML = mcInputs(); mcSyncSaveButton(); icons(); }
+    if (d.mcSource) { if (d.kind === 'audio') mcSrc.mix = d.mcSource; else if (mcSrc.cams.length + mcFiles().filter(x => x.kind === 'video').length < 8 && !mcSrc.cams.some(c => c.path === d.mcSource)) mcSrc.cams.push({ path: d.mcSource, label: 'Server camera ' + (mcSrc.cams.length + 1) }); mcPaint(true); return; }
+    if (d.mcUnsource) { if (mcSrc.mix === d.mcUnsource) mcSrc.mix = null; mcSrc.cams = mcSrc.cams.filter(c => c.path !== d.mcUnsource); mcPaint(true); }
   });
-  clearInterval(mcPoll);
+  clearInterval(mcPoll); mcTick = 0;
   mcPoll = setInterval(async () => {
-    if (currentPage !== 'multicam' || !$('#mc-jobs') || document.hidden) { if (currentPage !== 'multicam') clearInterval(mcPoll); return; }
-    if (mcDraftId && !mcBusy) {
-      mcOpenDraft(mcDraftId, true).catch(() => {});
-    }
-    if (!mcData?.jobs.some(mcActive)) return;
+    if (currentPage !== 'multicam' || !$('#mc-jobs')) { clearInterval(mcPoll); return; }
+    if (document.hidden) return;
+    mcTick++;
+    if (mcRoomId) await mcRefreshRoom();
+    if (mcTick % 2 && !(mcData?.jobs || []).some(mcActive) && mcRoomId) return;
     try {
-      const data = await api('/api/multicam'); mcData = { ...data, draftName: mcData.draftName };
+      const data = await api('/api/multicam'); mcData = data;
       const open = [...document.querySelectorAll('.mc-log[open]')].map(d => d.closest('[data-mc-job]').dataset.mcJob);
       $('#mc-jobs').innerHTML = mcJobs(data);
       open.forEach(id => { const d = document.querySelector(`[data-mc-job="${id}"] .mc-log`); if (d) d.open = true; });
+      const drafts = $('.mc-joinlist');
+      if (drafts && !mcRoomId) { const list = data.jobs.filter(j => j.status === 'draft'); drafts.innerHTML = `<h3>Edits waiting for files</h3>${list.map(mcDraftCard).join('')}`; }
       icons();
     } catch {}
-  }, 4000);
+  }, 2000);
+  if (mcRoom) mcPaint(true);
 }
+
+window.addEventListener('beforeunload', e => { if ([...mcUp.values()].some(x => !x.cancelled && x.state !== 'error')) { e.preventDefault(); e.returnValue = ''; } });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { mcWakeSync(); if (mcRoomId && currentPage === 'multicam') mcRefreshRoom(); } });
 
 /* ============================================================
    FUNNY EDIT, DESTINATIONS & CLIP DRAWER
@@ -3016,7 +3255,7 @@ document.addEventListener('click', async e => {
       return;
     }
     if (target.dataset.mcYoutube) { youtubeFocus = Number(target.dataset.mcYoutube); youtubeView = 'drafts'; youtubeOffset = 0; location.hash = 'youtube'; return; }
-    if (target.dataset.mcOpen) { await busy(target, () => mcOpenDraft(target.dataset.mcOpen)); return; }
+    if (target.dataset.mcJoin) { location.hash = 'multicam/' + target.dataset.mcJoin; return; }
     if (target.dataset.filter) { filter = target.dataset.filter; offset = 0; await render(); return; }
     if (target.dataset.batchAction && captionBatch) {
       await busy(target, async () => {

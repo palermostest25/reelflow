@@ -2638,3 +2638,86 @@ html[data-ui="studio"] .login-screen {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
+
+/* ============================================================
+   MULTICAM SHARED ROOM (works on phones: stacked, big targets)
+   ============================================================ */
+.mc-room { border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); padding: 16px; margin-bottom: 14px; transition: border-color .15s, background .15s; }
+.mc-room.dragging { border-color: var(--accent); background: var(--accent-soft); }
+.mc-hero h2 { font-size: 22px; margin-bottom: 4px; }
+.mc-hero > p, .mc-invite, .mc-note { color: var(--muted); font-size: 13.5px; line-height: 1.45; margin: 4px 0 12px; }
+.mc-room-head { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; }
+.mc-room-name { flex: 1 1 240px; margin: 0; }
+.mc-room-tools { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.text-button.danger { color: var(--accent); }
+.mc-add { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 10px 0 4px; }
+.mc-add-btn { min-height: 46px; padding: 0 22px; font-size: 15px; }
+.mc-add-hint { font-size: 13px; color: var(--muted); flex: 1 1 200px; }
+.mc-device { font-size: 13px; color: var(--muted); margin: 6px 0 10px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.mc-device .text-button svg { width: 13px; height: 13px; vertical-align: -2px; }
+.mc-checklist { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
+.mc-check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; padding: 6px 11px; border-radius: 99px; background: var(--surface-alt, var(--paper)); color: var(--muted); border: 1px solid var(--line); }
+.mc-check svg { width: 14px; height: 14px; stroke-width: 3; }
+.mc-check i { width: 8px; height: 8px; border-radius: 50%; border: 2px solid currentColor; display: inline-block; }
+.mc-check.ok { background: var(--green-soft); color: var(--green); border-color: transparent; }
+.mc-check.busy { background: var(--amber-soft); color: var(--amber); border-color: transparent; }
+.mc-check.busy i { animation: mc-pulse 1.1s ease-in-out infinite; border-color: currentColor; background: currentColor; }
+@keyframes mc-pulse { 50% { opacity: .25; } }
+.mc-files { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 8px; }
+.mc-empty { font-size: 13.5px; color: var(--muted); padding: 14px 0 4px; }
+.mc-file-row { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: var(--paper); display: grid; gap: 8px; min-width: 0; }
+.mc-file-row.done { background: var(--surface); }
+.mc-file-top { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.mc-kind { flex: none; width: 34px; height: 34px; display: grid; place-items: center; border-radius: 8px; background: var(--surface-alt, var(--surface)); color: var(--muted); }
+.mc-kind svg { width: 18px; height: 18px; }
+.mc-file-main { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.mc-file-main .mc-label { width: 100%; min-height: 36px; margin: 0; font-weight: 600; }
+.mc-audio-title { font-size: 14px; }
+.mc-file-sub { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mc-file-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.mc-chip { font: inherit; font-size: 12px; font-weight: 600; min-height: 32px; padding: 0 11px; border-radius: 99px; border: 1px solid var(--line-strong, var(--line)); background: transparent; color: var(--muted); cursor: pointer; white-space: nowrap; }
+.mc-chip.on { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+.mc-file-status { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12.5px; min-width: 0; }
+.mc-file-status progress { flex: 1 1 140px; min-width: 100px; height: 8px; accent-color: var(--accent); }
+.mc-state { color: var(--muted); font-variant-numeric: tabular-nums; }
+.mc-state.ok { color: var(--green); font-weight: 600; }
+.mc-state.warn { color: var(--amber); }
+.mc-state.bad { color: var(--accent); }
+.mc-joinlist { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 12px; }
+.mc-joinlist h3 { font-size: 15px; margin-bottom: 8px; }
+.mc-draft { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.mc-draft > div:first-child { display: grid; gap: 2px; min-width: 0; }
+.mc-draft strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mc-options { border: 1px solid var(--line); border-radius: var(--radius); padding: 4px 16px 12px; margin-bottom: 14px; background: var(--surface); }
+.mc-options > summary { cursor: pointer; font-weight: 700; font-size: 15px; min-height: 46px; display: flex; align-items: center; gap: 10px; list-style: none; }
+.mc-options > summary::-webkit-details-marker { display: none; }
+.mc-options > summary .help { font-weight: 400; margin: 0; }
+.mc-startbar { display: flex; align-items: center; gap: 14px; justify-content: space-between; border-top: 1px solid var(--line); padding: 12px 0; position: sticky; bottom: 0; background: var(--paper); z-index: 5; }
+.mc-startinfo { flex: 1; font-size: 13px; color: var(--muted); margin: 0; }
+#mc-start { min-height: 46px; padding: 0 22px; white-space: nowrap; }
+#mc-start.armed { background: var(--amber); }
+
+@media (max-width: 760px) {
+  .mc-room { padding: 14px; }
+  .mc-add-btn { width: 100%; justify-content: center; min-height: 52px; font-size: 16px; }
+  .mc-add-hint { flex-basis: 100%; }
+  .mc-room input, .mc-room textarea, .mc-options input, .mc-options select, .mc-options textarea { font-size: 16px; }
+  .mc-file-top { flex-wrap: wrap; }
+  .mc-file-main { flex-basis: calc(100% - 52px); }
+  .mc-file-actions { margin-left: 44px; flex: 1 1 100%; justify-content: space-between; }
+  .mc-chip, .mc-file-actions .icon-button { min-height: 40px; }
+  .mc-room-tools .button, .mc-room-tools .text-button { min-height: 40px; }
+  .mc-startbar { flex-direction: column; align-items: stretch; gap: 8px; bottom: calc(60px + env(safe-area-inset-bottom)); padding: 10px 0 12px; box-shadow: 0 -8px 16px -12px rgba(0, 0, 0, .35); }
+  #mc-start { width: 100%; justify-content: center; min-height: 52px; font-size: 16px; }
+  .mc-startinfo { font-size: 12.5px; text-align: center; }
+  .mc-draft .inline-actions { width: 100%; }
+  .mc-draft .inline-actions .button { flex: 1; min-height: 44px; }
+}
+html[data-ui="studio"] .mc-room,
+html[data-ui="studio"] .mc-options { background: var(--surface); border-color: var(--line); }
+html[data-ui="studio"] .mc-file-row { background: var(--surface-well, var(--paper)); }
+html[data-ui="studio"] .mc-file-row.done { background: var(--surface); }
+html[data-ui="studio"] .mc-startbar { background: var(--paper); }
+html[data-ui="studio"] .mc-check.ok { color: #5bd198; }
+html[data-ui="studio"] .mc-state.ok { color: #5bd198; }
+html[data-ui="studio"] .mc-state.warn, html[data-ui="studio"] .mc-check.busy { color: #f0b95a; }

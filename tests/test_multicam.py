@@ -33,11 +33,11 @@ def test_tab_is_off_until_enabled_and_uploads_arrive_in_resumable_chunks():
         assert up('mix.wav', 0, b'abc').json()['resend_from'] == 3
         assert up('mix.wav', 3, b'def', True).json()['complete'] is True
         assert (multicam.job_dir(job)/'inputs'/'mix.wav').read_bytes() == b'abcdef'
-        assert client.get(f'/api/multicam/jobs/{job}/inputs').json()['inputs'] == [
-            {'name':'mix.wav','size':6,'kind':'audio'}]
+        assert [(x['name'], x['size'], x['kind']) for x in client.get(f'/api/multicam/jobs/{job}/inputs').json()['inputs']] == [
+            ('mix.wav', 6, 'audio')]
         assert up('cam1.mp4', 0, b'1234', True).json()['complete'] is True
         deleted = client.delete(f'/api/multicam/jobs/{job}/inputs/cam1.mp4', headers=h)
-        assert deleted.status_code == 200 and [x['name'] for x in deleted.json()['inputs']] == ['mix.wav']
+        assert deleted.status_code == 200 and [x['name'] for x in deleted.json()['files']] == ['mix.wav']
         assert client.delete(f'/api/multicam/jobs/{job}/inputs/missing.mp4', headers=h).status_code == 404
         assert up('evil.exe', 0, b'x').status_code == 422
         assert up('../../escape.wav', 0, b'x', True).json()['name'] == 'escape.wav'
@@ -188,3 +188,72 @@ def test_a_real_multicam_edit_lands_in_the_library(tmp_path):
     assert (width, height) == (1920, 1080) and abs(duration-46) < 1
     assert abs(draft['duration']-duration) < .01
     assert not any((multicam.job_dir(job)/'inputs').iterdir())  # Uploaded sources are cleaned up.
+
+
+def test_four_phones_can_fill_one_shared_room_at_once():
+    with TestClient(app) as client:
+        h = login(client)
+        set_settings(multicam_enabled=True)
+        job = client.post('/api/multicam/jobs', headers=h, json={'name': 'Room'}).json()['id']
+        binary = {**h, 'content-type': 'application/octet-stream'}
+        def register(name, size, who, client_id):
+            r = client.post(f'/api/multicam/jobs/{job}/files', headers=h, json={'name': name, 'size': size, 'client': client_id, 'device': who})
+            assert r.status_code == 200, r.text
+            return r.json()['file']
+        def send(file, offset, data, final=False):
+            return client.post(f'/api/multicam/jobs/{job}/upload?name={file["name"]}&fid={file["fid"]}&offset={offset}&final={str(final).lower()}',
+                               headers=binary, content=data).json()
+        # Two phones both call their clip IMG_0001.MOV: they stay separate files.
+        a = register('IMG_0001.MOV', 6, 'Sam iPhone', 'phone-aaaa1111')
+        b = register('IMG_0001.MOV', 6, 'Dan Pixel', 'phone-bbbb2222')
+        mix = register('set.wav', 4, 'MacBook', 'mac-cccc3333')
+        assert len({a['fid'], b['fid'], mix['fid']}) == 3 and a['name'] != b['name']
+        assert [a['label'], b['label']] == ['Camera A', 'Camera B']
+        # Registering the same file again from the same browser resumes it instead of starting over.
+        assert send(a, 0, b'abc')['received'] == 3
+        again = register('IMG_0001.MOV', 6, 'Sam iPhone', 'phone-aaaa1111')
+        assert again['fid'] == a['fid'] and again['received'] == 3 and again['complete'] is False
+        state = client.get(f'/api/multicam/jobs/{job}/inputs').json()
+        assert state['ready'] is False and any('IMG_0001.mov is still uploading (50%)' in p for p in state['problems'])
+        early = client.post(f'/api/multicam/jobs/{job}/start', headers=h, json={})
+        assert early.status_code == 422 and 'still uploading' in early.json()['detail'] and 'Sam iPhone' in early.json()['detail']
+        assert send(a, 3, b'def', True)['complete'] is True
+        # The reply to the final chunk was lost; the retry is told it is done rather than restarting.
+        assert send(a, 3, b'def', True) == {'received': 6, 'complete': True, 'name': a['name']}
+        assert send(b, 0, b'123456', True)['complete'] is True
+        assert send(mix, 0, b'wxyz', True)['complete'] is True
+        # A file of the wrong size is thrown away instead of silently corrupting the edit.
+        c3 = register('cam3.mp4', 9, 'Sam iPhone', 'phone-aaaa1111')
+        assert client.post(f'/api/multicam/jobs/{job}/upload?name={c3["name"]}&fid={c3["fid"]}&offset=0&final=true',
+                           headers=binary, content=b'short').status_code == 422
+        assert client.delete(f'/api/multicam/jobs/{job}/inputs/{c3["fid"]}', headers=h).status_code == 200
+        gone = client.post(f'/api/multicam/jobs/{job}/upload?name={c3["name"]}&fid={c3["fid"]}&offset=0', headers=binary, content=b'x')
+        assert gone.status_code == 404 and 'removed' in gone.json()['detail']
+        # Camera names and the main camera are shared, not per browser.
+        assert client.patch(f'/api/multicam/jobs/{job}/files/{b["fid"]}', headers=h, json={'label': 'Booth'}).status_code == 200
+        shared = client.patch(f'/api/multicam/jobs/{job}', headers=h, json={'name': 'Mojo 14 Nov', 'main': b['fid']}).json()
+        assert shared['main'] == b['fid'] and shared['name'] == 'Mojo 14 Nov' and shared['ready'] is True and shared['mix'] == mix['fid']
+        picked = multicam.selection(job)
+        assert picked['audio'] == {'upload': mix['name']} and picked['main'] == 1
+        assert [cam['label'] for cam in picked['cameras']] == ['Camera A', 'Booth']
+        listing = client.get('/api/multicam').json()['jobs'][0]
+        assert listing['draft']['cameras'] == 2 and listing['draft']['mix'] is True and listing['draft']['uploading'] == 0
+
+
+def test_a_ninth_camera_and_a_full_disk_are_refused_clearly(monkeypatch):
+    job = multicam.create('Busy')
+    for i in range(multicam.MAX_CAMERAS):
+        multicam.register_file(job, f'cam{i}.mp4', 10, 'client-%04d' % i)
+    with pytest.raises(ValueError, match='up to 8 cameras'):
+        multicam.register_file(job, 'extra.mp4', 10, 'client-9999')
+    other = multicam.create('Tiny disk')
+    monkeypatch.setattr(multicam.shutil, 'disk_usage', lambda p: shutil._ntuple_diskusage(100, 99, 1))
+    with pytest.raises(ValueError, match='free space'):
+        multicam.register_file(other, 'big.mp4', 10**6, 'client-0001')
+
+
+def test_a_started_edit_tells_the_other_phones_instead_of_erroring():
+    job = multicam.create('Gone')
+    multicam.update(job, status='queued')
+    state = multicam.draft_state(job)
+    assert state['started'] is True and state['status'] == 'queued' and state['files'] == []

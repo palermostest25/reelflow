@@ -1101,31 +1101,65 @@ def multicam_create(body: MulticamNew):
         raise HTTPException(409,'Turn on the multicam editor in Settings first.')
     return {'id':multicam.create(body.name)}
 
-@app.get('/api/multicam/jobs/{job_id}/inputs')
-def multicam_inputs(job_id: str):
-    from . import multicam
+def multicam_call(fn, *args, **kwargs):
     try:
-        return {'inputs': multicam.inputs(job_id)}
+        return fn(*args, **kwargs)
     except LookupError as exc:
         raise HTTPException(404,str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(409,str(exc)) from exc
+
+class MulticamFile(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    name: str = Field(max_length=300)
+    size: int
+    client: str = Field(default='',max_length=60)
+    device: str = Field(default='',max_length=60)
+
+class MulticamDraft(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    name: str | None = Field(default=None,max_length=80)
+    main: str | None = Field(default=None,max_length=16)
+    mix: str | None = Field(default=None,max_length=16)
+
+class MulticamLabel(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    label: str = Field(max_length=60)
+
+@app.get('/api/multicam/jobs/{job_id}/inputs')
+def multicam_inputs(job_id: str):
+    from . import multicam
+    return multicam_call(multicam.draft_state, job_id)
+
+@app.post('/api/multicam/jobs/{job_id}/files')
+def multicam_register(job_id: str, body: MulticamFile):
+    from . import multicam
+    return {'file': multicam_call(multicam.register_file, job_id, body.name, body.size, body.client, body.device),
+            'chunk': multicam.CHUNK}
+
+@app.patch('/api/multicam/jobs/{job_id}')
+def multicam_patch(job_id: str, body: MulticamDraft):
+    from . import multicam
+    multicam_call(multicam.set_draft, job_id, body.name, body.main, body.mix)
+    return multicam_call(multicam.draft_state, job_id)
+
+@app.patch('/api/multicam/jobs/{job_id}/files/{fid}')
+def multicam_label(job_id: str, fid: str, body: MulticamLabel):
+    from . import multicam
+    multicam_call(multicam.set_label, job_id, fid, body.label)
+    return multicam_call(multicam.draft_state, job_id)
 
 @app.delete('/api/multicam/jobs/{job_id}/inputs/{name}')
 def multicam_delete_input(job_id: str, name: str):
     from . import multicam
-    try:
-        return {'inputs': multicam.delete_input(job_id, name)}
-    except LookupError as exc:
-        raise HTTPException(404,str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(409,str(exc)) from exc
+    multicam_call(multicam.delete_input, job_id, name)
+    return multicam_call(multicam.draft_state, job_id)
 
 @app.post('/api/multicam/jobs/{job_id}/upload')
-async def multicam_upload(job_id: str, request: Request, name: str, offset: int = 0, final: bool = False):
+async def multicam_upload(job_id: str, request: Request, name: str, offset: int = 0, final: bool = False, fid: str = ''):
     from . import multicam
     try:
-        return await multicam.receive_chunk(job_id,name,offset,request.stream(),final)
+        return await multicam.receive_chunk(job_id,name,offset,request.stream(),final,fid or None)
     except LookupError as exc:
         raise HTTPException(404,str(exc))
     except ValueError as exc:

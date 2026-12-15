@@ -187,21 +187,35 @@ test('schedule diagnostics, tiktok workspace, and multicam shared drafts render 
     const schedHtml = scheduleWorkspace(cal);
     const ttAutoHtml = tiktokWorkspace({jobs:[], more:false, connected:true, auto_approve:true, mirror_grid:true, mirrors:{linked:1}});
     const ttManualHtml = tiktokWorkspace({jobs:[], more:false, connected:true, auto_approve:false, mirror_grid:true, mirrors:{waiting:2}});
-    mcDraftId = 'abcdef0123456789';
-    mcData = {jobs:[{id:'abcdef0123456789', name:'Mojo Set', status:'draft', progress:0, result:{removed_ranges:[[10,45],[120,160]]}}], sources:[], source_folder:'/footage/multicam', draftName:'Mojo Set'};
-    mcMix = {upload:'deadbeef-mix.wav', size:10485760};
-    mcCams = [{file:{name:'cam2.mp4'}, size:20971520, label:'Camera A'}];
+    mcRoomId = 'abcdef0123456789';
+    mcData = {jobs:[{id:'abcdef0123456789', name:'Mojo Set', status:'draft', progress:0, draft:{files:3, cameras:1, mix:true, uploading:1, devices:['Sam iPhone']}, result:{}},
+                    {id:'1111111111111111', name:'Done Set', status:'done', progress:1, result:{removed_ranges:[[10,45],[120,160]]}}], sources:[], source_folder:'/footage/multicam', chunk:67108864};
+    mcRoom = {id:'abcdef0123456789', name:'Mojo Set', status:'draft', started:false, mix:'aaaa0001', main:'bbbb0002', files:[
+      {fid:'aaaa0001', name:'aaaa0001-set.wav', original:'set.wav', size:10485760, expected:10485760, received:10485760, complete:true, active:false, kind:'audio', label:'', device:'MacBook', client:'other-client-0001', created:1},
+      {fid:'bbbb0002', name:'bbbb0002-wide.mp4', original:'wide.mp4', size:20971520, expected:20971520, received:20971520, complete:true, active:false, kind:'video', label:'Wide', device:'Sam iPhone', client:'other-client-0002', created:2},
+      {fid:'cccc0003', name:'cccc0003-booth.mp4', original:'booth.mp4', size:40000000, expected:40000000, received:10000000, complete:false, active:true, kind:'video', label:'Booth', device:'Dan Pixel', client:'other-client-0003', created:3},
+      {fid:'dddd0004', name:'dddd0004-dj.mp4', original:'dj.mp4', size:40000000, expected:40000000, received:20000000, complete:false, active:false, kind:'video', label:'DJ', device:'Pixel 2', client:'other-client-0004', created:4}]};
     const mcHtml = multicamView(mcData);
-    ({schedHtml, ttAutoHtml, ttManualHtml, mcHtml});
+    mcRoomId = null; mcRoom = null;
+    const mcStartHtml = multicamView(mcData);
+    ({schedHtml, ttAutoHtml, ttManualHtml, mcHtml, mcStartHtml});
   `, context);
   assert.match(out.schedHtml, /YouTube isn’t signed in/);
   assert.match(out.schedHtml, /Rebuild queue/);
   assert.match(out.ttAutoHtml, /Hands-free auto-approval is on/);
   assert.match(out.ttAutoHtml, /Build from footage/);
   assert.match(out.ttManualHtml, /require your OK/);
-  assert.match(out.mcHtml, /Saved<\/span>/);
-  assert.match(out.mcHtml, /Not uploaded<\/span>/);
-  assert.match(out.mcHtml, /mix\.wav/);
+  assert.match(out.mcHtml, /Add files/);
+  assert.match(out.mcHtml, /Mix added/);
+  assert.match(out.mcHtml, /1 camera ready/);
+  assert.match(out.mcHtml, /2 uploading/);
+  assert.match(out.mcHtml, /Dan Pixel is sending this/);
+  assert.match(out.mcHtml, /Paused at 50%\. Pixel 2 needs to open ReelFlow again/);
+  assert.match(out.mcHtml, /★ Main camera/);
+  assert.match(out.mcHtml, /Start when uploads finish/);
+  assert.match(out.mcStartHtml, /Edits waiting for files/);
+  assert.match(out.mcStartHtml, /data-mc-join="abcdef0123456789"[^>]*>Join/);
+  assert.match(out.mcStartHtml, /1 camera · 1 uploading · Sam iPhone/);
   assert.match(out.mcHtml, /2 spoken gaps cut \(1m 15s\)/);
 });
 
