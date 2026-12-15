@@ -270,3 +270,17 @@ def test_unhandled_server_errors_return_readable_json(monkeypatch):
         assert r.status_code == 500
         assert 'detail' in r.json() and 'secret-internal-failure' not in r.text
 
+
+
+def test_signing_in_works_on_the_local_http_address_and_stays_secure_through_the_tunnel(monkeypatch):
+    monkeypatch.setattr(c, 'PUBLIC_URL', 'https://reels.example.com')
+    with TestClient(app) as client:
+        local = client.post('/api/login', json={'password': c.PASSWORD})
+        assert local.status_code == 200
+        cookie = local.headers['set-cookie']
+        assert cookie.startswith('reelflow=') and 'secure' not in cookie.lower()
+        # The browser keeps a non-Secure cookie on http, so the next request is signed in.
+        assert client.get('/api/state').status_code == 200
+    with TestClient(app) as client:
+        tunnel = client.post('/api/login', json={'password': c.PASSWORD}, headers={'x-forwarded-proto': 'https'})
+        assert tunnel.status_code == 200 and '; secure' in tunnel.headers['set-cookie'].lower()

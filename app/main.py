@@ -92,8 +92,32 @@ async def guard(request: Request, call_next):
         response.headers['Cache-Control'] = 'no-store'
     return response
 
+class SecureCookieByRequest:
+    """Mark the session cookie Secure only when this request really arrived over HTTPS.
+
+    A fixed Secure flag (on whenever PUBLIC_URL is https) made browsers silently drop the cookie on
+    the local http://<server-ip>:<port> address, so signing in there looked like it did nothing.
+    Requests through the tunnel or a proxy carry X-Forwarded-Proto: https and keep a Secure cookie.
+    """
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope['type'] != 'http':
+            return await self.app(scope, receive, send)
+        headers = dict(scope.get('headers') or [])
+        forwarded = headers.get(b'x-forwarded-proto', b'').split(b',')[0].strip().lower()
+        secure = scope.get('scheme') == 'https' or forwarded == b'https' or b'"https"' in headers.get(b'cf-visitor', b'')
+        async def send_wrapper(message):
+            if secure and message['type'] == 'http.response.start':
+                message['headers'] = [(k, v + b'; secure' if k == b'set-cookie' and v.startswith(b'reelflow=') and b'; secure' not in v.lower() else v)
+                                      for k, v in message.get('headers', [])]
+            await send(message)
+        await self.app(scope, receive, send_wrapper)
+
 # Session must wrap guard, so signed session is available to every route.
-app.add_middleware(SessionMiddleware,secret_key=c.SECRET or 'not-configured',session_cookie='reelflow',same_site='lax',https_only=c.PUBLIC_URL.startswith('https://'),max_age=12*3600)
+app.add_middleware(SessionMiddleware,secret_key=c.SECRET or 'not-configured',session_cookie='reelflow',same_site='lax',https_only=False,max_age=12*3600)
+app.add_middleware(SecureCookieByRequest)
 app.add_middleware(GZipMiddleware,minimum_size=500)
 
 @app.get('/static/build/{digest}/{filename}')
