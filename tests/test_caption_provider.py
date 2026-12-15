@@ -144,6 +144,8 @@ def test_text_parts_and_fenced_json_are_supported():
     data=completion()
     data['choices'][0]['message']['content']=[{'type':'text','text':'```json\n'+json.dumps({'caption':'A real caption.','category':'DJ performance'})+'\n```'},{'type':'reasoning','text':'never publish this'}]
     assert ai.parse_caption(data)==('A real caption.','DJ performance')
+    prefixed={'choices':[{'finish_reason':'stop','message':{'content':'Sure, here is the JSON:\n```json\n'+json.dumps({'caption':'Prefixed reply.','category':'Club night'})+'\n```'}}]}
+    assert ai.parse_caption(prefixed)==('Prefixed reply.','Club night')
 
 
 @pytest.mark.parametrize('payload',[{'caption':123,'category':'DJ performance'},{'caption':'a'*401,'category':'DJ performance'},{'caption':'','category':'DJ performance'},{'caption':'A real caption.','category':''}])

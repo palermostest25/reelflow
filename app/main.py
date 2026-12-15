@@ -2,8 +2,10 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import re
 import secrets
+import sqlite3
 import subprocess
 import threading
 import time
@@ -48,6 +50,19 @@ async def lifespan(app):
 
 app = FastAPI(title='Reelflow',docs_url=None,redoc_url=None,openapi_url=None,lifespan=lifespan)
 app.include_router(youtube_router)
+log = logging.getLogger('reelflow.api')
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    log.error('Unhandled error on %s %s: %s', request.method, request.url.path, type(exc).__name__)
+    if isinstance(exc, sqlite3.OperationalError):
+        detail = 'The workspace database was temporarily busy. Try again in a moment.'
+        return JSONResponse({'detail': detail}, status_code=503)
+    return JSONResponse(
+        {'detail': 'Reelflow hit an internal error while handling this request. Try again, or check Activity and container logs if it persists.'},
+        status_code=500,
+    )
 
 @app.middleware('http')
 async def guard(request: Request, call_next):
@@ -155,9 +170,11 @@ def state(request: Request):
             tt_account = db.execute('SELECT display_name,refresh_expires_at,error FROM tiktok_account WHERE id=1').fetchone()
             tt_connected = bool(tt_account and not tt_account['error'] and tt_account['refresh_expires_at']>now)
             tt_name = (tt_account['display_name'] or '') if tt_account else ''
+            tt_error = (tt_account['error'] or ('TikTok sign-in expired. Reconnect in Settings.' if tt_account and tt_account['refresh_expires_at']<=now else '')) if tt_account else ''
         else:
             tt_connected = bool(secret('zernio_api_key',db=db) and rt.get('zernio_tiktok_account'))
             tt_name = (rt.get('zernio_tiktok_label') or 'Via Zernio') if tt_connected else ''
+            tt_error = ''
         channels = {
             'instagram': {'name': '@'+account['username'] if account else '',
                           'state': channel_state(bool(account), bool(account and account['expires_at']>now), s['paused'])},
@@ -165,6 +182,18 @@ def state(request: Request):
                         'state': channel_state(bool(yt_account and yt_authorized), yt_connected, yt_paused)},
             'tiktok': {'name': tt_name,
                        'state': channel_state(bool(tt_account) or tt_connected, tt_connected, tt_prefs.paused)},
+        }
+        channel_details = {
+            'instagram': {'error': 'Instagram sign-in expired. Reconnect in Settings.' if account and account['expires_at']<=now else '',
+                          'dry_run': bool(s['dry_run'])},
+            'youtube': {'error': (yt_account['error'] if yt_account and yt_authorized else '') or '',
+                        'mirror_grid': bool(yt_prefs.mirror_grid),
+                        'landscape_mode': yt_prefs.landscape_mode,
+                        'auto_approve': bool(yt_prefs.auto_approve)},
+            'tiktok': {'error': tt_error,
+                       'backend': tt_prefs.backend,
+                       'mirror_grid': bool(tt_prefs.mirror_grid),
+                       'auto_approve': bool(tt_prefs.auto_approve)},
         }
         counts = {r['status']:r['n'] for r in db.execute('SELECT status,COUNT(*) n FROM clips GROUP BY status')}
         rebuilding = db.execute("SELECT COUNT(*) FROM clips WHERE media_version=? AND status!='error'",(media.REBUILD_REQUESTED,)).fetchone()[0]
@@ -205,7 +234,7 @@ def state(request: Request):
                            'custom':provider.custom,'openrouter_login':not provider.custom and provider.base_url==ai.OPENROUTER_BASE},
             'ntfy_token_set':ntfy_set,'paused_until':paused_until,
             'metric_samples':metric_count,'public_url':c.PUBLIC_URL,'footage_path':str(c.FOOTAGE),'gpu':media.gpu(),'song_matching':songs.available(),
-            'youtube_connected':yt_connected,'youtube_paused':yt_paused,'tiktok_connected':tt_connected,'tiktok_paused':tt_prefs.paused,'channels':channels}
+            'youtube_connected':yt_connected,'youtube_paused':yt_paused,'tiktok_connected':tt_connected,'tiktok_paused':tt_prefs.paused,'channels':channels,'channel_details':channel_details}
 
 
 def channel_state(has_account, connected, paused):
@@ -239,15 +268,49 @@ def schedule(days: int = None):
             WHERE status IN ('queued','uploading','uploaded','failed')
             AND CASE WHEN status='uploaded' THEN uploaded_at ELSE scheduled_at END>=?
             AND CASE WHEN status='uploaded' THEN uploaded_at ELSE scheduled_at END<? ORDER BY at,id""",(start.timestamp(),end.timestamp()))]
-        youtube_on = bool(db.execute("SELECT 1 FROM youtube_account WHERE id=1").fetchone())
+        yt_account = db.execute("SELECT title,error FROM youtube_account WHERE id=1").fetchone()
+        yt_authorized = bool(youtube.credentials(db).get('refresh_token'))
+        yt_prefs = youtube.preferences(db)
+        youtube_on = bool(yt_account and yt_authorized and not yt_account['error'])
+        yt_state = channel_state(bool(yt_account and yt_authorized), youtube_on, yt_prefs.paused)
+        yt_mirrors = youtube.mirror_status(db, now) if youtube_on and yt_prefs.mirror_grid else {}
         tiktok_rows = [dict(r) for r in db.execute("""SELECT t.id,t.clip_id,c.name AS title,t.status,t.forced,t.mirror_of,t.error,t.approved,t.post_url,
             COALESCE(t.published_at,t.scheduled_at) AS at FROM tiktok_jobs t JOIN clips c ON c.id=t.clip_id
             WHERE t.status IN ('queued','processing','published','failed') AND COALESCE(t.published_at,t.scheduled_at)>=?
             AND COALESCE(t.published_at,t.scheduled_at)<? ORDER BY at,t.id""",(start.timestamp(),end.timestamp()))]
         from . import tiktok
-        tiktok_on = bool(db.execute("SELECT 1 FROM tiktok_account WHERE id=1").fetchone()) if tiktok.preferences(db).backend == 'direct' else bool(
-            db.execute("SELECT 1 FROM runtime WHERE key='zernio_tiktok_account' AND value!=''").fetchone())
-        mirror_on = youtube.preferences(db).mirror_grid
+        tt_prefs = tiktok.preferences(db)
+        tt_account = None
+        if tt_prefs.backend == 'direct':
+            tt_account = db.execute('SELECT display_name,refresh_expires_at,error FROM tiktok_account WHERE id=1').fetchone()
+            tiktok_on = bool(tt_account and not tt_account['error'] and tt_account['refresh_expires_at'] > now)
+            tt_error = (tt_account['error'] or ('TikTok sign-in expired. Reconnect in Settings.' if tt_account and tt_account['refresh_expires_at'] <= now else '')) if tt_account else ''
+        else:
+            zernio_acct = db.execute("SELECT value FROM runtime WHERE key='zernio_tiktok_account'").fetchone()
+            tiktok_on = bool(secret('zernio_api_key', db=db) and zernio_acct and zernio_acct[0])
+            tt_error = ''
+        tt_state = channel_state(bool(tt_account) or tiktok_on, tiktok_on, tt_prefs.paused)
+        tt_waiting = db.execute("SELECT COUNT(*) FROM tiktok_jobs WHERE status='queued' AND approved=0").fetchone()[0]
+        mirror_on = yt_prefs.mirror_grid
+        channel_diagnostics = {
+            'youtube': {
+                'state': yt_state,
+                'connected': youtube_on,
+                'paused': yt_prefs.paused,
+                'mirror': yt_prefs.mirror_grid,
+                'error': (yt_account['error'] if yt_account and yt_authorized else '') or '',
+                'mirrors': yt_mirrors,
+            },
+            'tiktok': {
+                'state': tt_state,
+                'connected': tiktok_on,
+                'paused': tt_prefs.paused,
+                'mirror': tt_prefs.mirror_grid,
+                'auto_approve': tt_prefs.auto_approve,
+                'error': tt_error,
+                'waiting': tt_waiting,
+            },
+        }
     interval = conservation(s,counts.get('main',0) if daily_limit(s,'main') else counts.get('trial',0),now)
     calendar = {}
     for offset in range(days):
@@ -255,15 +318,22 @@ def schedule(days: int = None):
         key = local.date().isoformat()
         calendar[key] = {'date':key,'timestamp':local.timestamp(),'number':offset+1,'main':[],'trial':[],'youtube':[],'tiktok':[]}
     for job in rows:
-        key = datetime.fromtimestamp(job['published_at'] or job['scheduled_at'],tz).date().isoformat()
-        calendar[key][job['lane']].append(job)
+        ts = job['published_at'] if job['published_at'] is not None else job['scheduled_at']
+        if ts is None:
+            continue
+        key = datetime.fromtimestamp(ts,tz).date().isoformat()
+        if key in calendar:
+            calendar[key][job['lane']].append(job)
     for lane, items in (('youtube',youtube_rows),('tiktok',tiktok_rows)):
         for item in items:
+            if item['at'] is None:
+                continue
             key = datetime.fromtimestamp(item['at'],tz).date().isoformat()
             if key in calendar:
                 calendar[key][lane].append(item)
     return {'days':list(calendar.values()),'timezone':s['timezone'],'interval':interval,
             'youtube':{'connected':youtube_on,'mirror':mirror_on},'tiktok':{'connected':tiktok_on},
+            'channel_diagnostics':channel_diagnostics,
             'limits':{lane:daily_limit(s,lane,interval) for lane in ('main','trial')},
             'unscheduled':unscheduled,'overdue':overdue,'preparing':preparing,
             'totals':{**{lane:sum(r['lane']==lane and r['status']!='published' for r in rows) for lane in ('main','trial')},
@@ -284,6 +354,7 @@ class HoldBody(BaseModel):
     model_config = ConfigDict(extra='forbid')
     kind: Literal['job','youtube','tiktok']
     id: str = Field(min_length=1,max_length=80)
+    sync_linked: bool = False
 
 @app.post('/api/schedule/place')
 def schedule_place(body: PlaceBody):
@@ -298,7 +369,7 @@ def schedule_place(body: PlaceBody):
 def schedule_hold(body: HoldBody):
     from . import schedule as hand
     try:
-        hand.hold(body.kind,body.id)
+        hand.hold(body.kind,body.id,sync_linked=body.sync_linked)
     except (hand.PlaceError, ValueError) as exc:
         raise HTTPException(422,str(exc))
     return {'ok':True}
@@ -311,6 +382,15 @@ def schedule_release(body: HoldBody):
     except (hand.PlaceError, ValueError) as exc:
         raise HTTPException(422,str(exc))
     return {'ok':True}
+
+@app.post('/api/schedule/rebuild')
+def schedule_rebuild():
+    now = time.time()
+    summary = plan(now)
+    with connect(True) as db:
+        youtube.plan(db, youtube.preferences(db), now)
+        event('Schedule queue rebuilt across connected channels.', db=db)
+    return {'ok': True, **summary}
 
 @app.get('/api/schedule/tray')
 def schedule_tray(q: str = '', offset: int = 0):
@@ -435,7 +515,7 @@ def clip_destinations(clip_id: str, body: ClipDestinations, background: Backgrou
                 raise HTTPException(409,'This clip is already posting or posted to Instagram.')
         if 'youtube' in chosen:
             try:
-                duration = youtube.short_info(clip)
+                duration = youtube.short_info(clip, youtube.preferences(db).landscape_mode)
             except youtube.YouTubeError as exc:
                 raise HTTPException(422,str(exc)) from exc
             existing = db.execute("SELECT status FROM youtube_jobs WHERE kind='short' AND source_key=?",(clip_id,)).fetchone()
@@ -489,8 +569,11 @@ def clip_destinations(clip_id: str, body: ClipDestinations, background: Backgrou
             db.execute("""UPDATE tiktok_jobs SET status='queued',scheduled_at=?,mirror_of=?
                 WHERE id=? AND status IN ('queued','draft') AND publish_id IS NULL""",
                 (at if instagram_id or youtube_id else now+86400,instagram_id,tiktok_id))
+            tt_approved = db.execute('SELECT approved FROM tiktok_jobs WHERE id=?', (tiktok_id,)).fetchone()[0]
+        else:
+            tt_approved = 1
     return {'instagram_id':instagram_id,'youtube_id':youtube_id,'tiktok_id':tiktok_id,
-            'tiktok_review_required':bool(tiktok_id)}
+            'tiktok_review_required':bool(tiktok_id and not tt_approved)}
 
 @app.get('/api/batches')
 def batches():
@@ -730,7 +813,7 @@ def set_pause(body: PauseRequest):
 @app.post('/api/songs/scan')
 def scan_songs(background: BackgroundTasks):
     def _run():
-        songs.analyse_pending(limit=50, recognize_limit=15)
+        songs.analyse_pending(limit=50, recognize_limit=15, retry_unrecognized=True)
         plan()
     background.add_task(_run)
     return {'ok': True, 'message': 'Song recognition and duplicate-audio check started.'}
@@ -1028,6 +1111,16 @@ def multicam_inputs(job_id: str):
     except ValueError as exc:
         raise HTTPException(409,str(exc)) from exc
 
+@app.delete('/api/multicam/jobs/{job_id}/inputs/{name}')
+def multicam_delete_input(job_id: str, name: str):
+    from . import multicam
+    try:
+        return {'inputs': multicam.delete_input(job_id, name)}
+    except LookupError as exc:
+        raise HTTPException(404,str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409,str(exc)) from exc
+
 @app.post('/api/multicam/jobs/{job_id}/upload')
 async def multicam_upload(job_id: str, request: Request, name: str, offset: int = 0, final: bool = False):
     from . import multicam
@@ -1300,6 +1393,7 @@ def tiktok_state():
 
 @app.get('/api/tiktok/jobs')
 def tiktok_jobs(view: Literal['queue','review','scheduled','posted','skipped']='queue', offset: int=0):
+    from . import tiktok
     if offset < 0:
         raise HTTPException(422,'Invalid page.')
     where = {'queue':"t.status IN ('draft','queued','failed','processing')",
@@ -1307,11 +1401,35 @@ def tiktok_jobs(view: Literal['queue','review','scheduled','posted','skipped']='
              'scheduled':"(t.status='processing' OR (t.status='queued' AND t.approved=1 AND t.scheduled_at IS NOT NULL))",
              'posted':"t.status='published'", 'skipped':"t.status='skipped'"}[view]
     order = 't.published_at DESC,t.id DESC' if view=='posted' else 't.scheduled_at IS NULL,t.scheduled_at,t.id'
+    now = time.time()
     with connect() as db:
         rows = db.execute('''SELECT t.id,t.clip_id,t.caption,t.status,t.scheduled_at,t.published_at,t.approved,
             t.error,t.post_url,t.mirror_of,c.name FROM tiktok_jobs t JOIN clips c ON c.id=t.clip_id
             WHERE '''+where+' ORDER BY '+order+' LIMIT 51 OFFSET ?', (offset,)).fetchall()
-    return {'jobs':[dict(row) for row in rows[:50]], 'more':len(rows)>50}
+        prefs = tiktok.preferences(db)
+        connected = tiktok.is_connected(db, now)
+        mirrors = tiktok.mirror_status(db, now) if connected and prefs.mirror_grid else {}
+    return {'jobs':[dict(row) for row in rows[:50]], 'more':len(rows)>50,
+            'mirrors': mirrors, 'mirror_grid': prefs.mirror_grid, 'auto_approve': prefs.auto_approve, 'connected': connected}
+
+@app.post('/api/tiktok/sync-grid')
+def tiktok_sync_grid():
+    from . import tiktok
+    now = time.time()
+    with connect(True) as db:
+        prefs = tiktok.preferences(db)
+        if not prefs.mirror_grid:
+            raise HTTPException(409,'Turn on grid Reel mirroring in TikTok settings.')
+        if not tiktok.is_connected(db, now):
+            raise HTTPException(409,'Connect TikTok before syncing the schedule.')
+        tiktok.mirror(db, now)
+        return tiktok.mirror_status(db, now)
+
+@app.post('/api/tiktok/build')
+def tiktok_build():
+    from . import tiktok
+    created = tiktok.scan_clips(force=True)
+    return {'created': created}
 
 class ZernioKey(BaseModel):
     model_config = ConfigDict(extra='forbid')
@@ -1374,6 +1492,15 @@ def zernio_profile(body: ZernioProfile):
 def zernio_start(request: Request):
     from . import zernio
     profile_id = runtime('zernio_profile_id') or ''
+    if not profile_id:
+        try:
+            avail = zernio.profiles()
+            picked = next((p for p in avail if p.get('default')), avail[0] if len(avail) == 1 else None)
+            if picked:
+                profile_id = picked['id']
+                runtime('zernio_profile_id', profile_id)
+        except zernio.ZernioError as exc:
+            raise HTTPException(422, str(exc)) from exc
     nonce = secrets.token_urlsafe(32)
     request.session['zernio_nonce'] = nonce
     request.session['zernio_at'] = time.time()
@@ -1508,12 +1635,19 @@ def tiktok_pending():
             WHERE t.status IN ('draft','queued','failed') ORDER BY t.approved,t.scheduled_at""")]}
 
 @app.post('/api/tiktok/approve')
-def tiktok_approve(body: TikTokApproval):
+def tiktok_approve(body: TikTokApproval, background: BackgroundTasks):
     from . import tiktok
     try:
         tiktok.approve(body.ids,body.model_dump())
     except tiktok.TikTokError as exc:
         raise HTTPException(422,str(exc))
+    now = time.time()
+    marks = ','.join('?'*len(body.ids))
+    with connect() as db:
+        due = db.execute(f"SELECT 1 FROM tiktok_jobs WHERE id IN ({marks}) AND status='queued' AND approved=1 AND scheduled_at<=? LIMIT 1",
+                         (*body.ids, now + 10)).fetchone()
+    if due:
+        background.add_task(tiktok.publish_due)
     return {'ok':True}
 
 @app.get('/api/collaborators')

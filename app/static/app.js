@@ -316,7 +316,7 @@ async function renderPage(page, version) {
     nextRecords = await api(`/api/jobs?status=${instagramView}&lane=${filter === 'all' ? '' : filter}&offset=${offset}&limit=50`);
     if (version !== renderVersion) return;
     const filters = [['all', 'All Reels'], ['main', 'Grid'], ['trial', 'Trials']];
-    html = channelHeader('Instagram', 'instagram', uploadButton);
+    html = channelHeader('Instagram', 'instagram', `<button class="button small" type="button" data-action="rebuild-schedule">${icon('refresh')}Rebuild queue</button>` + uploadButton);
     if (s.trials_blocked) {
       html += `<aside class="notice trial-blocked"><p><strong>Trial Reels need attention.</strong> ${esc(s.trials_blocked)}</p><button type="button" class="button small" data-action="unblock-trials">Try again</button></aside>`;
     }
@@ -411,6 +411,23 @@ async function renderPage(page, version) {
     $('#content').querySelectorAll('[data-tiktok-page]').forEach(button => button.addEventListener('click', () => {
       tiktokOffset = Math.max(0, tiktokOffset + (button.dataset.tiktokPage === 'next' ? 50 : -50)); render().catch(e => toast(e.message, true));
     }));
+    $('#content').querySelectorAll('[data-tiktok-control]').forEach(button => button.addEventListener('click', () => busy(button, async () => {
+      if (button.dataset.tiktokControl === 'sync-grid') {
+        const result = await api('/api/tiktok/sync-grid', 'POST');
+        tiktokView = result.waiting || result.review ? 'review' : 'queue';
+        tiktokOffset = 0;
+        await refresh();
+        const synced = (result.linked || 0) + (result.waiting || 0);
+        if (synced) toast(`${synced} upcoming TikTok post${synced === 1 ? '' : 's'} linked to Instagram Grid Reels.`);
+        else toast('No upcoming Instagram Grid Reels to mirror right now.');
+      } else if (button.dataset.tiktokControl === 'build') {
+        const result = await api('/api/tiktok/build', 'POST');
+        tiktokView = 'queue';
+        tiktokOffset = 0;
+        await refresh();
+        toast(result.created ? `${result.created} TikTok post${result.created === 1 ? '' : 's'} added from footage.` : 'No new eligible clips (3s–10m) waiting to be added.');
+      }
+    })));
   }
   if (youtubePage || youtubeSettings) {
     bindYoutube();
@@ -719,6 +736,7 @@ function quickMoveBox(kind, id, currentLane, scheduledAt) {
         <label class="field">Day<input type="date" name="day" value="${esc(defaultDay)}" min="${localDateIso()}" required></label>
         <label class="field">Destination<select name="lane">${lanes.map(([v, l]) => `<option value="${v}" ${v === currentLane ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
       </div>
+      <label class="toggle field"><span>Keep linked platforms in sync</span><input type="checkbox" name="sync_linked" checked></label>
       <div class="inline-actions">
         <button type="submit" class="button small">Move post</button>
         <button type="button" class="button small" data-quick-hold="${kind}:${id}">Put on hold</button>
@@ -734,17 +752,19 @@ function bindQuickMove() {
   form.addEventListener('submit', async e => {
     e.preventDefault();
     const fd = new FormData(form);
+    const sync_linked = !!form.elements.sync_linked?.checked;
     await busy(e.submitter, async () => {
-      const r = await api('/api/schedule/place', 'POST', { kind, id: String(id), lane: fd.get('lane'), day: fd.get('day'), sync_linked: true });
+      const r = await api('/api/schedule/place', 'POST', { kind, id: String(id), lane: fd.get('lane'), day: fd.get('day'), sync_linked });
       $('#editor').close();
       toast(`Moved to ${day(r.at)} at ${clock(r.at)}.`);
       await refresh(true);
     });
   });
   $('#editor-body [data-quick-hold]')?.addEventListener('click', e => busy(e.currentTarget, async () => {
-    await api('/api/schedule/hold', 'POST', { kind, id: String(id) });
+    const sync_linked = !!form.elements.sync_linked?.checked;
+    await api('/api/schedule/hold', 'POST', { kind, id: String(id), sync_linked });
     $('#editor').close();
-    toast('Put on hold.');
+    toast(sync_linked ? 'Put on hold across linked platforms.' : 'Put on hold.');
     await refresh(true);
   }));
 }
@@ -915,18 +935,23 @@ function channelStatus(id) {
   return state?.channels?.[id] || { name: '', state: 'disconnected' };
 }
 
+function channelDetail(id) {
+  return state?.channel_details?.[id] || {};
+}
+
 function channelQueueHeader(id, view, tabs) {
   return `<div class="section-head channel-queue-head"><div class="tabs" role="group" aria-label="${channelNames[id]} post view">${tabs.map(([key, label]) => `<button type="button" class="tab ${view === key ? 'active' : ''}" data-${id}-view="${key}" aria-pressed="${view === key}">${label}</button>`).join('')}</div></div>`;
 }
 
 function channelHeader(title, id, actions) {
   const { name, state: status } = channelStatus(id);
+  const detail = channelDetail(id);
   const canPause = status === 'connected' || status === 'paused';
   const pauseLabel = status === 'paused' ? icon('play') + 'Resume' : icon('pause') + 'Pause';
   const banner = status === 'disconnected'
     ? `<aside class="notice"><p><strong>${title} isn’t signed in.</strong> Connect ${title} to mirror grid Reels and schedule uploads automatically.</p><a class="button small" href="${channelLinks[id]}">Connect ${title}</a></aside>`
     : status === 'reconnect'
-      ? `<aside class="notice trial-blocked"><p><strong>${title} needs reconnecting.</strong> Sign in again so scheduled posts and mirroring can resume.</p><a class="button small" href="${channelLinks[id]}">Reconnect ${title}</a></aside>`
+      ? `<aside class="notice trial-blocked"><p><strong>${title} needs reconnecting.</strong> ${esc(detail.error || 'Sign in again so scheduled posts and mirroring can resume.')}</p><a class="button small" href="${channelLinks[id]}">Reconnect ${title}</a></aside>`
       : '';
   return header(title, '', actions) + banner + `<div class="channel-status-line">
     <div class="channel-status-identity">
@@ -993,8 +1018,20 @@ function attentionBar(data) {
     Object.keys(channelNames).forEach(id => {
       const st = channelStatus(id).state;
       if (st === 'reconnect') chips.push(`<a class="attention-chip urgent" href="${channelLinks[id]}">Reconnect ${channelNames[id]}</a>`);
-      else if (st === 'disconnected' && id === 'instagram') chips.push(`<a class="attention-chip" href="${channelLinks[id]}">Connect Instagram</a>`);
+      else if (st === 'disconnected' && (id === 'instagram' || (data.totals?.main > 0 && (id === 'youtube' || id === 'tiktok')))) {
+        chips.push(`<a class="attention-chip" href="${channelLinks[id]}">${channelNames[id]} isn’t signed in</a>`);
+      }
     });
+  }
+  const ytDiag = data.channel_diagnostics?.youtube;
+  if (ytDiag?.connected && ytDiag.mirror && data.totals?.main > 0 && !data.totals?.youtube) {
+    const m = ytDiag.mirrors || {};
+    const why = m.review ? `${m.review} in Review` : m.format ? `${m.format} ineligible` : m.missing ? `${m.missing} missing export` : m.awaiting_sync ? `${m.awaiting_sync} awaiting sync` : '';
+    chips.push(`<button type="button" class="attention-chip" data-action="sync-youtube-inline">YouTube queue empty${why ? ' · ' + why : ' · Sync grid Reels'}</button>`);
+  }
+  const ttDiag = data.channel_diagnostics?.tiktok;
+  if (ttDiag?.connected && ttDiag.mirror && data.totals?.main > 0 && !data.totals?.tiktok) {
+    chips.push(`<button type="button" class="attention-chip" data-action="sync-tiktok-inline">TikTok queue empty · Sync grid Reels</button>`);
   }
   if (att.tt_waiting) {
     chips.push(`<button type="button" class="attention-chip urgent" data-tiktok-review>${att.tt_waiting} TikTok waiting for OK</button>`);
@@ -1065,6 +1102,7 @@ function scheduleWorkspace(data) {
   <p class="schedule-count"><strong>${total} planned</strong> <span>· ${data.days.length} days · ${esc(data.timezone)}</span></p>
   <div class="inline-actions">
    ${!arranging ? `<label class="schedule-filter">Platform <select id="schedule-filter">${choices.map(([id, label]) => `<option value="${id}" ${scheduleFilter === id ? 'selected' : ''}>${label}</option>`).join('')}</select></label>` : ''}
+   <button class="button small" type="button" data-action="rebuild-schedule">${icon('refresh')}Rebuild queue</button>
    <button class="button small" type="button" data-queue-view="${arranging ? 'agenda' : 'arrange'}">${arranging ? 'Done arranging' : icon('edit') + 'Arrange'}</button>
   </div>
  </div>
@@ -1238,7 +1276,23 @@ function youtubePost(y) {
 
 function scheduleView(data) {
   const lanes = ['trial', 'main', ...(data.youtube?.connected ? ['youtube'] : []), ...(data.tiktok?.connected ? ['tiktok'] : [])];
-  const emptyLane = lane => lane === 'youtube' ? 'No YouTube uploads.' : lane === 'tiktok' ? 'No TikTok posts.' : data.limits[lane] ? `No ${lane === 'trial' ? 'Trial' : 'grid'} Reels.` : 'Switched off.';
+  const ytDiag = data.channel_diagnostics?.youtube || {};
+  const ttDiag = data.channel_diagnostics?.tiktok || {};
+  const emptyLane = lane => {
+    if (lane === 'youtube') {
+      if (!data.youtube?.connected) return ytDiag.state === 'reconnect' ? 'YouTube needs reconnecting.' : 'YouTube isn’t signed in.';
+      if (!data.youtube?.mirror) return 'No YouTube uploads (grid mirroring is off).';
+      if (ytDiag.paused) return 'No YouTube uploads scheduled (YouTube is paused).';
+      return 'No YouTube uploads scheduled.';
+    }
+    if (lane === 'tiktok') {
+      if (!data.tiktok?.connected) return ttDiag.state === 'reconnect' ? 'TikTok needs reconnecting.' : 'TikTok isn’t signed in.';
+      if (ttDiag.mirror === false) return 'No TikTok posts (grid mirroring is off).';
+      if (ttDiag.paused) return 'No TikTok posts scheduled (TikTok is paused).';
+      return 'No TikTok posts scheduled.';
+    }
+    return data.limits[lane] ? `No ${lane === 'trial' ? 'Trial' : 'grid'} Reels.` : 'Switched off.';
+  };
   const parts = [
     `${data.totals.trial} Trial${data.totals.trial === 1 ? '' : 's'}`,
     `${data.totals.main} grid Reel${data.totals.main === 1 ? '' : 's'}`,
@@ -1619,7 +1673,8 @@ function jobRow(j) {
     tone: j.error ? 'rust' : j.status === 'published' ? 'green' : !j.approved ? 'amber' : '',
     detail: j.pinned ? 'Time pinned' : '',
     rowAttr: `data-row-open="job:${j.id}"`,
-    actions: `<button type="button" class="button small" data-job="${j.id}" aria-label="Review ${esc(j.name)}">${j.status === 'published' ? 'Details' : 'Review'}</button>`,
+    actions: `<button type="button" class="button small" data-job="${j.id}" aria-label="Review ${esc(j.name)}">${j.status === 'published' ? 'Details' : 'Review'}</button>` +
+      (j.lane === 'main' && j.status === 'queued' && !postingNow(j) ? `<button type="button" class="button small" data-route="now" data-clip="${esc(j.clip_id)}" data-platform="instagram">Post now…</button>` : ''),
   });
 }
 
@@ -1788,14 +1843,36 @@ function bindCollaborators() {
   });
 }
 
+function tiktokMirrorSummary(data) {
+  if (!data.connected) return '';
+  if (data.mirror_grid === false) return '<p class="help">Grid Reel mirroring is off. <a href="#connect-tiktok">TikTok settings</a></p>';
+  const counts = data.mirrors || {};
+  const labels = {
+    linked: 'ready & following grid Reels', waiting: 'waiting for your OK', review: 'need review or attention',
+    separate: 'scheduled separately', format: 'outside TikTok 3s–10m limit', preparing: 'still preparing',
+    excluded: 'exclude TikTok', awaiting_sync: 'waiting to sync',
+  };
+  const reasons = Object.entries(labels).filter(([key]) => counts[key]).map(([key, label]) => `${counts[key]} ${label}`);
+  return `<div class="youtube-panel">
+   <div class="inline-actions" style="justify-content:space-between">
+     <div><h3>Grid Reel mirroring</h3><p class="help" style="margin:2px 0 0">${reasons.length ? reasons.join(' · ') : 'No upcoming grid Reels to mirror.'}</p></div>
+     <button type="button" class="button small" data-tiktok-control="sync-grid">Sync grid Reels</button>
+   </div>
+  </div>`;
+}
+
 function tiktokWorkspace(data) {
   const waiting = state.attention?.tt_waiting || 0;
   const tabs = [['queue', 'Queue'], ['review', waiting ? `Review (${waiting})` : 'Review'], ['scheduled', 'Scheduled'], ['posted', 'History']];
-  const actions = `${waiting ? `<button type="button" class="primary small" data-tiktok-review>Approve waiting (${waiting})</button>` : ''}<a class="button small" href="#library">Choose footage</a>`;
+  const actions = `${waiting ? `<button type="button" class="primary small" data-tiktok-review>Approve waiting (${waiting})</button>` : ''}<button class="button small" type="button" data-tiktok-control="build">Build from footage</button><a class="button small" href="#library">Choose footage</a>`;
+  const note = data.auto_approve
+    ? `Hands-free auto-approval is on — mirrored Grid Reels are approved automatically using your standing TikTok defaults.${waiting ? ' Posts queued before auto-approval or after an account/key change still need a one-time OK above.' : ''} <a href="#connect-tiktok">TikTok settings</a>`
+    : `Mirrored posts copy your grid Reel’s time and caption, but TikTok’s sharing rules require your OK for audience, comments/duets/stitches, and music consent before posting. Approve them in one batch above, or turn on hands-free auto-approval in <a href="#connect-tiktok">TikTok settings</a>.`;
   return channelHeader('TikTok', 'tiktok', actions) + `
  <section class="youtube-queue" aria-label="TikTok posts">
  ${channelQueueHeader('tiktok', tiktokView, tabs)}
- <p class="help">Mirrored posts copy your grid Reel’s time and caption. TikTok’s sharing rules require your explicit OK for audience, comments/duets/stitches, and music consent — you can approve the whole batch in one pass.</p>
+ ${(tiktokView === 'scheduled' || tiktokView === 'queue') ? tiktokMirrorSummary(data) : ''}
+ <p class="help">${note}</p>
  ${data.jobs.length ? data.jobs.map(job => {
     const status = job.status === 'published' ? 'Published' : job.status === 'processing' ? 'Sending' : job.error ? 'Needs attention' :
       !job.approved ? 'Needs OK' : job.scheduled_at ? 'Scheduled' : 'Unscheduled';
@@ -1809,7 +1886,7 @@ function tiktokWorkspace(data) {
       actions: details + (review ? `<button type="button" class="button small" data-tiktok-review="${job.id}">Review</button>` : '') +
         (job.status === 'queued' ? `<button type="button" class="button small" data-route="now" data-clip="${job.clip_id}" data-platform="tiktok">Post now…</button>` : ''),
     });
-  }).join('') : empty(tiktokView === 'review' ? 'Nothing to review' : 'No TikTok posts here', 'Choose footage or let grid Reels mirror into this queue.', '', 'play')}
+  }).join('') : empty(tiktokView === 'review' ? 'Nothing to review' : 'No TikTok posts here', 'Build from footage, pick clips in Footage, or sync Instagram Grid Reels.', '', 'play')}
  ${tiktokOffset || data.more ? `<div class="pager"><button class="button small" type="button" data-tiktok-page="previous" ${tiktokOffset ? '' : 'disabled'}>Previous</button><span>${tiktokOffset + 1}–${tiktokOffset + data.jobs.length}</span><button class="button small" type="button" data-tiktok-page="next" ${data.more ? '' : 'disabled'}>Next</button></div>` : ''}</section>`;
 }
 
@@ -1820,10 +1897,11 @@ function tiktokSettingsBody(t) {
  <div class="connection">${icon('play')}<div><strong>${acct ? esc(acct.display_name || 'TikTok account') : 'No TikTok account connected'}</strong><p>${acct ? (acct.error ? esc(acct.error) : (p.backend === 'zernio' ? 'Connected via Zernio' : 'Connected directly')) : 'Configure credentials below to connect.'}</p></div>${acct && p.backend === 'direct' ? '<div class="inline-actions"><button type="button" class="text-button" data-tiktok-disconnect>Disconnect</button></div>' : ''}</div>
  <details class="platform-credentials" ${acct ? '' : 'open'}><summary>Publishing method &amp; credentials</summary>
  <form id="tiktok-backend-form" style="margin-top:10px"><label>Publishing connection<select name="backend"><option value="direct" ${p.backend === 'direct' ? 'selected' : ''}>My TikTok developer app</option><option value="zernio" ${p.backend === 'zernio' ? 'selected' : ''}>Zernio</option></select></label><button class="button small" type="submit" style="margin-top:8px">Use this connection</button></form>
- ${p.backend === 'zernio' ? `<div class="connection"><div><strong>${t.zernio.key_set ? 'Zernio API key saved' : 'Add a Zernio key'}</strong><p>Stored encrypted; never returned to the browser.</p></div></div>
+ ${p.backend === 'zernio' ? `<div class="connection"><div><strong>${t.zernio.key_set ? 'Zernio API key saved' : 'Add a Zernio key'}</strong><p>Stored encrypted in Reelflow’s data volume; never logged or returned to the browser. If you ever pasted a key in a chat, rotate it in Zernio and paste the replacement below.</p></div></div>
  <form id="zernio-key-form"><label>Zernio API key<input name="api_key" type="password" autocomplete="new-password" required placeholder="${t.zernio.key_set ? 'Enter a new key to replace' : 'Paste your Zernio API key'}"></label><button class="button small" type="submit" style="margin-top:8px">Save Zernio key</button></form>
- ${t.zernio.key_set ? `<form id="zernio-profile-form" style="margin-top:14px"><label>Zernio workspace profile <span>A profile is your Zernio workspace — loaded automatically from your API key.</span><select name="profile_id" id="zernio-profiles" required><option value="">Loading profiles…</option></select></label><div class="inline-actions" style="margin-top:8px"><button class="button small" type="button" data-zernio-profiles>Reload profiles</button><button class="button small" type="submit">Use profile</button></div></form>
- <div class="inline-actions" style="margin-top:14px">${t.zernio.profile_id ? `<a class="button" href="/auth/zernio/start">Connect TikTok through Zernio ${icon('arrow')}</a>` : '<span class="help">Choose a profile above to connect TikTok.</span>'}<button class="button small" type="button" data-zernio-refresh>Refresh accounts</button></div>
+ ${t.zernio.key_set ? `<p id="zernio-api-error" class="editor-error" hidden></p>
+ <form id="zernio-profile-form" style="margin-top:14px"><label>Zernio workspace profile (Profile ID) <span>A Zernio profile is your workspace container that holds connected social accounts (not your TikTok username). Reelflow fetches your profiles automatically from your API key — or find it in Zernio Dashboard → Profiles.</span><select name="profile_id" id="zernio-profiles" required><option value="">Loading profiles…</option></select></label><div class="inline-actions" style="margin-top:8px"><button class="button small" type="button" data-zernio-profiles>Reload profiles</button><button class="button small" type="submit">Use profile</button></div></form>
+ <div class="inline-actions" style="margin-top:14px">${t.zernio.profile_id ? `<a class="button" href="/auth/zernio/start">Connect TikTok through Zernio ${icon('arrow')}</a>` : '<span class="help">Choose a profile above and click Use profile to connect TikTok.</span>'}<button class="button small" type="button" data-zernio-refresh>Refresh accounts</button></div>
  <label class="field">TikTok account<select id="zernio-accounts"><option value="">Loading accounts…</option></select></label><button class="button small" type="button" data-zernio-select>Use selected account</button><p class="help">${t.zernio.selected_id ? `Selected: ${esc(t.zernio.label || t.zernio.selected_id)}` : 'Choose a connected TikTok account.'}</p>` : ''}`
  : `<details class="tiktok-app" ${t.app ? '' : 'open'}><summary>${t.app ? 'TikTok app saved' : '1. Add your TikTok app'}</summary>
  <form id="tiktok-app-form"><p class="help">Create an app at developers.tiktok.com with <strong>Login Kit</strong> and <strong>Content Posting API</strong> (Direct Post), scopes <code>user.info.basic</code> and <code>video.publish</code>. Redirect URI: <code>${esc(t.redirect_uri)}</code>.</p>
@@ -1865,6 +1943,9 @@ async function openTikTokReview(focusId) {
   if (!list.length) { $('#editor-body').innerHTML = '<p class="help">Nothing is waiting for TikTok approval.</p>'; return; }
   const tooLong = p => p.duration > info.max_seconds;
   const dis = (flag, label) => flag ? `<span class="help">${label} are turned off in this account’s TikTok settings.</span>` : '';
+  const prefill = !!(single && single.approved);
+  const prePrivacy = prefill && info.privacy_options.includes(single.privacy) ? single.privacy : '';
+  const preDisclose = prefill && (single.brand_own || single.brand_paid);
   $('#editor-body').innerHTML = `<div class="tt-creator">${info.avatar ? `<img src="${esc(info.avatar)}" alt="">` : ''}<div><span class="help" style="margin:0">Posting to</span><strong>${esc(info.nickname || 'Your TikTok account')}</strong>${info.username ? `<span class="help" style="margin:0">@${esc(info.username)}</span>` : ''}</div></div>
  <form id="tt-review">
  ${single ? `<video class="editor-video" src="/api/preview/${single.clip_id}?video=true" poster="/api/preview/${single.clip_id}" controls playsinline preload="metadata"></video>
@@ -1872,16 +1953,16 @@ async function openTikTokReview(focusId) {
   <p class="help">Posts ${single.scheduled_at ? `${day(single.scheduled_at)} at ${clock(single.scheduled_at)}` : 'when scheduled'}.</p>`
  : `<p class="help">Choose for these posts. Untick any you want to review individually.</p><ul class="tt-list">${list.map(p => `<li><label><input type="checkbox" name="ids" value="${p.id}" ${tooLong(p) ? 'disabled' : 'checked'}><img src="/api/preview/${esc(p.clip_id)}" alt=""><span><strong>${esc(agendaTitle(p.name))}</strong><small>${p.scheduled_at ? `${day(p.scheduled_at)} ${clock(p.scheduled_at)}` : 'Not scheduled'}${tooLong(p) ? ` · over ${info.max_seconds}s limit` : ''}</small></span></label></li>`).join('')}</ul>`}
  ${single && tooLong(single) ? `<p class="editor-error">This video is longer than the ${info.max_seconds} seconds this account can post on TikTok.</p>` : ''}
- <label class="field">Who can see this video<select name="privacy" required><option value="" selected disabled>Choose…</option>${info.privacy_options.map(o => `<option value="${o}">${TT_PRIVACY[o] || o}</option>`).join('')}</select></label>
+ <label class="field">Who can see this video<select name="privacy" required><option value="" ${prePrivacy ? '' : 'selected'} disabled>Choose…</option>${info.privacy_options.map(o => `<option value="${o}" ${prePrivacy === o ? 'selected' : ''}>${TT_PRIVACY[o] || o}</option>`).join('')}</select></label>
  <fieldset class="field tt-allow"><legend>Allow users to</legend>
-  <label><input type="checkbox" name="comment" ${info.comment_disabled ? 'disabled' : ''}>Comment</label>
-  <label><input type="checkbox" name="duet" ${info.duet_disabled ? 'disabled' : ''}>Duet</label>
-  <label><input type="checkbox" name="stitch" ${info.stitch_disabled ? 'disabled' : ''}>Stitch</label>
+  <label><input type="checkbox" name="comment" ${info.comment_disabled ? 'disabled' : (prefill && single.allow_comment ? 'checked' : '')}>Comment</label>
+  <label><input type="checkbox" name="duet" ${info.duet_disabled ? 'disabled' : (prefill && single.allow_duet ? 'checked' : '')}>Duet</label>
+  <label><input type="checkbox" name="stitch" ${info.stitch_disabled ? 'disabled' : (prefill && single.allow_stitch ? 'checked' : '')}>Stitch</label>
   ${dis(info.comment_disabled, 'Comments')}${dis(info.duet_disabled, 'Duets')}${dis(info.stitch_disabled, 'Stitches')}</fieldset>
- <label class="toggle field"><span>Disclose video content<span class="help">Turn on if this promotes yourself, a brand, product or service.</span></span><input type="checkbox" name="disclose"></label>
- <div class="tt-disclose" hidden>
-  <label class="tt-check"><input type="checkbox" name="brand_own"><span><strong>Your brand</strong>Labeled “Promotional content”.</span></label>
-  <label class="tt-check"><input type="checkbox" name="brand_paid"><span><strong>Branded content</strong>Labeled “Paid partnership” (cannot be private).</span></label>
+ <label class="toggle field"><span>Disclose video content<span class="help">Turn on if this promotes yourself, a brand, product or service.</span></span><input type="checkbox" name="disclose" ${preDisclose ? 'checked' : ''}></label>
+ <div class="tt-disclose" ${preDisclose ? '' : 'hidden'}>
+  <label class="tt-check"><input type="checkbox" name="brand_own" ${prefill && single.brand_own ? 'checked' : ''}><span><strong>Your brand</strong>Labeled “Promotional content”.</span></label>
+  <label class="tt-check"><input type="checkbox" name="brand_paid" ${prefill && single.brand_paid ? 'checked' : ''}><span><strong>Branded content</strong>Labeled “Paid partnership” (cannot be private).</span></label>
  </div>
  <p class="help tt-consent" id="tt-consent"></p>
  <div class="drawer-actions"><button class="primary" type="submit" disabled>Approve for TikTok</button></div>
@@ -1918,20 +1999,33 @@ async function openTikTokReview(focusId) {
 
 async function bindTikTok() {
   const box = $('#tiktok-settings'); if (!box) return;
+  const showZernioErr = msg => {
+    const errEl = $('#zernio-api-error');
+    if (!errEl) return;
+    errEl.textContent = msg || '';
+    errEl.hidden = !msg;
+  };
   const loadZernioProfiles = async t => {
     const sel = $('#zernio-profiles'); if (!sel) return;
     try {
       const data = await api('/api/tiktok/zernio/profiles');
+      showZernioErr('');
       sel.innerHTML = '<option value="">Choose a profile…</option>' + data.profiles.map(p => `<option value="${esc(p.id)}" ${p.id === (data.selected_id || t.zernio.profile_id) ? 'selected' : ''}>${esc(p.name)}${p.default ? ' · default' : ''}</option>`).join('');
       if (data.profiles.length === 1 && !sel.value) sel.value = data.profiles[0].id;
-    } catch { sel.innerHTML = '<option value="">Click Reload profiles</option>'; }
+    } catch (e) {
+      sel.innerHTML = '<option value="">Click Reload profiles</option>';
+      showZernioErr(e.message || 'Could not load Zernio profiles.');
+    }
   };
   const loadZernioAccounts = async t => {
     const sel = $('#zernio-accounts'); if (!sel) return;
     try {
       const data = await api('/api/tiktok/zernio/accounts');
       sel.innerHTML = '<option value="">Choose account…</option>' + data.accounts.map(a => `<option value="${esc(a.id)}" ${a.id === t.zernio.selected_id ? 'selected' : ''}>${esc(a.display_name)}${a.username ? ' (@' + esc(a.username) + ')' : ''}${a.active ? '' : ' · reconnect needed'}</option>`).join('');
-    } catch { sel.innerHTML = '<option value="">Click Refresh accounts</option>'; }
+    } catch (e) {
+      sel.innerHTML = '<option value="">Click Refresh accounts</option>';
+      showZernioErr(e.message || 'Could not load Zernio TikTok accounts.');
+    }
   };
   const draw = t => {
     box.innerHTML = tiktokSettingsBody(t); icons();
@@ -1979,21 +2073,21 @@ function captionProviderFields(s) {
   const p = state.ai_provider;
   return `<h3>Caption provider</h3>
  <label>Connection<select name="caption_provider_mode">
-  <option value="deployment" ${p.custom ? '' : 'selected'}>Deployment default</option>
-  <option value="custom" ${p.custom ? 'selected' : ''}>Custom OpenAI-compatible endpoint</option>
+  <option value="deployment" ${p.custom ? '' : 'selected'}>Deployment default (OpenRouter)</option>
+  <option value="custom" ${p.custom ? 'selected' : ''}>Custom OpenAI-compatible endpoint (CLIProxyAPI, Ollama, etc.)</option>
  </select></label>
  <div id="caption-provider-default" ${p.custom ? 'hidden' : ''}>
   ${p.custom ? '' : `<p class="help">${esc(p.base_url)}</p>`}
   ${p.openrouter_login ? `<a href="/auth/openrouter/start" class="button small" style="margin-top:6px">Sign in with OpenRouter ${icon('arrow')}</a>` : ''}
  </div>
  <div id="caption-provider-custom" ${p.custom ? '' : 'hidden'}>
-  <label>API base URL<input name="caption_provider_base" type="url" maxlength="2048" value="${p.custom ? esc(p.base_url) : ''}" placeholder="http://your-proxy:8317/v1">
-  <span>Address reachable by the Reelflow container. Include /v1 if used.</span></label>
+  <label>API base URL<input name="caption_provider_base" type="url" maxlength="2048" value="${p.custom ? esc(p.base_url) : ''}" placeholder="http://your-cliproxy:8317/v1">
+  <span>Address reachable by the Reelflow container (e.g. CLIProxyAPI at <code>http://host:8317/v1</code>). Include <code>/v1</code>, without <code>/chat/completions</code>.</span></label>
  </div>
- <label>API key<input name="ai_key" type="password" maxlength="1000" autocomplete="new-password" placeholder="${p.configured ? 'Leave blank to keep the saved key' : 'Paste the provider’s API key'}">
+ <label>API key<input name="ai_key" type="password" maxlength="1000" autocomplete="new-password" placeholder="${p.configured ? 'Leave blank to keep the saved key' : 'Paste your OpenRouter or CLIProxyAPI key'}">
  <span>Stored encrypted. Enter a key when switching to a new custom endpoint.</span></label>
  <label>Model ID<input name="ai_model" value="${esc(s.ai_model)}" placeholder="Enter or pick a model ID"></label>
- <div class="inline-actions"><button type="button" class="button small" data-action="models">Browse available models</button></div>
+ <div class="inline-actions"><button type="button" class="button small" data-action="models">Save endpoint &amp; browse models</button></div>
  <div id="model-picker-wrap"></div>
  ${toggle('ai_vision', 'Use sampled footage frames', 'Sends three sampled frames to your vision model.')}`;
 }
@@ -2325,26 +2419,35 @@ const fmtTime = t => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStar
 let mcData = null, mcMix = null, mcCams = [], mcMain = 0, mcBusy = false, mcPoll = null, mcDraftId = null;
 const AUDIO_EXT = /\.(wav|aiff?|flac|mp3|m4a)$/i, VIDEO_EXT = /\.(mp4|mov)$/i;
 const fmtSize = b => b >= 1e9 ? (b / 1e9).toFixed(1) + ' GB' : Math.max(1, Math.round(b / 1e6)) + ' MB';
-const fileName = f => f.file ? f.file.name : f.upload || f.source;
+const prettyMcName = name => String(name || '').replace(/^[a-f0-9]{8}-/, '');
+const fileName = f => f.file ? f.file.name : f.upload ? prettyMcName(f.upload) : f.source;
+const mcFileState = f => f.upload ? '<span class="mc-file-badge saved">Saved</span>' : f.file ? '<span class="mc-file-badge pending">Not uploaded</span>' : '<span class="mc-file-badge">Server folder</span>';
 const mcActive = j => ['queued', 'running', 'cancelling'].includes(j.status);
 
 function mcInputs() {
-  const cam = (c, i) => `<li class="mc-cam"><label class="mc-main" title="Main camera"><input type="radio" name="mc-main" value="${i}" ${mcMain === i ? 'checked' : ''}>Main</label><input class="mc-label" data-mc-label="${i}" maxlength="40" value="${esc(c.label)}" aria-label="Name for camera ${i + 1}"><span class="mc-file">${esc(fileName(c))}${c.size ? ` · ${fmtSize(c.size)}` : ''}</span><button type="button" class="icon-button" data-mc-remove="cam:${i}" aria-label="Remove camera ${i + 1}">${icon('x')}</button></li>`;
-  return `<div class="mc-slot"><strong>Mix</strong>${mcMix ? `<span class="mc-file">${esc(fileName(mcMix))}${mcMix.size ? ` · ${fmtSize(mcMix.size)}` : ''}</span><button type="button" class="icon-button" data-mc-remove="mix" aria-label="Remove the mix">${icon('x')}</button>` : '<span class="help" style="margin:0">Add the audio recording of the set.</span>'}</div>
+  const cam = (c, i) => `<li class="mc-cam"><label class="mc-main" title="Main camera"><input type="radio" name="mc-main" value="${i}" ${mcMain === i ? 'checked' : ''}>Main</label><input class="mc-label" data-mc-label="${i}" maxlength="40" value="${esc(c.label)}" aria-label="Name for camera ${i + 1}"><span class="mc-file">${esc(fileName(c))}${c.size ? ` · ${fmtSize(c.size)}` : ''}</span>${mcFileState(c)}<button type="button" class="icon-button" data-mc-remove="cam:${i}" aria-label="Remove camera ${i + 1}">${icon('x')}</button></li>`;
+  return `<div class="mc-slot"><strong>Mix</strong>${mcMix ? `<span class="mc-file">${esc(fileName(mcMix))}${mcMix.size ? ` · ${fmtSize(mcMix.size)}` : ''}</span>${mcFileState(mcMix)}<button type="button" class="icon-button" data-mc-remove="mix" aria-label="Remove the mix">${icon('x')}</button>` : '<span class="help" style="margin:0">Add the audio recording of the set.</span>'}</div>
  <div class="mc-slot mc-cams"><strong>Cameras</strong>${mcCams.length ? `<ol>${mcCams.map(cam).join('')}</ol>` : '<span class="help" style="margin:0">Add 1–8 camera videos (MP4 or MOV).</span>'}</div>`;
+}
+
+function fmtRemovedGaps(ranges) {
+  if (!Array.isArray(ranges) || !ranges.length) return '';
+  const secs = Math.round(ranges.reduce((sum, r) => sum + Math.max(0, Number(r[1] || 0) - Number(r[0] || 0)), 0));
+  const dur = secs >= 60 ? `${Math.floor(secs / 60)}m ${secs % 60}s` : `${secs}s`;
+  return `${ranges.length} spoken gap${ranges.length === 1 ? '' : 's'} cut (${dur})`;
 }
 
 function mcJob(j) {
   const r = j.result || {}, active = mcActive(j);
   const tone = j.status === 'done' ? 'green' : ['failed', 'interrupted'].includes(j.status) ? 'rust' : '';
   const label = { draft: 'Collecting files', queued: 'Queued', running: 'Working', cancelling: 'Cancelling', done: 'Finished', failed: 'Failed', interrupted: 'Interrupted', cancelled: 'Cancelled' }[j.status] || j.status;
-  const facts = [r.bpm ? `${Math.round(r.bpm)} BPM` : '', r.drops ? `${r.drops} drop${r.drops === 1 ? '' : 's'}` : '', r.clips?.length ? `${r.clips.length} clip${r.clips.length === 1 ? '' : 's'}` : ''].filter(Boolean).join(' · ');
+  const facts = [r.bpm ? `${Math.round(r.bpm)} BPM` : '', r.drops ? `${r.drops} drop${r.drops === 1 ? '' : 's'}` : '', r.clips?.length ? `${r.clips.length} clip${r.clips.length === 1 ? '' : 's'}` : '', fmtRemovedGaps(r.removed_ranges)].filter(Boolean).join(' · ');
   return `<article class="mc-job" data-mc-job="${j.id}"><div class="mc-job-head"><h3>${esc(j.name)}</h3>${badge(label, tone)}</div>
  ${active ? `<p class="help">${esc(j.stage)}</p><progress max="1" value="${j.progress}"></progress><p class="help">${Math.round(j.progress * 100)}%</p>` : ''}
  ${j.message ? `<p class="${['failed', 'interrupted'].includes(j.status) ? 'editor-error' : 'help'}">${esc(j.message)}</p>` : ''}
  ${facts ? `<p class="help">${esc(facts)}</p>` : ''}${r.guide ? `<p class="help">AI: ${esc(r.guide)}</p>` : ''}
  ${r.clips?.length ? `<ul class="mc-clips">${r.clips.map(c => `<li>${esc(c.title || 'Clip')} <span>${Math.round(c.duration || 0)}s${c.look && c.look !== 'none' ? ' · ' + esc(c.look) : ''}</span></li>`).join('')}</ul>` : ''}
- <div class="inline-actions" style="margin-top:8px">${j.status === 'draft' ? `<button type="button" class="button small" data-mc-open="${j.id}">Open inputs</button>` : ''}${active ? `<button type="button" class="text-button" data-mc-action="cancel" data-id="${j.id}">Cancel</button>` : ''}${['failed', 'interrupted', 'cancelled'].includes(j.status) ? `<button type="button" class="button small" data-mc-action="retry" data-id="${j.id}">Retry</button>` : ''}${r.full && !r.youtube && j.status === 'done' ? `<a class="button small" href="/api/multicam/jobs/${j.id}/full" download>${icon('upload')}Download full edit</a>` : ''}${r.queued ? `<a class="text-button" href="#library">See clips</a>` : ''}${r.youtube_job_id ? `<button type="button" class="text-button" data-mc-youtube="${r.youtube_job_id}">Review on YouTube</button>` : r.youtube ? '<a class="text-button" href="#youtube">Open YouTube</a>' : ''}${!active ? `<button type="button" class="text-button" data-mc-action="delete" data-id="${j.id}">Delete</button>` : ''}</div>
+ <div class="inline-actions" style="margin-top:8px">${j.status === 'draft' ? `<button type="button" class="button small" data-mc-open="${j.id}">${mcDraftId === j.id ? 'Opened' : 'Open shared draft'}</button>` : ''}${active ? `<button type="button" class="text-button" data-mc-action="cancel" data-id="${j.id}">Cancel</button>` : ''}${['failed', 'interrupted', 'cancelled'].includes(j.status) ? `<button type="button" class="button small" data-mc-action="retry" data-id="${j.id}">Retry</button>` : ''}${r.full && !r.youtube && j.status === 'done' ? `<a class="button small" href="/api/multicam/jobs/${j.id}/full" download>${icon('upload')}Download full edit</a>` : ''}${r.queued ? `<a class="text-button" href="#library">See clips</a>` : ''}${r.youtube_job_id ? `<button type="button" class="text-button" data-mc-youtube="${r.youtube_job_id}">Review on YouTube</button>` : r.youtube ? '<a class="text-button" href="#youtube">Open YouTube</a>' : ''}${!active ? `<button type="button" class="text-button" data-mc-action="delete" data-id="${j.id}">Delete</button>` : ''}</div>
  ${j.log?.length ? `<details class="mc-log"><summary>Engine log</summary><pre>${esc(j.log.join('\n'))}</pre></details>` : ''}</article>`;
 }
 
@@ -2353,11 +2456,12 @@ function mcJobs(data) { return data.jobs.length ? data.jobs.map(mcJob).join('') 
 function multicamView(data) {
   const sources = data.sources || [];
   const choice = (name, options, checked) => options.map(([v, l, h]) => `<label><input type="radio" name="${name}" value="${v}" ${v === checked ? 'checked' : ''}><span><strong>${l}</strong>${h ? esc(h) : ''}</span></label>`).join('');
+  const pendingCount = [mcMix, ...mcCams].filter(x => x?.file).length;
   return header('Multicam', 'Sync camera angles to a mix and create a full set and social clips.') + `<div class="mc-layout">
  <form id="mc-form" class="mc-form">
  <section class="mc-step"><h2><span>1</span>The set</h2><label class="field">Name<input name="name" maxlength="80" placeholder="e.g. Mojo’s · 14 Nov" value="${esc(mcData?.draftName || '')}"></label></section>
  <section class="mc-step"><h2><span>2</span>Mix &amp; cameras</h2>
- <div class="mc-shared"><p class="help">${mcDraftId ? `Shared edit ${esc(mcDraftId)}. Either collaborator can open it under Edits.` : 'Uploading from two computers? Create a shared edit first.'}</p><div class="inline-actions" style="margin-top:6px">${mcDraftId ? `<button type="button" class="button small" data-mc-save>Save selected files</button><button type="button" class="button small" data-mc-refresh>Refresh inputs</button>` : '<button type="button" class="button small" data-mc-create>Create shared edit</button>'}</div></div>
+ <div class="mc-shared"><p class="help">${mcDraftId ? `<strong>Shared draft open</strong> (${esc(mcData?.draftName || mcDraftId)}). Both people sign in with the same Reelflow login, upload their own audio or cameras, and press <strong>Upload my files</strong>. Either person can press <strong>Make the edit</strong> once all parts are saved.` : 'Uploading from two computers (e.g. one person has the audio and each has two cameras)? Both sign in with the same Reelflow login and create a shared edit first.'}</p><div class="inline-actions" style="margin-top:8px">${mcDraftId ? `<button type="button" class="primary small" data-mc-save ${pendingCount ? '' : 'disabled'}>Upload my files${pendingCount ? ` (${pendingCount})` : ''}</button><button type="button" class="button small" data-mc-refresh>Refresh inputs</button><button type="button" class="text-button" data-mc-new>Start a new edit</button>` : '<button type="button" class="button small" data-mc-create>Create shared edit</button>'}</div></div>
  <div class="mc-drop" id="mc-drop">${icon('upload')}<p><strong>Drop the mix and camera videos here</strong><br>Audio becomes the mix; MP4/MOV become cameras.</p><button type="button" class="button small" data-mc-pick>Choose files</button><input type="file" id="mc-files" multiple accept=".wav,.aif,.aiff,.flac,.mp3,.m4a,.mp4,.mov" hidden></div>
  ${sources.length ? `<details class="mc-sources"><summary>Use files already on the server (${sources.length})</summary><ul>${sources.map(f => `<li><span>${esc(f.path)} · ${fmtSize(f.size)}</span><button type="button" class="text-button" data-mc-source="${esc(f.path)}" data-kind="${f.kind}">${f.kind === 'audio' ? 'Use as mix' : 'Add camera'}</button></li>`).join('')}</ul></details>` : `<p class="help">Huge files? Copy them into <code>${esc(data.source_folder)}</code> on the server.</p>`}
  <div id="mc-inputs">${mcInputs()}</div></section>
@@ -2365,9 +2469,9 @@ function multicamView(data) {
  <label class="toggle field"><span>Full edit (16:9)</span><input type="checkbox" name="full" checked></label>
  <label class="toggle field"><span>Add full set to YouTube for review</span><input type="checkbox" name="youtube" checked></label>
  <label class="field">Social clips (9:16)<select name="clips">${[[12, '12 clips'], [6, '6 clips'], [20, '20 clips'], [30, '30 clips'], [0, 'As many as the music offers'], [-1, 'None']].map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select></label>
- <label class="toggle field"><span>Add clips to Instagram queue</span><input type="checkbox" name="queue" checked></label>
- <label class="toggle field"><span>Remove spoken gaps</span><input type="checkbox" name="trim_talk" checked></label>
- <label class="field">Spoken ranges to remove<textarea name="remove_ranges" rows="2" placeholder="12:30-13:15&#10;28:00-28:40"></textarea><span>Optional start–end ranges from mix start.</span></label>
+ <label class="toggle field"><span>Add clips to queue (Instagram, mirrored to YouTube &amp; TikTok)</span><input type="checkbox" name="queue" checked></label>
+ <label class="toggle field"><span>Cut stretches with no consistent song (talking between sets) — applies to both full set &amp; short clips</span><input type="checkbox" name="trim_talk" checked></label>
+ <label class="field">Extra spoken ranges to remove<textarea name="remove_ranges" rows="2" placeholder="12:30-13:15&#10;28:00-28:40"></textarea><span>Optional start–end ranges from mix start, cut from both full set and short clips.</span></label>
  <label class="field">In the queue<select name="mode"><option value="mix">Mix in with everything else</option><option value="next">Keep together, post next</option></select></label></section>
  <section class="mc-step"><h2><span>4</span>Style</h2>
  <fieldset class="field choice"><legend>Pace</legend>${choice('pace', [['chilled', 'Chilled', 'Longer holds, fewer cuts.'], ['balanced', 'Balanced', 'Quick in drops, long in breakdowns.'], ['energetic', 'Energetic', 'More cuts, still on the beat.']], 'balanced')}</fieldset>
@@ -2380,6 +2484,14 @@ function multicamView(data) {
  <aside class="mc-side"><h2>Edits</h2><div id="mc-jobs">${mcJobs(data)}</div></aside></div>`;
 }
 
+function mcSyncSaveButton() {
+  const btn = document.querySelector('[data-mc-save]');
+  if (!btn) return;
+  const n = [mcMix, ...mcCams].filter(x => x?.file).length;
+  btn.disabled = !n;
+  btn.textContent = n ? `Upload my files (${n})` : 'Upload my files';
+}
+
 function mcAddFiles(files) {
   let skipped = 0;
   for (const file of files) {
@@ -2388,7 +2500,9 @@ function mcAddFiles(files) {
     else skipped++;
   }
   if (skipped) toast(`Skipped ${skipped} unsupported file${skipped === 1 ? '' : 's'}.`, true);
-  $('#mc-inputs').innerHTML = mcInputs(); icons();
+  $('#mc-inputs').innerHTML = mcInputs();
+  mcSyncSaveButton();
+  icons();
 }
 
 async function mcUpload(jobId, file, onProgress) {
@@ -2410,12 +2524,25 @@ async function mcUpload(jobId, file, onProgress) {
   }
 }
 
-async function mcOpenDraft(id) {
+async function mcOpenDraft(id, silent = false) {
   const data = await api(`/api/multicam/jobs/${id}/inputs`);
   const keepLocal = id === mcDraftId, localMix = keepLocal && mcMix?.file ? mcMix : null, localCams = keepLocal ? mcCams.filter(x => x.file) : [];
+  const prevLabels = new Map(mcCams.filter(x => x.upload).map(x => [x.upload, x.label]));
   mcDraftId = id;
-  const mix = data.inputs.find(x => x.kind === 'audio'); mcMix = localMix || (mix ? { upload: mix.name, size: mix.size } : null);
-  mcCams = [...data.inputs.filter(x => x.kind === 'video').map((x, i) => ({ upload: x.name, size: x.size, label: 'Camera ' + String.fromCharCode(65 + i) })), ...localCams].slice(0, 8); mcMain = 0;
+  const match = mcData?.jobs?.find(j => j.id === id);
+  if (mcData && match?.name) mcData.draftName = match.name;
+  const mix = data.inputs.find(x => x.kind === 'audio');
+  mcMix = localMix || (mix ? { upload: mix.name, size: mix.size } : null);
+  mcCams = [
+    ...data.inputs.filter(x => x.kind === 'video').map((x, i) => ({ upload: x.name, size: x.size, label: prevLabels.get(x.name) || 'Camera ' + String.fromCharCode(65 + i) })),
+    ...localCams,
+  ].slice(0, 8);
+  if (mcMain >= mcCams.length) mcMain = 0;
+  if (silent) {
+    const box = $('#mc-inputs');
+    if (box) { box.innerHTML = mcInputs(); mcSyncSaveButton(); icons(); }
+    return;
+  }
   await render();
 }
 
@@ -2425,17 +2552,21 @@ async function mcSaveInputs() {
   if (!files.length) { toast('Choose an audio or camera file first.', true); return; }
   const status = $('#mc-status'), bar = $('#mc-upload'); bar.hidden = false;
   const total = files.reduce((n, x) => n + x.file.size, 0) || 1; let done = 0;
+  mcBusy = true;
   try {
     for (const item of files) {
       status.textContent = `Uploading ${item.file.name}…`;
-      const base = done; const name = await mcUpload(mcDraftId, item.file, sent => { bar.value = (base + sent) / total; });
+      const base = done; const name = await mcUpload(mcDraftId, item.file, sent => {
+        bar.value = (base + sent) / total;
+        status.textContent = `Uploading ${item.file.name} · ${Math.round(bar.value * 100)}%`;
+      });
       done += item.file.size; delete item.file; item.upload = name;
     }
-    status.textContent = 'Files saved to shared edit.';
-    toast('Files saved to the shared edit.');
-    $('#mc-inputs').innerHTML = mcInputs(); icons();
+    status.textContent = 'Files uploaded to the shared edit.';
+    toast('Files uploaded to the shared edit.');
+    await mcOpenDraft(mcDraftId, true);
   } catch (e) { status.textContent = e.message; toast(e.message, true); }
-  finally { bar.hidden = true; }
+  finally { mcBusy = false; bar.hidden = true; }
 }
 
 async function mcSubmit(form) {
@@ -2482,16 +2613,35 @@ function bindMulticam() {
   form.addEventListener('submit', e => { e.preventDefault(); mcSubmit(form); });
   form.addEventListener('click', e => {
     const b = e.target.closest('button'); if (!b) return;
-    if (b.dataset.mcCreate !== undefined) { busy(b, async () => { const { id } = await api('/api/multicam/jobs', 'POST', { name: form.elements.name.value || '' }); mcDraftId = id; toast('Shared edit created.'); await render(); }); return; }
+    if (b.dataset.mcCreate !== undefined) { busy(b, async () => { const name = form.elements.name.value || ''; const { id } = await api('/api/multicam/jobs', 'POST', { name }); mcDraftId = id; if (mcData) mcData.draftName = name; toast('Shared edit created. Upload your files or have your collaborator open it under Edits.'); await render(); }); return; }
+    if (b.dataset.mcNew !== undefined) { mcDraftId = null; mcMix = null; mcCams = []; mcMain = 0; if (mcData) mcData.draftName = ''; render(); return; }
     if (b.dataset.mcSave !== undefined) { busy(b, mcSaveInputs); return; }
     if (b.dataset.mcRefresh !== undefined) { busy(b, () => mcOpenDraft(mcDraftId)); return; }
     if (b.dataset.mcPick !== undefined) { input.click(); return; }
-    if (b.dataset.mcRemove) { const [kind, i] = b.dataset.mcRemove.split(':'); if (kind === 'mix') mcMix = null; else { mcCams.splice(Number(i), 1); if (mcMain >= mcCams.length) mcMain = 0; } $('#mc-inputs').innerHTML = mcInputs(); icons(); return; }
-    if (b.dataset.mcSource) { const path = b.dataset.mcSource; if (b.dataset.kind === 'audio') mcMix = { source: path }; else if (mcCams.length < 8 && !mcCams.some(c => c.source === path)) mcCams.push({ source: path, label: 'Camera ' + String.fromCharCode(65 + mcCams.length) }); $('#mc-inputs').innerHTML = mcInputs(); icons(); }
+    if (b.dataset.mcRemove) {
+      const [kind, i] = b.dataset.mcRemove.split(':');
+      const target = kind === 'mix' ? mcMix : mcCams[Number(i)];
+      busy(b, async () => {
+        if (mcDraftId && target?.upload) {
+          await api(`/api/multicam/jobs/${mcDraftId}/inputs/${encodeURIComponent(target.upload)}`, 'DELETE');
+          toast('Removed uploaded file from shared draft.');
+        }
+        if (kind === 'mix') mcMix = null;
+        else { mcCams.splice(Number(i), 1); if (mcMain >= mcCams.length) mcMain = 0; }
+        $('#mc-inputs').innerHTML = mcInputs();
+        mcSyncSaveButton();
+        icons();
+      });
+      return;
+    }
+    if (b.dataset.mcSource) { const path = b.dataset.mcSource; if (b.dataset.kind === 'audio') mcMix = { source: path }; else if (mcCams.length < 8 && !mcCams.some(c => c.source === path)) mcCams.push({ source: path, label: 'Camera ' + String.fromCharCode(65 + mcCams.length) }); $('#mc-inputs').innerHTML = mcInputs(); mcSyncSaveButton(); icons(); }
   });
   clearInterval(mcPoll);
   mcPoll = setInterval(async () => {
     if (currentPage !== 'multicam' || !$('#mc-jobs') || document.hidden) { if (currentPage !== 'multicam') clearInterval(mcPoll); return; }
+    if (mcDraftId && !mcBusy) {
+      mcOpenDraft(mcDraftId, true).catch(() => {});
+    }
     if (!mcData?.jobs.some(mcActive)) return;
     try {
       const data = await api('/api/multicam'); mcData = { ...data, draftName: mcData.draftName };
@@ -2500,7 +2650,7 @@ function bindMulticam() {
       open.forEach(id => { const d = document.querySelector(`[data-mc-job="${id}"] .mc-log`); if (d) d.open = true; });
       icons();
     } catch {}
-  }, 3000);
+  }, 4000);
 }
 
 /* ============================================================
@@ -2613,9 +2763,11 @@ async function bindInlinePlatforms(clipId, onRefresh) {
     [clip] = await api('/api/clips?only=' + encodeURIComponent(clipId) + '&limit=1');
   } catch { box.hidden = true; return; }
   if (!clip || clip.status !== 'ready' || clip.disabled || clip.rebuilding) { box.hidden = true; return; }
+  const ytLandscapeSkip = channelDetail('youtube').landscape_mode === 'skip';
+  const ytOk = clip.duration > 0 && clip.duration <= 180 && (!ytLandscapeSkip || clip.width <= clip.height);
   const choices = [
     ['instagram', 'Instagram', true, !!state.account],
-    ['youtube', 'YouTube', clip.duration > 0 && clip.duration <= 180, !!state.youtube_connected],
+    ['youtube', 'YouTube', ytOk, !!state.youtube_connected],
     ['tiktok', 'TikTok', clip.duration >= 3 && clip.duration <= 600, !!state.tiktok_connected],
   ];
   const defaults = choices.filter(([, , ok, conn]) => ok && conn).map(([id]) => id);
@@ -2650,21 +2802,26 @@ async function chooseDestinations(clipId, action, platform, back) {
   const [clip] = await api('/api/clips?only=' + encodeURIComponent(clipId) + '&limit=1');
   if (!clip || clip.status !== 'ready' || clip.disabled || clip.rebuilding) throw new Error('Finish preparing this footage first.');
   const immediate = action === 'now';
+  const ytLandscapeSkip = channelDetail('youtube').landscape_mode === 'skip';
+  const ytOk = clip.duration > 0 && clip.duration <= 180 && (!ytLandscapeSkip || clip.width <= clip.height);
+  const igReason = state.demo ? 'Unavailable in preview' : !state.account ? 'Instagram isn’t signed in' : state.settings.dry_run ? 'Turn off Dry run to post live' : '';
+  const ytReason = !ytOk ? (clip.duration > 180 ? 'Over 3 min Shorts limit' : 'Horizontal clips skipped in YouTube settings') : !state.youtube_connected ? (channelStatus('youtube').state === 'reconnect' ? 'YouTube needs reconnecting' : 'YouTube isn’t signed in') : '';
+  const ttReason = !(clip.duration >= 3 && clip.duration <= 600) ? 'Needs 3s–10m video' : !state.tiktok_connected ? (channelStatus('tiktok').state === 'reconnect' ? 'TikTok needs reconnecting' : 'TikTok isn’t connected') : '';
   const choices = [
-    ['instagram', 'Instagram grid', true, !!state.account && !state.settings.dry_run],
-    ['youtube', 'YouTube Short', clip.duration > 0 && clip.duration <= 180, state.youtube_connected],
-    ['tiktok', 'TikTok', clip.duration >= 3 && clip.duration <= 600, state.tiktok_connected],
+    ['instagram', 'Instagram grid', true, !!state.account && !state.settings.dry_run, igReason],
+    ['youtube', 'YouTube Short', ytOk, state.youtube_connected, ytReason],
+    ['tiktok', 'TikTok', clip.duration >= 3 && clip.duration <= 600, state.tiktok_connected, ttReason],
   ];
   const defaults = choices.filter(([, , eligible, connected]) => eligible && connected).map(([id]) => id);
   const selected = immediate ? (platform ? [platform] : defaults) : clip.destinations || defaults;
   const body = $('#editor-body'), dialog = $('#editor');
   $('#editor-title').textContent = immediate ? 'Post now' : 'Choose destinations';
   body.innerHTML = `<p class="editor-name">${esc(agendaTitle(clip.name))}</p>
- <form id="publishing-form"><fieldset class="field publishing-choices"><legend>Platforms</legend>
- ${choices.map(([id, label, eligible, connected]) => {
+ <form id="publishing-form"><fieldset class="field publishing-choices"><legend>${immediate ? 'Choose one, several, or all platforms' : 'Platforms'}</legend>
+ ${choices.map(([id, label, eligible, connected, reason]) => {
     const enabled = eligible && (!immediate || connected);
-    const note = !eligible ? 'Duration ineligible' : immediate && !connected ? 'Live posting unavailable' : '';
-    return `<label class="toggle field"><span>${label}${note ? ` <small class="help" style="display:inline">· ${note}</small>` : ''}</span><input type="checkbox" name="platform" value="${id}" ${enabled && selected.includes(id) ? 'checked' : ''} ${enabled ? '' : 'disabled'}></label>`;
+    const note = !eligible ? reason : immediate && !connected ? reason : !immediate && !connected ? 'Not connected yet' : '';
+    return `<label class="toggle field"><span>${label}${note ? ` <small class="help" style="display:inline">· ${esc(note)}</small>` : ''}</span><input type="checkbox" name="platform" value="${id}" ${enabled && selected.includes(id) ? 'checked' : ''} ${enabled ? '' : 'disabled'}></label>`;
   }).join('')}</fieldset>
  <div class="drawer-actions"><button class="primary" type="submit">${immediate ? 'Send now' : 'Save destinations'}</button><button type="button" class="button" id="publishing-back">Back</button></div>
  </form>`;
@@ -2960,13 +3117,33 @@ document.addEventListener('click', async e => {
       await busy(target, async () => {
         if (a === 'scan') { const r = await api('/api/scan', 'POST'); toast(r.message); }
         if (a === 'scan-songs') { const r = await api('/api/songs/scan', 'POST'); toast(r.message); }
+        if (a === 'rebuild-schedule') { await api('/api/schedule/rebuild', 'POST'); await refresh(true); toast('Queue rebuilt across connected platforms.'); }
+        if (a === 'sync-youtube-inline') {
+          const r = await api('/api/youtube/sync-grid', 'POST');
+          await refresh(true);
+          toast(r.linked ? `${r.linked} YouTube Short${r.linked === 1 ? '' : 's'} linked to Instagram Grid Reels.` : 'Synced YouTube with Grid Reels.');
+        }
+        if (a === 'sync-tiktok-inline') {
+          const r = await api('/api/tiktok/sync-grid', 'POST');
+          await refresh(true);
+          const n = (r.linked || 0) + (r.waiting || 0);
+          toast(n ? `${n} TikTok post${n === 1 ? '' : 's'} linked to Instagram Grid Reels.` : 'Synced TikTok with Grid Reels.');
+        }
         if (a === 'notify') { const r = await api('/api/notifications/test', 'POST'); toast(r.message); }
         if (a === 'disconnect') { await api('/api/account/disconnect', 'POST'); await refresh(); toast('Account disconnected; posting paused.'); }
         if (a === 'models') {
           const fields = $('#settings-form').elements;
           const custom = fields.caption_provider_mode.value === 'custom';
-          if (custom !== state.ai_provider.custom || (custom && fields.caption_provider_base.value.trim().replace(/\/+$/, '') !== state.ai_provider.base_url) || fields.ai_key.value)
-            throw new Error('Save your provider settings before loading its models.');
+          const base_url = fields.caption_provider_base.value.trim().replace(/\/+$/, '');
+          const ai_key = fields.ai_key.value;
+          const providerChanged = custom !== state.ai_provider.custom || (custom && (base_url !== state.ai_provider.base_url || ai_key));
+          if (providerChanged) {
+            await api('/api/ai/provider', 'PUT', { custom, base_url, key: custom ? ai_key : '' });
+            await loadState();
+          } else if (!custom && ai_key) {
+            await api('/api/keys', 'POST', { ai_key, ntfy_token: '' });
+            await loadState();
+          }
           loadedModels = await api('/api/models');
           if (!loadedModels.length) { toast('The provider returned no models. Enter a model ID manually.'); return; }
           renderModelPicker('');

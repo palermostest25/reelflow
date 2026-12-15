@@ -125,6 +125,23 @@ def inputs(job_id):
             and not path.name.startswith('.') and path.suffix.lower() in VIDEO | AUDIO]
 
 
+def delete_input(job_id, name):
+    """Remove an uploaded input file from a shared draft before the edit starts."""
+    row = get(job_id)
+    if row['status'] != 'draft':
+        raise ValueError('Inputs can only be changed before the edit starts.')
+    clean = safe_name(name)
+    folder = (job_dir(job_id)/'inputs').resolve()
+    target = (folder/clean).resolve()
+    if not target.is_relative_to(folder) or not target.is_file():
+        raise LookupError('Uploaded file not found in this draft.')
+    target.unlink()
+    part = folder/('.'+clean+'.part')
+    part.unlink(missing_ok=True)
+    update(job_id)
+    return inputs(job_id)
+
+
 def update(job_id, **values):
     values['updated_at'] = time.time()
     with connect(True) as db:
@@ -529,8 +546,10 @@ def deliver(job_id, name, options, out, base, guide):
     report_path = out/'Project files'/base/'Report.json'
     report = json.loads(report_path.read_text(encoding='utf-8')) if report_path.exists() else {}
     music = report.get('music') or {}
+    removed_ranges = report.get('removed_ranges') or []
     result = {'clips': [], 'queued': False, 'full': None, 'youtube': False, 'guide': guide.get('summary', ''),
-              'bpm': music.get('bpm'), 'drops': len(music.get('drops') or [])}
+              'bpm': music.get('bpm'), 'drops': len(music.get('drops') or []),
+              'removed_ranges': removed_ranges}
     clips = [clip for clip in report.get('clips', []) if clip.get('rendered') and Path(clip.get('path', '')).is_file()]
     if clips and options['queue']:
         token = secrets.token_hex(8)
@@ -577,8 +596,11 @@ def deliver(job_id, name, options, out, base, guide):
                         result['youtube_job_id'] = existing['id']
                     else:
                         os.replace(full, target)
+                        st = target.stat()
                         result['youtube_job_id'] = yt.add_draft(db,yt.preferences(db),'set',key,full.name,length,
-                            path=str(target),stamp=yt.source_stamp(target.stat()))
+                            path=str(target),stamp=yt.source_stamp(st))
+                        db.execute('INSERT OR REPLACE INTO files VALUES(?,?,?,?,1)',
+                                   ('youtube:'+str(target), st.st_size, st.st_mtime, time.time()))
                 result['youtube'] = True
             else:
                 result['youtube_note'] = 'This render exceeds YouTube’s duration or file size limit. Download it from Multicam.'

@@ -303,3 +303,31 @@ def test_identical_audio_nukes_duplicate_and_shazam_groups_song(monkeypatch):
     assert b_jobs == 0
     assert rows[a]['song'] == 'Fred again.. — Delilah' and rows[d]['song'] == 'Fred again.. — Delilah'
     assert g[a] == g[d]
+
+
+def test_song_normalization_multi_offset_shazam_and_four_set_rotation(monkeypatch):
+    # Mix/remix suffixes normalize to the same song group while distinct tracks stay separate.
+    a, b, d = add_clips('upload:norm', 3)
+    with connect(True) as db:
+        db.execute("UPDATE clips SET song='Fred again.. — Delilah (Extended Mix)' WHERE id=?", (a,))
+        db.execute("UPDATE clips SET song='Fred again.. - Delilah (Radio Edit)' WHERE id=?", (b,))
+        db.execute("UPDATE clips SET song='Bicep — Glue' WHERE id=?", (d,))
+        g = songs.groups(db)
+    assert g[a] == g[b] != g[d]
+
+    # Multi-offset Shazam retries later in the clip if the first offset misses.
+    seen_offsets = []
+    def fake_rec(path, offset):
+        seen_offsets.append(round(offset, 1))
+        return 'Bicep — Glue' if len(seen_offsets) == 2 else ''
+    monkeypatch.setattr(songs, '_recognize_at', fake_rec)
+    assert songs.recognize('/tmp/fake.mp4', duration=40) == 'Bicep — Glue'
+    assert seen_offsets == [10.0, 22.0]
+
+    # Planner spreads across 4 sets instead of only alternating 2.
+    sets = [add_clips(f'upload:set{i}', 3) for i in range(4)]
+    set_settings(conserve=False, min_gap_days=0, trials_enabled=False, main_per_day=1)
+    plan(NOW)
+    order = lane_order('main')
+    first_four_sets = {next(i for i, grp in enumerate(sets) if cid in grp) for cid in order[:4] if any(cid in grp for grp in sets)}
+    assert len(first_four_sets) >= 3

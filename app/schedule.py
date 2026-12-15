@@ -8,7 +8,7 @@ import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from . import media, youtube as yt, tiktok as tt
-from .db import connect, settings, event
+from .db import connect, settings, event, route_allows
 from .planner import plan
 
 LANES = ('main', 'trial', 'youtube', 'tiktok')
@@ -64,10 +64,11 @@ def instagram_job(db, clip, lane, caption=None):
         if job['status'] == 'published':
             raise PlaceError('This clip was already posted as a %s. Use Remove & repost in Published to post it again.'
                              % ('grid Reel' if lane == 'main' else 'Trial'))
+        if job['status'] == 'rejected':
+            db.execute("UPDATE jobs SET status='queued',container_id=NULL,error='',attempts=0 WHERE id=?", (job['id'],))
+            return job['id']
         if job['status'] not in EDITABLE:
             raise PlaceError('This post is being published right now. Wait for it to finish.')
-        if job['status'] == 'rejected':
-            db.execute("UPDATE jobs SET status='queued' WHERE id=?", (job['id'],))
         return job['id']
     if clip['status'] != 'ready' or clip['disabled']:
         raise PlaceError('This clip is not ready to post yet. Wait for it to be prepared and captioned.')
@@ -102,6 +103,30 @@ def tiktok_post(db, clip, at):
     post_id = post['id'] if post else tt.add_job(db, clip, at, forced=True)
     db.execute("UPDATE tiktok_jobs SET scheduled_at=?,status='queued',pinned=1,forced=1,mirror_of=NULL,error='',attempts=0,next_attempt=0 WHERE id=?",
                (at, post_id))
+    return post_id
+
+
+def sync_to_instagram_grid(db, clip, at, *, youtube_id=None, tiktok_id=None):
+    """Keep equivalent posts linked in the reverse direction (YouTube/TikTok -> Instagram Grid + sibling)."""
+    if not route_allows(db, clip['id'], 'instagram'):
+        return None
+    if clip['status'] != 'ready' or clip['disabled']:
+        return None
+    existing = db.execute("SELECT id,status FROM jobs WHERE clip_id=? AND lane='main'", (clip['id'],)).fetchone()
+    if existing and existing['status'] not in (*EDITABLE, 'rejected'):
+        return None
+    try:
+        ig_id = instagram_job(db, clip, 'main')
+    except PlaceError:
+        return None
+    schedule_job(db, ig_id, at)
+    if youtube_id:
+        db.execute("UPDATE youtube_jobs SET mirror_of=?,pinned=1,scheduled_at=? WHERE id=? AND status='queued' AND manual=0",
+                   (ig_id, at, youtube_id))
+    if tiktok_id:
+        db.execute("UPDATE tiktok_jobs SET mirror_of=?,scheduled_at=? WHERE id=? AND status='queued' AND publish_id IS NULL",
+                   (ig_id, at, tiktok_id))
+    return ig_id
 
 
 def move_linked(db, grid_id, at):
@@ -167,10 +192,14 @@ def place(kind, item, lane, day, after=None, before=None, now=None, sync_linked=
         if not clip:
             raise PlaceError('Footage not found.')
         if lane == 'youtube':
-            youtube_short(db, clip, at)
+            short_id = youtube_short(db, clip, at)
+            if sync_linked and kind == 'clip' and prefs.mirror_grid:
+                sync_to_instagram_grid(db, clip, at, youtube_id=short_id)
             yt.plan(db, prefs, now)
         elif lane == 'tiktok':
-            tiktok_post(db, clip, at)
+            post_id = tiktok_post(db, clip, at)
+            if sync_linked and kind == 'clip' and tt.preferences(db).mirror_grid:
+                sync_to_instagram_grid(db, clip, at, tiktok_id=post_id)
         else:
             if source_job is not None and source_job['lane'] == lane:
                 if source_job['status'] not in EDITABLE:
@@ -188,7 +217,7 @@ def place(kind, item, lane, day, after=None, before=None, now=None, sync_linked=
     return at
 
 
-def hold(kind, item):
+def hold(kind, item, sync_linked=False):
     """Take a post out of the schedule until it is placed again."""
     with connect(True) as db:
         if kind == 'job':
@@ -196,13 +225,23 @@ def hold(kind, item):
                 WHERE id=? AND status IN ('queued','retry','failed')""", (int(item),)).rowcount != 1:
                 raise PlaceError('Only upcoming posts can be held.')
         elif kind == 'youtube':
-            if db.execute("""UPDATE youtube_jobs SET status='draft',pinned=0,forced=0,mirror_of=NULL,scheduled_at=NULL
-                WHERE id=? AND status IN ('queued','failed','draft')""", (int(item),)).rowcount != 1:
+            row = db.execute("SELECT mirror_of,status FROM youtube_jobs WHERE id=?", (int(item),)).fetchone()
+            if not row or row['status'] not in ('queued', 'failed', 'draft'):
                 raise PlaceError('Only upcoming YouTube posts can be held.')
+            db.execute("""UPDATE youtube_jobs SET status='draft',pinned=0,forced=0,mirror_of=NULL,scheduled_at=NULL
+                WHERE id=? AND status IN ('queued','failed','draft')""", (int(item),))
+            if sync_linked and row['mirror_of']:
+                db.execute("""UPDATE jobs SET held=1,pinned=0,forced=0,scheduled_at=NULL
+                    WHERE id=? AND status IN ('queued','retry','failed')""", (row['mirror_of'],))
         elif kind == 'tiktok':
-            if db.execute("""UPDATE tiktok_jobs SET status='draft',forced=0,mirror_of=NULL,scheduled_at=NULL
-                WHERE id=? AND status IN ('queued','failed','draft')""", (int(item),)).rowcount != 1:
+            row = db.execute("SELECT mirror_of,status FROM tiktok_jobs WHERE id=?", (int(item),)).fetchone()
+            if not row or row['status'] not in ('queued', 'failed', 'draft'):
                 raise PlaceError('Only upcoming TikTok posts can be held.')
+            db.execute("""UPDATE tiktok_jobs SET status='draft',forced=0,mirror_of=NULL,scheduled_at=NULL
+                WHERE id=? AND status IN ('queued','failed','draft')""", (int(item),))
+            if sync_linked and row['mirror_of']:
+                db.execute("""UPDATE jobs SET held=1,pinned=0,forced=0,scheduled_at=NULL
+                    WHERE id=? AND status IN ('queued','retry','failed')""", (row['mirror_of'],))
         else:
             raise PlaceError('Unknown item.')
         event('Post put on hold.', db=db)
@@ -211,17 +250,25 @@ def hold(kind, item):
 
 def release(kind, item):
     """Give a held post back to the automatic planner."""
+    now = time.time()
     with connect(True) as db:
         if kind == 'job':
             db.execute('UPDATE jobs SET held=0,pinned=0,forced=0 WHERE id=?', (int(item),))
         elif kind == 'youtube':
             db.execute("UPDATE youtube_jobs SET status='queued',pinned=0,forced=0 WHERE id=? AND status='draft'", (int(item),))
-            yt.plan(db, yt.preferences(db), time.time())
+            yt.plan(db, yt.preferences(db), now)
         elif kind == 'tiktok':
-            raise PlaceError('Drag a held TikTok post onto a day to schedule it.')
+            row = db.execute("SELECT clip_id FROM tiktok_jobs WHERE id=? AND status='draft'", (int(item),)).fetchone()
+            if not row:
+                raise PlaceError('Only held TikTok posts can be released.')
+            grid = db.execute("SELECT id,scheduled_at FROM jobs WHERE clip_id=? AND lane='main' AND status IN ('queued','retry') AND held=0 AND scheduled_at IS NOT NULL", (row['clip_id'],)).fetchone()
+            if grid:
+                db.execute("UPDATE tiktok_jobs SET status='queued',mirror_of=?,scheduled_at=?,forced=0 WHERE id=?", (grid['id'], grid['scheduled_at'], int(item)))
+            else:
+                db.execute("UPDATE tiktok_jobs SET status='queued',scheduled_at=?,forced=0 WHERE id=?", (now + 3600, int(item)))
         else:
             raise PlaceError('Unknown item.')
-    plan()
+    plan(now)
 
 
 def tray(query='', offset=0, limit=40):

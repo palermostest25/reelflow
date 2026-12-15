@@ -146,6 +146,9 @@ def disconnect():
         db.execute("INSERT OR REPLACE INTO runtime VALUES('youtube_preferences',?)",(prefs.model_dump_json(),))
         if not db.execute("SELECT 1 FROM youtube_jobs WHERE status='uploaded' LIMIT 1").fetchone():
             db.execute('DELETE FROM youtube_account')
+        else:
+            db.execute("UPDATE youtube_account SET error='Disconnected. Sign in with Google to reconnect.' WHERE id=1")
+        yt.mirror(db, time.time())
         event('YouTube disconnected. Automatic uploads paused.',db=db)
     return {'ok':True}
 
@@ -206,6 +209,7 @@ def approve_all_drafts():
 class ShortDraft(BaseModel):
     model_config = ConfigDict(extra='forbid')
     clip_id: str = Field(pattern=r'^[a-f0-9]{64}$')
+    sync_linked: bool = False
 
 
 @router.post('/api/youtube/shorts')
@@ -222,6 +226,7 @@ def add_short(body: ShortDraft):
         duration = yt.short_info(clip, landscape_mode)
     except yt.YouTubeError as error:
         raise HTTPException(422,str(error)) from None
+    now = time.time()
     with connect(True) as db:
         clip = db.execute('SELECT * FROM clips WHERE id=?',(body.clip_id,)).fetchone()
         if clip['disabled'] or clip['status']!='ready' or clip['media_version']<yt.media.MEDIA_VERSION:
@@ -229,7 +234,13 @@ def add_short(body: ShortDraft):
         prefs = yt.preferences(db)
         job_id = yt.add_draft(db,prefs,'short',clip['id'],clip['name'],duration,caption=clip['caption'],approve=prefs.auto_approve)
         if prefs.auto_approve:
-            yt.plan(db, prefs, time.time())
+            yt.plan(db, prefs, now)
+        if body.sync_linked and prefs.mirror_grid:
+            at = db.execute('SELECT scheduled_at FROM youtube_jobs WHERE id=?', (job_id,)).fetchone()[0]
+            if at:
+                from . import schedule as hand, planner
+                hand.sync_to_instagram_grid(db, clip, at, youtube_id=job_id)
+                planner.plan(now, db=db)
     return {'id':job_id}
 
 

@@ -165,3 +165,43 @@ test('schedule arrange mode focuses on lanes and library select mode keeps check
   assert.match(out.libHtml, /selection-bar/);
 });
 
+test('schedule diagnostics, tiktok workspace, and multicam shared drafts render clear guidance', async () => {
+  const {context} = await loginPage();
+  const out = await vm.runInContext(`
+    state = {
+      settings: {timezone:'Australia/Perth', preview_days:7, trials_per_day:3, main_per_day:1, main_every_days:1, trials_enabled:true, low_watermark:5},
+      channels: {instagram:{name:'@trades',state:'connected'}, youtube:{name:'',state:'disconnected'}, tiktok:{name:'@trades',state:'connected'}},
+      channel_details: {instagram:{error:''}, youtube:{error:'', landscape_mode:'pad'}, tiktok:{error:'', auto_approve:true, mirror_grid:true}},
+      attention: {needs_caption:0, tt_waiting:0, yt_drafts:0, ig_review:0, processing:0},
+      counts: {ready:2}, runway_days:14, interval:1, main_remaining:2, trial_remaining:2, footage_path:'/footage', demo:false,
+      youtube_connected:false, youtube_paused:true, tiktok_connected:true, tiktok_paused:false,
+    };
+    const cal = {
+      days:[{date:'2026-12-08', timestamp:1796688000, number:1, main:[{id:1,clip_id:'a'.repeat(64),lane:'main',name:'Clip.mp4',caption:'Hi',status:'queued',approved:1,scheduled_at:1796720000}], trial:[], youtube:[], tiktok:[]}],
+      timezone:'Australia/Perth', limits:{main:1, trial:3},
+      youtube:{connected:false, mirror:true}, tiktok:{connected:true},
+      channel_diagnostics:{youtube:{state:'disconnected',connected:false,paused:true,mirror:true,error:'',mirrors:{}}, tiktok:{state:'connected',connected:true,paused:false,mirror:true,auto_approve:true,error:'',waiting:0}},
+      unscheduled:0, overdue:0, preparing:0, totals:{main:1, trial:0, youtube:0, tiktok:0},
+    };
+    queueView = 'agenda';
+    const schedHtml = scheduleWorkspace(cal);
+    const ttAutoHtml = tiktokWorkspace({jobs:[], more:false, connected:true, auto_approve:true, mirror_grid:true, mirrors:{linked:1}});
+    const ttManualHtml = tiktokWorkspace({jobs:[], more:false, connected:true, auto_approve:false, mirror_grid:true, mirrors:{waiting:2}});
+    mcDraftId = 'abcdef0123456789';
+    mcData = {jobs:[{id:'abcdef0123456789', name:'Mojo Set', status:'draft', progress:0, result:{removed_ranges:[[10,45],[120,160]]}}], sources:[], source_folder:'/footage/multicam', draftName:'Mojo Set'};
+    mcMix = {upload:'deadbeef-mix.wav', size:10485760};
+    mcCams = [{file:{name:'cam2.mp4'}, size:20971520, label:'Camera A'}];
+    const mcHtml = multicamView(mcData);
+    ({schedHtml, ttAutoHtml, ttManualHtml, mcHtml});
+  `, context);
+  assert.match(out.schedHtml, /YouTube isn’t signed in/);
+  assert.match(out.schedHtml, /Rebuild queue/);
+  assert.match(out.ttAutoHtml, /Hands-free auto-approval is on/);
+  assert.match(out.ttAutoHtml, /Build from footage/);
+  assert.match(out.ttManualHtml, /require your OK/);
+  assert.match(out.mcHtml, /Saved<\/span>/);
+  assert.match(out.mcHtml, /Not uploaded<\/span>/);
+  assert.match(out.mcHtml, /mix\.wav/);
+  assert.match(out.mcHtml, /2 spoken gaps cut \(1m 15s\)/);
+});
+

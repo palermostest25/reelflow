@@ -256,4 +256,17 @@ def test_job_detail_endpoint_thumbnail_caching_and_state_attention(client):
     st = client.get('/api/state').json()
     assert st['attention']['needs_caption'] == 1
     assert 'youtube_paused' in st and 'tiktok_paused' in st
+    assert 'channel_details' in st and st['channel_details']['youtube']['landscape_mode'] == 'pad'
+
+
+def test_unhandled_server_errors_return_readable_json(monkeypatch):
+    from app import main
+    def boom(*args, **kwargs):
+        raise RuntimeError('secret-internal-failure')
+    with TestClient(app, raise_server_exceptions=False) as client:
+        auth(client)
+        monkeypatch.setattr(main, 'conservation', boom)
+        r = client.get('/api/schedule')
+        assert r.status_code == 500
+        assert 'detail' in r.json() and 'secret-internal-failure' not in r.text
 

@@ -199,3 +199,27 @@ def test_public_pages_and_the_verification_file_need_no_sign_in():
         h = {'x-csrf-token': client.get('/api/state').json()['csrf']}
         assert client.patch('/api/settings', headers=h, json={'values': {'legal_email': 'not-an-email'}}).status_code == 422
         assert client.patch('/api/settings', headers=h, json={'values': {'tiktok_verify_file': '../etc/passwd'}}).status_code == 422
+
+
+def test_tiktok_sync_grid_and_build_endpoints():
+    from app import media
+    ids = seed(2)
+    with connect(True) as db:
+        db.execute('UPDATE clips SET duration=25,media_version=?', (media.MEDIA_VERSION,))
+    connect_fake()
+    set_settings(conserve=False, min_gap_days=0)
+    plan()
+    with TestClient(app) as client:
+        assert client.post('/api/login', json={'password': c.PASSWORD}).status_code == 200
+        h = {'x-csrf-token': client.get('/api/state').json()['csrf']}
+        synced = client.post('/api/tiktok/sync-grid', headers=h)
+        assert synced.status_code == 200 and synced.json().get('linked', 0) >= 1
+        listing = client.get('/api/tiktok/jobs').json()
+        assert listing['connected'] is True and listing['auto_approve'] is True
+        assert listing['mirrors'].get('linked', 0) >= 1
+        # Add an unscheduled clip and verify build endpoint picks it up.
+        extra = seed(1, prefix='ttextra')[0]
+        with connect(True) as db:
+            db.execute('UPDATE clips SET duration=20,media_version=? WHERE id=?', (media.MEDIA_VERSION, extra))
+        built = client.post('/api/tiktok/build', headers=h)
+        assert built.status_code == 200 and built.json()['created'] == 1

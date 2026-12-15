@@ -269,12 +269,16 @@ def scan_sets(now):
                     continue
             except OSError:
                 continue
+            created_new = False
             with connect(True) as db:
                 prefs = preferences(db)
-                add_draft(db,prefs,'set',key,path.name,duration,path=str(path),stamp=source_stamp(stat),
-                          error=error,approve=prefs.auto_approve)
+                existed = db.execute("SELECT 1 FROM youtube_jobs WHERE kind='set' AND source_key=?", (key,)).fetchone()
+                if not existed:
+                    add_draft(db,prefs,'set',key,path.name,duration,path=str(path),stamp=source_stamp(stat),
+                              error=error,approve=prefs.auto_approve)
+                    created_new = True
                 db.execute('UPDATE files SET done=1 WHERE path=?',(intake_key,))
-            if error:
+            if error and created_new:
                 notifications.enqueue('youtube-invalid:'+key, f'YouTube set "{path.name}" needs attention: {error}',
                                       title='Reelflow · YouTube set invalid', priority='high', tags='warning,movie_camera')
             prepared += 1

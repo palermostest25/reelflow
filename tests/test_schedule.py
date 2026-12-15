@@ -141,3 +141,70 @@ def test_schedule_api_places_holds_and_lists():
         assert client.get('/api/schedule/tray').json()['held'][0]['id'] == target['id']
         cal = client.get('/api/schedule').json()
         assert 'youtube' in cal['days'][0] and cal['youtube'] == {'connected': False, 'mirror': True}
+        assert cal['channel_diagnostics']['youtube']['state'] == 'disconnected'
+        rebuilt = client.post('/api/schedule/rebuild', headers=h)
+        assert rebuilt.status_code == 200 and rebuilt.json()['ok'] is True
+
+
+def test_bidirectional_sync_from_youtube_and_tiktok_and_rejected_restore(monkeypatch):
+    import json
+    from app import tiktok as tt
+    from app.db import secret
+
+    ids = seed(2)
+    clip_yt, clip_tt = ids
+    with connect(True) as db:
+        db.execute('UPDATE clips SET width=1080,height=1920,duration=30,media_version=?', (media.MEDIA_VERSION,))
+        db.execute("INSERT INTO youtube_account VALUES(1,'UC123','TRADES','')")
+        secret('youtube_oauth', json.dumps({'client_id': 'cid', 'client_secret': 'sec', 'refresh_token': 'rt'}), db=db)
+        db.execute("INSERT INTO tiktok_account VALUES(1,'open1','TRADES',?,?,'')", (time.time()+86400, time.time()+86400*30))
+        # Seed a previously rejected Instagram job for clip_yt to verify re-placement restores it cleanly.
+        db.execute("INSERT INTO jobs(clip_id,lane,status,caption) VALUES(?,'main','rejected','Old caption')", (clip_yt,))
+    for cid in ids:
+        (c.DATA/'media'/(cid+'.mp4')).write_bytes(b'mp4')
+    monkeypatch.setattr(media, 'video_info', lambda path: (30.0, 1080, 1920))
+    set_settings(conserve=False, min_gap_days=0)
+    day_a = (datetime.now(TZ) + timedelta(days=3)).date().isoformat()
+    day_b = (datetime.now(TZ) + timedelta(days=4)).date().isoformat()
+
+    # Start from YouTube -> syncs back to Instagram Grid and TikTok at the same slot.
+    at_a = hand.place('clip', clip_yt, 'youtube', day_a, sync_linked=True)
+    with connect() as db:
+        ig_a = db.execute("SELECT id,status,scheduled_at FROM jobs WHERE clip_id=? AND lane='main'", (clip_yt,)).fetchone()
+        yt_a = db.execute("SELECT id,mirror_of,scheduled_at FROM youtube_jobs WHERE source_key=?", (clip_yt,)).fetchone()
+        tt_a = db.execute("SELECT id,mirror_of,scheduled_at FROM tiktok_jobs WHERE clip_id=?", (clip_yt,)).fetchone()
+    assert ig_a['status'] == 'queued' and ig_a['scheduled_at'] == at_a
+    assert yt_a['mirror_of'] == ig_a['id'] and yt_a['scheduled_at'] == at_a
+    assert tt_a['mirror_of'] == ig_a['id'] and tt_a['scheduled_at'] == at_a
+
+    # Holding from YouTube with sync_linked=True holds the linked Instagram Grid Reel too.
+    hand.hold('youtube', yt_a['id'], sync_linked=True)
+    with connect() as db:
+        assert db.execute('SELECT held FROM jobs WHERE id=?', (ig_a['id'],)).fetchone()[0] == 1
+
+    # Start from TikTok -> syncs back to Instagram Grid and YouTube Short.
+    at_b = hand.place('clip', clip_tt, 'tiktok', day_b, sync_linked=True)
+    with connect() as db:
+        ig_b = db.execute("SELECT id,status,scheduled_at FROM jobs WHERE clip_id=? AND lane='main'", (clip_tt,)).fetchone()
+        tt_b = db.execute("SELECT id,mirror_of,scheduled_at FROM tiktok_jobs WHERE clip_id=?", (clip_tt,)).fetchone()
+        yt_b = db.execute("SELECT id,mirror_of,scheduled_at FROM youtube_jobs WHERE source_key=?", (clip_tt,)).fetchone()
+    assert ig_b['status'] == 'queued' and ig_b['scheduled_at'] == at_b
+    assert tt_b['mirror_of'] == ig_b['id'] and tt_b['scheduled_at'] == at_b
+    assert yt_b['mirror_of'] == ig_b['id'] and yt_b['scheduled_at'] == at_b
+
+    # Holding and releasing a TikTok post works cleanly.
+    hand.hold('tiktok', tt_b['id'])
+    hand.release('tiktok', tt_b['id'])
+    with connect() as db:
+        released = db.execute('SELECT status,mirror_of,scheduled_at FROM tiktok_jobs WHERE id=?', (tt_b['id'],)).fetchone()
+    assert released['status'] == 'queued' and released['mirror_of'] == ig_b['id'] and released['scheduled_at'] == at_b
+
+
+def test_schedule_reports_disconnected_when_youtube_has_error_or_no_token():
+    with connect(True) as db:
+        db.execute("INSERT INTO youtube_account VALUES(1,'UC123','TRADES','Token expired')")
+    with TestClient(app) as client:
+        assert client.post('/api/login', json={'password': c.PASSWORD}).status_code == 200
+        cal = client.get('/api/schedule').json()
+        assert cal['youtube']['connected'] is False
+        assert cal['channel_diagnostics']['youtube']['state'] == 'disconnected'

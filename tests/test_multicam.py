@@ -35,6 +35,10 @@ def test_tab_is_off_until_enabled_and_uploads_arrive_in_resumable_chunks():
         assert (multicam.job_dir(job)/'inputs'/'mix.wav').read_bytes() == b'abcdef'
         assert client.get(f'/api/multicam/jobs/{job}/inputs').json()['inputs'] == [
             {'name':'mix.wav','size':6,'kind':'audio'}]
+        assert up('cam1.mp4', 0, b'1234', True).json()['complete'] is True
+        deleted = client.delete(f'/api/multicam/jobs/{job}/inputs/cam1.mp4', headers=h)
+        assert deleted.status_code == 200 and [x['name'] for x in deleted.json()['inputs']] == ['mix.wav']
+        assert client.delete(f'/api/multicam/jobs/{job}/inputs/missing.mp4', headers=h).status_code == 404
         assert up('evil.exe', 0, b'x').status_code == 422
         assert up('../../escape.wav', 0, b'x', True).json()['name'] == 'escape.wav'
         bad = client.post(f'/api/multicam/jobs/{job}/start', headers=h, json={'audio': {'upload': 'mix.wav'}, 'cameras': []})

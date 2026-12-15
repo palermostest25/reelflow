@@ -15,12 +15,15 @@
 :root {
   --paper: #f4f1e9;
   --surface: #fcfaf5;
+  --surface-alt: #efece2;
   --surface-hover: #ece8dc;
   --ink: #1e251f;
+  --ink-soft: #3b423c;
   --muted: #5d635a;
   --line: #d6d7ca;
   --line-strong: #bcc1b2;
   --accent: #a43421;
+  --rust: #a43421;
   --accent-hover: #872919;
   --accent-soft: #f3e2d8;
   --green: #2c6142;
@@ -240,7 +243,7 @@ code {
 }
 .nav-dot.connected { background: var(--green); }
 .nav-dot.paused { background: var(--amber); }
-.nav-dot.reconnect { background: var(--rust); }
+.nav-dot.reconnect { background: var(--accent); }
 .mobile-nav .nav-dot { margin: 4px 0 5px; width: 10px; height: 10px; }
 
 .sidebar-bottom {
@@ -2463,7 +2466,59 @@ html[data-ui="studio"] .drop-zone {
   border-color: var(--line);
   box-shadow: var(--shadow-sm);
 }
+html[data-ui="studio"] .stock-track { background: var(--surface-well); }
 html[data-ui="studio"] .stock-track b.empty { background: var(--surface-control); }
+html[data-ui="studio"] .channel-post:hover { background: var(--surface-alt); }
+html[data-ui="studio"] .clip-select {
+  background: rgba(21, 23, 27, 0.88);
+  border-color: var(--line-strong);
+}
+html[data-ui="studio"] .schedule-post,
+html[data-ui="studio"] .tray-item,
+html[data-ui="studio"] .setup-stage,
+html[data-ui="studio"] .insights-summary,
+html[data-ui="studio"] .insight-card,
+html[data-ui="studio"] .mc-step,
+html[data-ui="studio"] .mc-shared,
+html[data-ui="studio"] .model-picker,
+html[data-ui="studio"] .schedule-day,
+html[data-ui="studio"] .schedule-tray {
+  background: var(--surface);
+  border-color: var(--line);
+}
+html[data-ui="studio"] .schedule-post:hover,
+html[data-ui="studio"] .tray-item:hover,
+html[data-ui="studio"] .model-option:hover {
+  background: var(--surface-alt);
+  border-color: var(--line-strong);
+}
+html[data-ui="studio"] .selection-bar textarea {
+  background: var(--surface-well);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+.mc-file-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 99px;
+  white-space: nowrap;
+  background: var(--surface-alt);
+  color: var(--muted);
+  border: 1px solid var(--line);
+}
+.mc-file-badge.saved { background: var(--green-soft); color: var(--green); border-color: transparent; }
+.mc-file-badge.pending { background: var(--amber-soft); color: var(--amber); border-color: transparent; }
+html[data-ui="studio"] .mc-file-badge.saved { color: #5bd198; border-color: rgba(62, 168, 117, 0.3); }
+html[data-ui="studio"] .mc-file-badge.pending { color: #f0b95a; border-color: rgba(217, 155, 56, 0.3); }
+.schedule-diag-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 14px;
+}
 html[data-ui="studio"] .agenda-row {
   background: var(--surface);
   border-color: var(--line);

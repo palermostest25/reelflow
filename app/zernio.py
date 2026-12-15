@@ -104,7 +104,9 @@ def creator_info():
     allowed = [p.get('value') for p in data.get('privacyLevels') or [] if isinstance(p, dict)]
     if not allowed:
         raise ZernioError('Zernio did not return the account’s privacy choices.')
-    return {'nickname': creator.get('nickname') or account['display_name'], 'username': account['username'], 'avatar': '',
+    return {'nickname': creator.get('nickname') or account['display_name'], 'username': account['username'],
+            'avatar': creator.get('avatarUrl') or '',
+            'can_post_more': bool(creator.get('canPostMore', True)),
             'privacy_options': allowed,
             'comment_disabled': not (interactions.get('allow_comment') or {}).get('enabled', False),
             'duet_disabled': not (interactions.get('allow_duet') or {}).get('enabled', False),
@@ -147,6 +149,7 @@ def publish(job, prefs):
     from .tiktok import caption
     settings = {'privacy_level': job['privacy'], 'allow_comment': bool(job['allow_comment']),
                 'allow_duet': bool(job['allow_duet']), 'allow_stitch': bool(job['allow_stitch']),
+                'media_type': 'video',
                 'content_preview_confirmed': True, 'express_consent_given': True,
                 'commercialContentType': 'brand_content' if job['brand_paid'] else 'brand_organic' if job['brand_own'] else 'none'}
     if job['brand_paid'] and job['brand_own']:

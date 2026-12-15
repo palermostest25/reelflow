@@ -190,6 +190,94 @@ def add_job(db, clip, at=None, mirror_of=None, forced=False):
         VALUES(?,?,'queued',?,1,?,?,?)""", (clip['id'], clip['caption'], at, int(forced), mirror_of, now)).lastrowid
 
 
+def is_connected(db, now=None):
+    now = now or time.time()
+    prefs = preferences(db)
+    if prefs.backend == 'direct':
+        row = db.execute("SELECT refresh_expires_at,error FROM tiktok_account WHERE id=1").fetchone()
+        return bool(row and not row['error'] and row['refresh_expires_at'] > now)
+    acct = db.execute("SELECT value FROM runtime WHERE key='zernio_tiktok_account'").fetchone()
+    return bool(secret('zernio_api_key', db=db) and acct and acct[0])
+
+
+def mirror_status(db, now):
+    from collections import Counter
+    counts = Counter()
+    routes = {r['clip_id']: set(json.loads(r['destinations'])) for r in db.execute('SELECT clip_id,destinations FROM clip_routes')}
+    posts = {r['clip_id']: r for r in db.execute('SELECT id,clip_id,mirror_of,status,approved FROM tiktok_jobs')}
+    grid = db.execute("""SELECT j.id,j.clip_id,c.duration,c.status AS clip_status
+        FROM jobs j JOIN clips c ON c.id=j.clip_id WHERE j.lane='main' AND c.disabled=0 AND j.held=0 AND j.post_now_at IS NULL
+        AND j.status IN ('queued','retry','processing','publishing','published')
+        AND COALESCE(j.published_at,j.scheduled_at) BETWEEN ? AND ?""", (now, now+30*86400)).fetchall()
+    for job in grid:
+        allowed = routes.get(job['clip_id'])
+        if allowed is not None and 'tiktok' not in allowed:
+            counts['excluded'] += 1
+            continue
+        post = posts.get(job['clip_id'])
+        if post:
+            if post['status'] == 'failed':
+                counts['review'] += 1
+            elif post['mirror_of'] == job['id'] and post['status'] in ('queued', 'processing'):
+                counts['waiting' if not post['approved'] and post['status'] == 'queued' else 'linked'] += 1
+            elif post['status'] == 'draft':
+                counts['review'] += 1
+            else:
+                counts['separate'] += 1
+        elif job['clip_status'] != 'ready':
+            counts['preparing'] += 1
+        elif not 3 <= (job['duration'] or 0) <= 600:
+            counts['format'] += 1
+        else:
+            counts['awaiting_sync'] += 1
+    return dict(counts)
+
+
+def scan_clips(force=False, now=None):
+    """Add ready clips to the TikTok queue (and mirror back to Instagram/YouTube when enabled)."""
+    from . import media
+    from datetime import datetime, time as wall_time, timedelta
+    from zoneinfo import ZoneInfo
+    now = now or time.time()
+    with connect() as db:
+        clips = db.execute("""SELECT c.* FROM clips c WHERE c.status='ready' AND c.disabled=0 AND c.media_version>=?
+            AND c.duration >= 3 AND c.duration <= 600
+            AND NOT EXISTS (SELECT 1 FROM tiktok_jobs WHERE clip_id=c.id)
+            AND NOT EXISTS (SELECT 1 FROM clip_routes r WHERE r.clip_id=c.id
+                AND NOT EXISTS(SELECT 1 FROM json_each(r.destinations) WHERE value='tiktok'))
+            ORDER BY c.created_at DESC,c.id LIMIT ?""", (media.MEDIA_VERSION, 50 if force else 12)).fetchall()
+    if not clips:
+        return 0
+    created = 0
+    with connect(True) as db:
+        ws = settings(db)
+        zone = ZoneInfo(ws['timezone'])
+        today = datetime.fromtimestamp(now, zone).date()
+        existing = [datetime.fromtimestamp(r[0], zone).date() for r in db.execute(
+            "SELECT COALESCE(published_at,scheduled_at) FROM tiktok_jobs WHERE COALESCE(published_at,scheduled_at) IS NOT NULL AND status!='skipped'")]
+        used_days = set(existing)
+        day_cursor = today
+        for clip in clips:
+            if not route_allows(db, clip['id'], 'tiktok'):
+                continue
+            if db.execute('SELECT 1 FROM tiktok_jobs WHERE clip_id=?', (clip['id'],)).fetchone():
+                continue
+            grid = db.execute("SELECT id,scheduled_at FROM jobs WHERE clip_id=? AND lane='main' AND status IN ('queued','retry') AND held=0 AND scheduled_at IS NOT NULL", (clip['id'],)).fetchone()
+            if grid:
+                add_job(db, clip, at=grid['scheduled_at'], mirror_of=grid['id'])
+            else:
+                while day_cursor in used_days:
+                    day_cursor += timedelta(days=1)
+                hour = int(ws['schedule_hours'][day_cursor.weekday()])
+                slot = max(now + 600, datetime.combine(day_cursor, wall_time(hour), zone).timestamp())
+                add_job(db, clip, at=slot)
+                used_days.add(day_cursor)
+            created += 1
+        if created:
+            event(f'Built {created} TikTok post{"s" if created != 1 else ""} from footage.', db=db)
+    return created
+
+
 def mirror(db, now, horizon=30*86400):
     """A TikTok post beside every scheduled Instagram grid Reel, at the same time."""
     stale = "DELETE FROM tiktok_jobs WHERE mirror_of IS NOT NULL AND forced=0 AND status IN ('draft','queued')"

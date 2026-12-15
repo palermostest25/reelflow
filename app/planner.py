@@ -9,7 +9,7 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from . import config as c
 from .db import connect, settings, event, route_allows
-from .songs import groups as song_groups
+from .songs import groups as song_groups, song_artist
 
 ACTIVE = ('queued', 'retry')
 
@@ -106,13 +106,13 @@ def running_order(pending, meta, seed, lane):
             position[j['id']] = (i+offset)/len(members)
     return position
 
-def candidates(pending, position, meta, recent_songs, last, recent_kinds=(), spacing=None):
+def candidates(pending, position, meta, recent_songs, last, recent_kinds=(), spacing=None, recent_batches=(), recent_artists=()):
     """Clips to try for the next slot, best first.
 
     1. Never repeat a song sooner than its share of the stock allows (up to five posts apart),
        and keep talking, behind-the-scenes and promo clips at least their configured gap apart.
     2. A song holding half of what is left goes whenever it may, or it would bunch up at the end.
-    3. Near the front of the mix, prefer a different set, then a different scene.
+    3. Near the front of the mix, prefer a different set (avoiding the last few sets), then a different artist, then a different scene.
     """
     ordered = sorted(pending,key=lambda j:position[j['id']])
     if ordered and position[ordered[0]['id']] < 0:
@@ -124,8 +124,13 @@ def candidates(pending, position, meta, recent_songs, last, recent_kinds=(), spa
     total = len(ordered)
     last_seen = {song:len(recent_songs)-i for i,song in enumerate(recent_songs)}
     kind_seen = {kind:len(recent_kinds)-i for i,kind in enumerate(recent_kinds)}
+    batch_window = list(recent_batches[-3:]) if recent_batches else ([last['batch']] if last.get('batch') else [])
+    batch_recency = {b: len(batch_window) - i for i, b in enumerate(batch_window)}  # smaller = more recent
+    artist_window = [a for a in recent_artists[-2:] if a]
+    artist_recency = {a: len(artist_window) - i for i, a in enumerate(artist_window)}
     spacing = spacing or {}
     sets = {meta[j['clip_id']]['batch'] for j in ordered}
+    artists = {meta[j['clip_id']].get('artist', '') for j in ordered if meta[j['clip_id']].get('artist')}
     front = {j['id'] for j in ordered[:LOOKAHEAD]}
     def key(j):
         m = meta[j['clip_id']]
@@ -134,10 +139,14 @@ def candidates(pending, position, meta, recent_songs, last, recent_kinds=(), spa
         too_soon = last_seen.get(m['song'],10**6) < need or kind_seen.get(m['kind'],10**6) < spacing.get(m['kind'],0)
         dominant = count*2 >= total+1
         if j['id'] in front:
-            local = (0, len(sets)>1 and m['batch']==last.get('batch'),
+            # Prefer batches not seen recently (0 = unseen in window, higher = seen more recently).
+            batch_pen = (len(batch_window) + 1 - batch_recency[m['batch']]) if (len(sets) > 1 and m['batch'] in batch_recency) else 0
+            artist = m.get('artist', '')
+            artist_pen = (len(artist_window) + 1 - artist_recency[artist]) if (len(artists) > 1 and artist and artist in artist_recency) else 0
+            local = (0, batch_pen, artist_pen,
                      bool(last.get('category')) and j['category']==last.get('category'), position[j['id']])
         else:
-            local = (1, False, False, position[j['id']])
+            local = (1, 0, 0, False, position[j['id']])
         return (too_soon, not dominant, local)
     return sorted(ordered,key=key)
 
@@ -159,10 +168,10 @@ def day_or_none(text):
 
 def clip_meta(db):
     songs = song_groups(db)
-    rows = db.execute('SELECT c.id,c.name,c.batch,COALESCE(b.mode,\'mix\') mode,COALESCE(b.created_at,c.created_at) batch_at,'
+    rows = db.execute('SELECT c.id,c.name,c.song,c.batch,COALESCE(b.mode,\'mix\') mode,COALESCE(b.created_at,c.created_at) batch_at,'
                       +KIND_SQL+' kind,c.post_on,c.post_at,c.not_before,c.not_after FROM clips c LEFT JOIN intake_batches b ON b.id=c.batch').fetchall()
     return {r['id']:{'name':r['name'],'batch':r['batch'] or 'set:'+r['id'],'mode':r['mode'],'batch_at':r['batch_at'],
-                     'song':songs.get(r['id'],r['id']),'kind':r['kind'],'post_on':day_or_none(r['post_on']),'post_at':r['post_at'],
+                     'song':songs.get(r['id'],r['id']),'artist':song_artist(r['song']),'kind':r['kind'],'post_on':day_or_none(r['post_on']),'post_at':r['post_at'],
                      'not_before':day_or_none(r['not_before']),'not_after':day_or_none(r['not_after'])} for r in rows}
 
 def in_window(m, day):
@@ -265,6 +274,8 @@ def plan(now=None, *, db=None):
                 (lane,now+1800,*protected,SONG_MEMORY)).fetchall()
             recent_songs = [meta[r['clip_id']]['song'] for r in reversed(history) if r['clip_id'] in meta]
             recent_kinds = [meta[r['clip_id']]['kind'] for r in reversed(history) if r['clip_id'] in meta]
+            recent_batches = [meta[r['clip_id']]['batch'] for r in reversed(history) if r['clip_id'] in meta]
+            recent_artists = [meta[r['clip_id']]['artist'] for r in reversed(history) if r['clip_id'] in meta and meta[r['clip_id']]['artist']]
             last = {'batch':meta[history[0]['clip_id']]['batch'] if history and history[0]['clip_id'] in meta else None,'category':None}
             lane_interval = max(interval, int(s.get('main_every_days', 1))) if lane == 'main' else interval
             for offset in range(366):
@@ -291,7 +302,7 @@ def plan(now=None, *, db=None):
                         continue
                     eligible = [j for j in pending if in_window(meta[j['clip_id']], cur_date) and
                                 all(abs((cur_date-seen).days)>=song_gap for seen in song_days.get(meta[j['clip_id']]['song'], ()))]
-                    for j in candidates(eligible, position, meta, recent_songs, last, recent_kinds, spacing):
+                    for j in candidates(eligible, position, meta, recent_songs, last, recent_kinds, spacing, recent_batches, recent_artists):
                         if other_enabled:
                             other_at = lane_times.get((j['clip_id'], other_lane))
                             if other_at is not None and abs(ts - other_at) < min_gap_sec:
@@ -308,6 +319,9 @@ def plan(now=None, *, db=None):
                     remember_song(j['clip_id'], ts)
                     recent_songs.append(meta[j['clip_id']]['song'])
                     recent_kinds.append(meta[j['clip_id']]['kind'])
+                    recent_batches.append(meta[j['clip_id']]['batch'])
+                    if meta[j['clip_id']]['artist']:
+                        recent_artists.append(meta[j['clip_id']]['artist'])
                     last = {'batch':meta[j['clip_id']]['batch'],'category':j['category']}
                     pending.remove(j)
             for j in pending:

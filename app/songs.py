@@ -10,6 +10,7 @@ different parts or mixes of the same song are grouped and spaced out automatical
 An operator's song name always wins over audio matching.
 """
 import asyncio
+import re
 import subprocess
 import time
 import numpy as np
@@ -51,17 +52,42 @@ def fingerprint(path):
     # Silence fingerprints as a constant; it is not a song.
     return values if len(np.unique(values)) > 8 else None
 
-def recognize(path, duration=0):
-    """Identify the song via Shazam ('Artist — Title'), or '' if unknown/offline."""
-    if c.DEMO:
+_MIX_SUFFIX = re.compile(
+    r'\s*[\(\[]\s*[^)\]]*\b(?:extended|radio|club|original|vip|remix|edit|mix|dub|live|instrumental|rework|bootleg|acoustic|version|remaster(?:ed)?)\b[^)\]]*[\)\]]\s*$',
+    re.I,
+)
+
+
+def canonical_song(text):
+    """Normalise a track name for grouping so different mixes/edits of the same song stay spaced."""
+    name = ' '.join((text or '').split()).casefold()
+    if not name:
         return ''
+    name = re.sub(r'\s*[—–-]\s*', ' - ', name)
+    while True:
+        stripped = _MIX_SUFFIX.sub('', name).strip()
+        if not stripped or stripped == name:
+            break
+        name = stripped
+    return ' '.join(name.split())
+
+
+def song_artist(text):
+    """Extract the artist prefix from 'Artist — Title' or 'Artist - Title', or ''."""
+    cleaned = ' '.join((text or '').split())
+    for sep in (' — ', ' – ', ' - '):
+        if sep in cleaned:
+            artist = cleaned.split(sep, 1)[0].strip().casefold()
+            if artist:
+                return artist
+    return ''
+
+
+def _recognize_at(path, offset):
     try:
         from shazamio import Shazam
     except ImportError:
         return ''
-    offset = max(0.0, float(duration or 0) * 0.25)
-    if duration and duration - offset < 8:
-        offset = 0.0
     try:
         snippet = subprocess.run(
             ['ffmpeg','-hide_banner','-loglevel','error','-ss',f'{offset:.2f}','-i',str(path),
@@ -86,6 +112,29 @@ def recognize(path, duration=0):
     if title and artist:
         return f'{artist} — {title}'[:160]
     return (title or artist)[:160]
+
+
+def recognize(path, duration=0):
+    """Identify the song via Shazam ('Artist — Title'), trying multiple offsets if needed."""
+    if c.DEMO:
+        return ''
+    dur = float(duration or 0)
+    if dur >= 22:
+        offsets = [max(0.0, dur * 0.25), max(0.0, dur * 0.55), max(0.0, dur * 0.10)]
+    elif dur >= 14:
+        offsets = [max(0.0, dur * 0.25), 0.0]
+    else:
+        offsets = [0.0]
+    seen = set()
+    for offset in offsets:
+        rounded = round(offset, 1)
+        if rounded in seen or (dur and dur - offset < 4):
+            continue
+        seen.add(rounded)
+        found = _recognize_at(path, offset)
+        if found:
+            return found
+    return ''
 
 def similarity(a, b):
     """Longest aligned agreement between two fingerprints, as (frames, share of overlap)."""
@@ -144,7 +193,7 @@ def _nuke_duplicate(db, dup_id, dup_name, keeper_name):
     db.execute("DELETE FROM tiktok_jobs WHERE clip_id=? AND status IN ('draft','queued','failed')", (dup_id,))
     event(f'Removed duplicate clip {dup_name} (identical audio to {keeper_name}).', 'warning', db=db)
 
-def analyse_pending(limit=24, recognize_limit=6):
+def analyse_pending(limit=24, recognize_limit=6, retry_unrecognized=False):
     """Fingerprint prepared clips, remove identical-audio duplicates, and recognize songs via Shazam."""
     if not available():
         return
@@ -194,10 +243,12 @@ def analyse_pending(limit=24, recognize_limit=6):
                     _nuke_duplicate(db, clip['id'], clip['name'], other_name)
     # Recognize song names ("Artist — Title") via Shazam for active clips that don't have a song name yet.
     if not c.DEMO and recognize_limit > 0:
+        states = (DONE, RECOGNIZED) if retry_unrecognized else (DONE,)
+        marks = ','.join('?' * len(states))
         with connect() as db:
-            to_id = db.execute("""SELECT id,name,duration FROM clips
-                WHERE audio_state=? AND disabled=0 AND TRIM(song)='' AND status IN ('ready','captioning','needs_caption')
-                ORDER BY created_at DESC LIMIT ?""", (DONE, recognize_limit)).fetchall()
+            to_id = db.execute(f"""SELECT id,name,duration FROM clips
+                WHERE audio_state IN ({marks}) AND disabled=0 AND TRIM(song)='' AND status IN ('ready','captioning','needs_caption')
+                ORDER BY audio_state ASC, created_at DESC LIMIT ?""", (*states, recognize_limit)).fetchall()
         for clip in to_id:
             path = c.DATA/'media'/(clip['id']+'.mp4')
             if not path.is_file():
@@ -233,7 +284,7 @@ def groups(db):
             label[ra] = lb
     by_name = {}
     for r in rows:
-        name = ' '.join((r['song'] or '').split()).casefold()
+        name = canonical_song(r['song'])
         if name:
             label[r['id']] = name
             if name in by_name:

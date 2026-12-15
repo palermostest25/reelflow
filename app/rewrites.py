@@ -23,6 +23,7 @@ def pause(seconds):
     time.sleep(seconds)
 
 _running = set()
+_relaunch = set()
 
 
 def eligible(db, clip_id):
@@ -67,7 +68,9 @@ def start(clip_ids, instructions=''):
 def launch(batch):
     with _lock:
         if batch in _running:
+            _relaunch.add(batch)
             return
+        _relaunch.discard(batch)
         _running.add(batch)
     threading.Thread(target=run, args=(batch,), daemon=True, name='rewrite-'+batch).start()
 
@@ -191,8 +194,14 @@ def run(batch):
     except Exception:
         set_batch(batch, status='paused', message='Paused after an unexpected error. Press Resume to carry on.')
     finally:
+        relaunch = False
         with _lock:
             _running.discard(batch)
+            if batch in _relaunch:
+                _relaunch.discard(batch)
+                relaunch = True
+        if relaunch:
+            launch(batch)
 
 
 def summary(batch=None):

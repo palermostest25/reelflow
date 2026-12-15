@@ -87,3 +87,44 @@ def test_post_now_on_youtube_leaves_other_destinations_and_approvals_alone(monke
             assert json.loads(db.execute('SELECT destinations FROM clip_routes WHERE clip_id=?',(clip_id,)).fetchone()[0]) == ['instagram','youtube']
             assert db.execute('SELECT post_now_at FROM jobs WHERE clip_id=?',(clip_id,)).fetchone()[0] is None
             assert db.execute("SELECT manual FROM youtube_jobs WHERE source_key=?",(clip_id,)).fetchone()[0]==1
+
+
+def test_post_now_tiktok_respects_connection_and_auto_approve(monkeypatch):
+    from app import tiktok as tt
+
+    clip_id = seed(1)[0]
+    with connect(True) as db:
+        db.execute('UPDATE clips SET media_version=?,duration=30,width=1080,height=1920 WHERE id=?',
+                   (media.MEDIA_VERSION, clip_id))
+    (c.DATA/'media'/(clip_id+'.mp4')).write_bytes(b'prepared export')
+    sent = []
+    monkeypatch.setattr(tt, 'publish_due', lambda: sent.append(True) or True)
+
+    with TestClient(app) as client:
+        headers = login(client)
+        # Unconnected TikTok is rejected with 409 before creating a job.
+        assert client.post(f'/api/clips/{clip_id}/destinations', headers=headers,
+                           json={'destinations': ['tiktok'], 'action': 'now'}).status_code == 409
+        with connect(True) as db:
+            db.execute("INSERT INTO tiktok_account VALUES(1,'open1','TRADES',?,?,'')",
+                       (time.time()+86400, time.time()+86400*30))
+        # Default auto_approve=True sends immediately without requiring a second review step.
+        res = client.post(f'/api/clips/{clip_id}/destinations', headers=headers,
+                          json={'destinations': ['tiktok'], 'action': 'now'})
+        assert res.status_code == 200 and res.json()['tiktok_review_required'] is False
+        assert len(sent) == 1
+        with connect() as db:
+            row = db.execute('SELECT approved,forced FROM tiktok_jobs WHERE clip_id=?', (clip_id,)).fetchone()
+            assert tuple(row) == (1, 1)
+
+        # With auto_approve=False, Post now opens the review drawer and waits for approval.
+        clip_manual = seed(1, prefix='man')[0]
+        with connect(True) as db:
+            db.execute('UPDATE clips SET media_version=?,duration=30,width=1080,height=1920 WHERE id=?',
+                       (media.MEDIA_VERSION, clip_manual))
+            tt.save_preferences(db, tt.Preferences(auto_approve=False))
+        (c.DATA/'media'/(clip_manual+'.mp4')).write_bytes(b'prepared export')
+        res2 = client.post(f'/api/clips/{clip_manual}/destinations', headers=headers,
+                           json={'destinations': ['tiktok'], 'action': 'now'})
+        assert res2.status_code == 200 and res2.json()['tiktok_review_required'] is True
+        assert len(sent) == 1

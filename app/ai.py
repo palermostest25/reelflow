@@ -118,7 +118,11 @@ def available_models(active):
                 response = client.get(active.base_url+'/models', headers={'Authorization':'Bearer '+active.key})
             if not response.is_success:
                 raise provider_error(response.status_code)
-            models = response.json()['data']
+            payload = response.json()
+            if isinstance(payload, dict):
+                models = payload.get('data') if isinstance(payload.get('data'), list) else payload.get('models')
+            else:
+                models = payload
         except (httpx.HTTPError, KeyError, TypeError, ValueError):
             raise CaptionError('Could not load models from this endpoint. Check the URL or enter the model ID manually.') from None
     if not isinstance(models, list):
@@ -203,11 +207,21 @@ def completion_json(data):
         raw = ''.join(part['text'] for part in raw if isinstance(part, dict) and part.get('type') == 'text' and isinstance(part.get('text'), str))
     if not isinstance(raw, str) or not raw.strip():
         raise CaptionError('The model returned no caption text. Its reasoning may have consumed the output budget. Try another model or retry after updating Reelflow.', 300)
-    raw = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw.strip())
+    original = raw.strip()
+    raw = re.sub(r'^```(?:json)?\s*|\s*```$', '', original)
     try:
         parsed = json.loads(raw)
     except (ValueError, TypeError):
-        raise CaptionError('The model returned text instead of the required caption JSON. Choose a model with structured output support.', 300) from None
+        fenced = re.search(r'```(?:json)?\s*(\{[\s\S]*?\})\s*```', original)
+        if fenced:
+            try:
+                parsed = json.loads(fenced.group(1))
+            except (ValueError, TypeError):
+                parsed = None
+        else:
+            parsed = None
+        if parsed is None:
+            raise CaptionError('The model returned text instead of the required caption JSON. Choose a model with structured output support.', 300) from None
     if not isinstance(parsed, dict):
         raise CaptionError('The model returned invalid caption fields. The clip is held; no placeholder will post.', 300)
     return parsed
