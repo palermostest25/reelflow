@@ -2763,3 +2763,40 @@ html[data-ui="studio"] .mc-state.warn, html[data-ui="studio"] .mc-check.busy { c
 html[data-ui="studio"] .mc-warning { color: #f0b95a; }
 html[data-ui="studio"] .mc-camera.main { border-color: rgba(255, 255, 255, .45); }
 html[data-ui="studio"] .mc-camera { background: var(--surface-well, var(--surface)); }
+
+/* Multicam: redo, favourites and the camera report */
+.mc-reopen { display: flex; gap: 10px; align-items: flex-start; font-size: 13.5px; line-height: 1.45; color: var(--ink-soft);
+  background: var(--accent-soft); border-radius: var(--radius); padding: 10px 12px; margin: 10px 0; }
+.mc-reopen svg { flex: none; width: 18px; height: 18px; margin-top: 1px; color: var(--accent); }
+.mc-sync summary, .mc-cliplist summary { cursor: pointer; font-size: 12.5px; font-weight: 600; margin-top: 8px; min-height: 28px; display: flex; align-items: center; gap: 4px; }
+.mc-sync ul { list-style: none; padding: 0; margin: 4px 0; display: grid; gap: 6px; font-size: 12.5px; }
+.mc-sync small, .mc-redo-clip small { color: var(--muted); display: block; }
+.mc-bad, .mc-sync li.mc-bad small { color: var(--rust); }
+.mc-star { color: var(--amber); }
+.mc-redo-bar { display: grid; gap: 4px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.mc-redo-bar .button { justify-self: start; }
+.mc-redo-bar .help { font-size: 12px; }
+.mc-redo section { border-top: 1px solid var(--line); padding: 14px 0 6px; }
+.mc-redo h3 { display: flex; align-items: center; gap: 8px; font-size: 16px; margin-bottom: 8px; }
+.mc-redo h3 svg { width: 18px; height: 18px; }
+#mc-preview { width: 100%; max-height: 52vh; border-radius: var(--radius); background: #000; display: block; }
+audio#mc-preview { background: none; }
+.mc-mark { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 10px 0; }
+.mc-mark .primary { min-height: 46px; padding: 0 20px; font-size: 15px; }
+.mc-favs { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.mc-fav { display: inline-flex; align-items: center; border: 1px solid var(--line); border-radius: 99px; background: var(--surface-alt, var(--paper)); padding: 0 4px 0 10px; }
+.mc-fav .text-button { min-height: 34px; font-weight: 600; color: var(--ink); }
+.mc-fav-x { border: 0; background: none; font-size: 18px; line-height: 1; min-width: 34px; min-height: 34px; color: var(--muted); cursor: pointer; }
+.mc-redo-cam { border: 1px solid var(--line); border-radius: var(--radius); padding: 8px 12px 10px; margin: 0 0 10px; }
+.mc-redo-cam legend input { font-weight: 600; min-height: 34px; padding: 4px 8px; max-width: 220px; }
+.mc-redo-clip { border-top: 1px solid var(--line); padding: 8px 0; font-size: 13px; }
+.mc-redo-clip:first-of-type { border-top: 0; }
+.mc-redo-clip > div strong { word-break: break-all; }
+.mc-redo-clip details summary { cursor: pointer; font-size: 12.5px; color: var(--accent); min-height: 32px; display: flex; align-items: center; }
+.mc-redo-missed { background: var(--accent-soft); margin: 0 -12px; padding: 8px 12px; }
+.ai-chain ol { padding-left: 20px; margin: 6px 0 12px; display: grid; gap: 6px; font-size: 13px; }
+.ai-chain small { color: var(--muted); }
+@media (max-width: 560px) {
+  .mc-mark .primary { width: 100%; }
+  .mc-redo .form-row { grid-template-columns: 1fr 1fr; }
+}

@@ -255,7 +255,8 @@ def state(request: Request):
             'csrf':request.session.get('csrf',''),'demo':c.DEMO,'meta_configured':bool(c.META_ID and c.META_SECRET),
             'ai_configured':bool(provider.key),'ai_base':provider.base_url,
             'ai_provider':{'configured':bool(provider.key),'base_url':provider.base_url,
-                           'custom':provider.custom,'openrouter_login':not provider.custom and provider.base_url==ai.OPENROUTER_BASE},
+                           'custom':provider.custom,'openrouter_login':not provider.custom and provider.base_url==ai.OPENROUTER_BASE,
+                           'backup_base':(backup.base_url if (backup := ai.backup_provider()) else '')},
             'ntfy_token_set':ntfy_set,'paused_until':paused_until,
             'metric_samples':metric_count,'public_url':c.PUBLIC_URL,'footage_path':str(c.FOOTAGE),'gpu':media.gpu(),'song_matching':songs.available(),
             'youtube_connected':yt_connected,'youtube_paused':yt_paused,'tiktok_connected':tt_connected,'tiktok_paused':tt_prefs.paused,'channels':channels,'channel_details':channel_details}
@@ -658,7 +659,8 @@ class SettingsPatch(BaseModel):
 def update_settings(body: SettingsPatch):
     s = settings()
     caption_fields = ('ai_model','ai_vision','caption_instructions','voice_notes','business_context','brand_name',
-                      'caption_blocklist','caption_signoff','hashtag_groups','hashtag_new_max','hashtags_per_post','caption_avoid_camera','caption_unique')
+                      'caption_blocklist','caption_signoff','hashtag_groups','hashtag_new_max','hashtags_per_post','caption_avoid_camera','caption_unique',
+                      'ai_fallback_models','ai_backup_models','ai_retry_hours')
     previous_caption_config = tuple(s[k] for k in caption_fields)
     for key,value in body.values.items():
         if key not in c.DEFAULTS:
@@ -724,6 +726,7 @@ def update_settings(body: SettingsPatch):
         assert 0<=s['trials_per_day']<=10 and 0<=s['main_per_day']<=10 and type(s['main_every_days']) is int and 1<=s['main_every_days']<=14
         assert 1<=s['preview_days']<=90 and 0<=s['low_watermark']<=365 and 0<=s['min_gap_days']<=90
         assert type(s['song_gap_days']) is int and 0<=s['song_gap_days']<=30
+        assert type(s['ai_retry_hours']) is int and 1<=s['ai_retry_hours']<=24
         assert 2<=s['conserve_every_days']<=14 and 1<=s['conserve_main_per_day']<=10 and 1<=s['conserve_trials_per_day']<=10
         assert 0<=s['posting_start_hour']<s['posting_end_hour']<=23
         assert s['posting_end_hour']-s['posting_start_hour'] >= (max(s['trials_per_day'],s['main_per_day'])-1)*1.5
@@ -745,6 +748,8 @@ def update_settings(body: SettingsPatch):
         event('Posting settings updated.','info',db=db)
     if previous_caption_config != tuple(s[k] for k in caption_fields):
         runtime('caption_retry_at',0)
+        with connect(True) as db:
+            db.execute("DELETE FROM runtime WHERE key LIKE 'ai_cooldown:%'")
     plan()
     return {'ok':True}
 
@@ -785,6 +790,32 @@ def save_caption_provider(body: dict):
     except ai.CaptionError as error:
         raise HTTPException(422,str(error)) from None
     return {'ok':True}
+
+
+class BackupProviderSettings(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    base_url: str = ''
+    key: SecretStr = SecretStr('')
+
+
+@app.put('/api/ai/backup-provider')
+def save_backup_provider(body: dict):
+    if c.DEMO:
+        raise HTTPException(409,'Connect providers in the Docker deployment. Preview does not store credentials.')
+    try:
+        config = BackupProviderSettings.model_validate(body)
+    except ValidationError:
+        raise HTTPException(422,'Enter the backup API base URL and key.') from None
+    try:
+        ai.save_backup_provider(config.base_url, config.key.get_secret_value())
+    except ai.CaptionError as error:
+        raise HTTPException(422,str(error)) from None
+    return {'ok':True}
+
+
+@app.get('/api/ai/chain')
+def ai_chain():
+    return {'models': ai.route_status(settings())}
 
 
 @app.get('/api/models')
@@ -1211,8 +1242,26 @@ def multicam_start(job_id: str, body: dict):
         raise HTTPException(422,str(exc))
     return multicam.public(multicam.get(job_id))
 
+@app.post('/api/multicam/jobs/{job_id}/redo')
+def multicam_redo(job_id: str, body: dict):
+    from . import multicam
+    multicam_call(multicam.redo, job_id, body)
+    return multicam.public(multicam.get(job_id))
+
+@app.get('/api/multicam/jobs/{job_id}/preview')
+def multicam_preview(job_id: str):
+    from . import multicam
+    try:
+        path = multicam.preview_path(job_id)
+    except (LookupError, ValueError):
+        path = None
+    if not path:
+        raise HTTPException(404,'There is no preview for this edit yet.')
+    return FileResponse(path,media_type='audio/mp4' if path.suffix == '.m4a' else 'video/mp4',
+                        headers={'Cache-Control':'private, no-cache'})
+
 @app.post('/api/multicam/jobs/{job_id}/{action}')
-def multicam_control(job_id: str, action: Literal['cancel','retry','delete']):
+def multicam_control(job_id: str, action: Literal['cancel','retry','delete','reopen','free']):
     from . import multicam
     try:
         multicam.control(job_id,action)

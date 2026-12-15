@@ -280,3 +280,45 @@ def test_runtime_custom_endpoint_is_encrypted_and_credentials_stay_with_their_en
         assert save(custom=False).status_code == 200
         assert ai.provider() == default
     assert sent == [(url+'/models','Bearer '+key),(url+'/chat/completions','Bearer '+key)]
+
+
+def test_exhausted_main_model_falls_back_and_rests_for_hours(monkeypatch):
+    clip,s=clip_and_settings(monkeypatch)
+    monkeypatch.setattr(c,'AI_BASE','https://proxy.test/v1')
+    set_settings(ai_model='claude-main',ai_fallback_models='google/gemini-lite\nspare-model',ai_retry_hours=3)
+    s=settings()
+    asked=[]
+    def provider(request):
+        model=json.loads(request.content)['model'];asked.append(model)
+        if model=='claude-main':
+            return httpx.Response(429,json={'error':{'message':'You have hit your 5-hour usage limit'}})
+        if model=='google/gemini-lite':
+            return httpx.Response(400,json={'error':{'code':'model_not_found'}})
+        return httpx.Response(200,json=completion())
+    install_transport(monkeypatch,provider)
+    ai.caption_pending()
+    # The proxy does not know OpenRouter-style IDs, so the bare ID is tried before the next model.
+    assert asked==['claude-main','google/gemini-lite','gemini-lite']
+    with connect() as db:
+        saved=db.execute('SELECT * FROM clips WHERE id=?',(clip['id'],)).fetchone()
+    assert saved['status']=='ready' and saved['caption_source']=='gemini-lite'
+    chain={m['model']:m for m in ai.route_status(s)}
+    assert chain['claude-main']['resting_until']>=time.time()+3*3600-60
+    assert chain['gemini-lite']['resting_until']==0
+    # While the main model rests, the next caption goes straight to the working backup.
+    asked.clear()
+    ai.complete(s,ai.provider(),'system','content')
+    assert asked==['gemini-lite']
+
+
+def test_every_model_resting_waits_for_the_first_one_back(monkeypatch):
+    clip,s=clip_and_settings(monkeypatch)
+    monkeypatch.setattr(c,'AI_BASE','https://proxy.test/v1')
+    set_settings(ai_model='a',ai_fallback_models='b',ai_retry_hours=2)
+    install_transport(monkeypatch,lambda request:httpx.Response(429,json={}))
+    before=time.time();ai.caption_pending()
+    retry=float(runtime('caption_retry_at'))
+    assert before+2*3600-5 <= retry <= time.time()+2*3600+5
+    with connect() as db:
+        saved=db.execute('SELECT * FROM clips WHERE id=?',(clip['id'],)).fetchone()
+    assert saved['status']=='needs_caption' and 'All 2 AI models' in saved['error']

@@ -140,7 +140,9 @@ def init():
         for column,kind in (('audio_fp','BLOB'),('audio_state','INTEGER NOT NULL DEFAULT 0'),("song","TEXT NOT NULL DEFAULT ''"),
                             ("batch","TEXT NOT NULL DEFAULT ''"),('edit_of','TEXT'),("kind","TEXT NOT NULL DEFAULT ''"),
                             ("post_on","TEXT NOT NULL DEFAULT ''"),("post_at","TEXT NOT NULL DEFAULT ''"),
-                            ("not_before","TEXT NOT NULL DEFAULT ''"),("not_after","TEXT NOT NULL DEFAULT ''")):
+                            ("not_before","TEXT NOT NULL DEFAULT ''"),("not_after","TEXT NOT NULL DEFAULT ''"),
+                            # A multicam redo swaps a clip's file but keeps the clip: the new file's digest.
+                            ("source_key","TEXT NOT NULL DEFAULT ''")):
             if column not in clip_columns:
                 db.execute(f'ALTER TABLE clips ADD COLUMN {column} {kind}')
         if 'batch' not in clip_columns:

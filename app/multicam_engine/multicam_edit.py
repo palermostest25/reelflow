@@ -206,36 +206,54 @@ def match_anchor(reference, template):
 
 
 def fit_sync(matches, allow_drift):
-    """Robust consensus prevents one repeated phrase overriding other anchors."""
+    """Robust consensus prevents one repeated phrase overriding other anchors.
+
+    A camera often records more than the mix: before the recorder starts, through a break, after
+    the set, or while it is carried somewhere loud. Those anchors match nothing, so they are not
+    evidence against the anchors that do agree. What matters is that several anchors agree on one
+    offset (three spurious matches landing within 80 ms of each other over a whole set essentially
+    never happens) and that no other offset is about as well supported (repeated music)."""
     good = [(x, y, c) for x, y, c in matches if c >= MIN_CORRELATION]
     if len(good) < 2:
         raise RuntimeError("Too few reliable audio matches. Use --offset NAME=SECONDS "
                            "after manually checking sync; camera audio may be silent or unrelated.")
     x, y, confidence = np.array(good).T
-    models = [(float(np.median(y-x)), 1.0)]
-    if allow_drift and len(good) >= 3:
-        for i, j in itertools.combinations(range(len(good)), 2):
-            if abs(x[j] - x[i]) < 2:
-                continue
-            rate = (y[j] - y[i]) / (x[j] - x[i])
-            if abs(rate - 1) <= MAX_DRIFT_PPM / 1e6:
-                models.append((y[i] - rate*x[i], rate))
-    ranked = []
-    for offset, rate in models:
-        residual = np.abs(y - (offset + rate*x))
-        mask = residual <= SYNC_TOLERANCE
-        ranked.append((int(mask.sum()), float(confidence[mask].sum()), mask))
-    _, _, mask = max(ranked, key=lambda item: item[:2])
-    if mask.sum() < max(2, math.ceil(len(good)*0.6)):
+
+    def candidates(index):
+        models = [(float(y[i]-x[i]), 1.0) for i in index]
+        if allow_drift and len(index) >= 3:
+            for i, j in itertools.combinations(index, 2):
+                if abs(x[j] - x[i]) < 2:
+                    continue
+                rate = (y[j] - y[i]) / (x[j] - x[i])
+                if abs(rate - 1) <= MAX_DRIFT_PPM / 1e6:
+                    models.append((y[i] - rate*x[i], rate))
+        return models
+
+    def best(index):
+        ranked = []
+        for offset, rate in candidates(index):
+            residual = np.abs(y - (offset + rate*x))
+            mask = residual <= SYNC_TOLERANCE
+            mask[[i for i in range(len(x)) if i not in index]] = False
+            ranked.append((int(mask.sum()), float(confidence[mask].sum()), mask))
+        return max(ranked, key=lambda item: item[:2]) if ranked else (0, 0.0, np.zeros(len(x), bool))
+
+    count, weight, mask = best(list(range(len(x))))
+    strong = count >= 3 or (count == 2 and float(confidence[mask].min()) >= 0.25 and len(good) <= 3)
+    if not strong:
         raise RuntimeError("Audio matches disagree (repeated music, drift, or an edited "
                            "recording). Check sync and provide --offset / --drift-ppm.")
+    rival, rival_weight, _ = best([i for i in range(len(x)) if not mask[i]])
+    if rival >= 3 and rival_weight >= 0.8*weight:
+        raise RuntimeError("Audio matches disagree: two different positions in the mix fit this recording "
+                           "equally well (repeated music). Line it up by hand.")
     if allow_drift and mask.sum() >= 3 and np.ptp(x[mask]) >= 5:
         rate, offset = np.polyfit(x[mask], y[mask], 1)
     else:
         rate, offset = 1.0, float(np.median((y-x)[mask]))
     if abs(rate-1)*1e6 > MAX_DRIFT_PPM or np.max(np.abs(y[mask]-offset-rate*x[mask])) > SYNC_TOLERANCE:
         raise RuntimeError("Sync has inconsistent clock drift; supply checked manual offsets.")
-    # Do not silently extrapolate one small overlapping cluster across a long file.
     matched_span = float(np.ptp(x[mask]))
     if matched_span < 0.4 * float(np.ptp(np.array(matches)[:, 0])):
         print("  WARNING: matches cover a limited portion; verify sync at the far end.")
@@ -450,7 +468,11 @@ def synchronise(camera, reference, work, offsets, drifts, allow_drift, sample_ca
         length = min(12 * SR, len(samples)//3, len(reference)//3)
         if length < 2 * SR:
             raise RuntimeError(f"{name}: recording too short for reliable automatic sync; use --offset")
-        def find_matches(window, anchors=7):
+        # About one anchor every 45 s of the shorter recording (at least 9, at most 24), so a camera
+        # that shares only part of its recording with the mix still gets several agreeing anchors.
+        spread = max(9, min(24, int(min(len(samples), len(reference)) / SR / 45)))
+
+        def find_matches(window, anchors=spread):
             # A short audio excerpt can be anywhere inside a long camera file.
             # Sample anchors from the shorter recording, preserving x=camera,
             # y=bounce so the offset sign and drift model remain unchanged.
@@ -477,7 +499,7 @@ def synchronise(camera, reference, work, offsets, drifts, allow_drift, sample_ca
             # window. Shorter anchors tolerate this while consensus across seven
             # distant points still checks the identity and timing of the match.
             print("  Retrying with 2-second anchors to tolerate clock drift …", flush=True)
-            matches = find_matches(2*SR, anchors=17)
+            matches = find_matches(2*SR, anchors=max(17, spread))
             audio_offset, camera.rate, count = fit_sync(matches, allow_drift)
         # Camera source time is measured from its first video frame, not audio.
         camera.offset = audio_offset + camera.rate * (camera.video_start-camera.audio_start)
@@ -1240,6 +1262,9 @@ def build_parser():
     parser.add_argument("--auto-trim-talk", action="store_true",
                         help="Conservatively remove sustained speech or silence from full edit and clips")
     parser.add_argument("--activity", type=seconds, action="append", default=[])
+    parser.add_argument("--favourite", type=seconds, action="append", default=[],
+                        help="A moment (seconds into the audio) that must get its own social clip; repeat")
+    parser.add_argument("--favourites-only", action="store_true", help="Make clips only for the --favourite moments")
     parser.add_argument("--no-auto-sections", action="store_true")
     parser.add_argument("--no-drift", action="store_true")
     parser.add_argument("--offset", action="append", default=[])
@@ -1595,7 +1620,10 @@ def main(argv=None):
         if args.engine >= 2 and args.clip_lengths:
             # Musical clips: whole phrases around the drops, build-ups and grooves, spread over the set.
             groups = [(None, planner.social_clips(args.music, cameras, total, args.fps, args.clip_count, args.clip_mode,
-                                                  args.clip_lengths, scores, args.clip_exclude))]
+                                                  args.clip_lengths, scores, args.clip_exclude, args.favourite)
+                       if not args.favourites_only else
+                       planner.social_clips(args.music, cameras, total, args.fps, -1, args.clip_mode,
+                                            args.clip_lengths, scores, args.clip_exclude, args.favourite))]
         else:
             groups, kept = [], []
             for length in args.clip_lengths:
@@ -1626,7 +1654,7 @@ def main(argv=None):
                 if args.clip_alternatives and any(s.camera is not None and is_vertical(cameras[s.camera]) for s in plan):
                     for shape, folder_name in ALTERNATIVE_SHAPES.items():
                         alternatives[shape] = str(alternatives_folder / folder_name / output_name / where / name)
-                musical = {k: w[k] for k in ("kind", "title", "bars") if k in w}
+                musical = {k: w[k] for k in ("kind", "title", "bars", "favourite") if k in w}
                 if length is None:
                     musical["lead_camera"] = lead
                 clips.append({"index": index, "number": number, "alternative_paths": alternatives, **musical,

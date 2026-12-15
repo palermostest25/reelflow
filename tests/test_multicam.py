@@ -189,7 +189,60 @@ def test_a_real_multicam_edit_lands_in_the_library(tmp_path):
     duration, width, height = media.video_info(draft['source_path'])
     assert (width, height) == (1920, 1080) and abs(duration-46) < 1
     assert abs(draft['duration']-duration) < .01
-    assert not any((multicam.job_dir(job)/'inputs').iterdir())  # Uploaded sources are cleaned up.
+    # Camera files stay for a month, so the edit can be changed and rendered again.
+    assert any((multicam.job_dir(job)/'inputs').iterdir()) and row['sources']
+    assert result['sources_until'] > time.time() + 29*86400
+    # The wide (landscape) main camera makes landscape clips: no bars and no blurred fill.
+    assert result['shape'] == '16:9'
+    with connect() as db:
+        assert {(r['width'], r['height']) for r in db.execute('SELECT width,height FROM clips')} == {(1920, 1080)}
+    assert multicam.preview_path(job).name == 'preview.mp4' and result['preview']['kind'] == 'video'
+    assert {s['name'] for s in result['sync']} == {'wide.mp4', 'booth.mp4'} and not result['missed']
+
+    # Change one setting (vertical clips) and mark a favourite moment: the clips are redone in place,
+    # the full edit is left alone, nothing is added twice, and captions and queue places survive.
+    with connect(True) as db:
+        db.execute("UPDATE clips SET caption='Kept caption', status='ready'")
+    with connect() as db:
+        before = {r['id'] for r in db.execute('SELECT id FROM clips')}
+    youtube_file = draft['source_path']
+    multicam.redo(job, {'shape': '9:16', 'favourites': [20.0]})
+    multicam.run(job)
+    row = multicam.public(multicam.get(job))
+    assert row['status'] == 'done', row['message']+'\n'.join(row['log'])
+    again = row['result']
+    assert again['rendered'] == {'full': False, 'clips': True}
+    assert again['youtube_job_id'] == result['youtube_job_id'] and Path(youtube_file).is_file()
+    assert any(cl['favourite'] and cl['start'] <= 20 <= cl['end'] for cl in again['clips'])
+    with connect() as db:
+        rows = [dict(r) for r in db.execute('SELECT * FROM clips')]
+        sets = db.execute("SELECT COUNT(*) FROM youtube_jobs WHERE kind='set'").fetchone()[0]
+    live = [r for r in rows if not r['disabled']]
+    assert sets == 1
+    assert len(live) == len(again['clips'])
+    replaced = [r for r in live if r['id'] in before]
+    assert replaced and all(r['caption'] == 'Kept caption' and r['media_version'] == media.REBUILD_REQUESTED for r in replaced)
+    media.scan(time.time())
+    media.scan(time.time())
+    with connect() as db:
+        shapes = {(r['width'], r['height']) for r in db.execute('SELECT width,height FROM clips WHERE disabled=0')}
+        statuses = {r[0] for r in db.execute('SELECT status FROM clips WHERE disabled=0')}
+    assert shapes == {(1080, 1920)} and statuses <= {'captioning', 'ready'}
+
+    # The same settings again: nothing to render.
+    multicam.redo(job, {})
+    multicam.run(job)
+    assert 'Nothing needed redoing' in multicam.get(job)['message']
+
+    # A change that affects the full edit replaces the YouTube draft's file instead of adding a second draft.
+    multicam.redo(job, {'pace': 'energetic'})
+    multicam.run(job)
+    final = multicam.public(multicam.get(job))
+    assert final['status'] == 'done', final['message']
+    assert final['result']['rendered']['full'] and final['result']['youtube_job_id'] == result['youtube_job_id']
+    with connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM youtube_jobs WHERE kind='set'").fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM clips WHERE disabled=0").fetchone()[0] == len(final['result']['clips'])
 
 
 @needs_ffmpeg

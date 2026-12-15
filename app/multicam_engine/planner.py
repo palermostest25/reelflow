@@ -637,7 +637,37 @@ def highlight_clips(music, cameras, total, fps, lengths, scores=None, excludes=(
     return result
 
 
-def choose_musical(candidates, count, mode='best', duration=None):
+def favourite_clips(candidates, favourites, music, total, fps):
+    """One clip for each moment the DJ marked: the best musical candidate around it, or, when the music
+    offers none there (no beat grid, nothing filmed, a talky bit), a plain window around the moment.
+    The audio always exists, so a favourite is never dropped for missing pictures."""
+    duration = total / fps
+    beats = (music or {}).get('beats') or []
+    chosen = []
+    for t in sorted(favourites):
+        if not 0 <= t <= duration or any(c['start'] <= t <= c['end'] for c in chosen):
+            continue
+        free = [c for c in candidates
+                if c['start'] <= t - 2 and c['end'] >= t + 2
+                and all(c['end'] <= o['start'] + 1e-6 or c['start'] >= o['end'] - 1e-6 for o in chosen)]
+        if free:
+            # The marked moment lands about a third of the way in: enough lead-in, and it is not cut off.
+            best = max(free, key=lambda c: c['score'] - 2 * abs((t - c['start']) / (c['end'] - c['start']) - 0.35))
+            chosen.append({**best, 'favourite': True, 'title': best['title'], 'score': best['score'] + 10})
+            continue
+        a, b = max(0.0, t - 8.0), min(duration, t + 14.0)
+        if beats:
+            a = beats[nearest_index(beats, a)] if beats[nearest_index(beats, a)] <= t - 1 else a
+            b = beats[nearest_index(beats, b)] if beats[nearest_index(beats, b)] >= t + 1 else b
+        if any(not (b <= o['start'] + 1e-6 or a >= o['end'] - 1e-6) for o in chosen):
+            continue
+        if b - a >= MIN_CLIP:
+            chosen.append({'start': round(a, 3), 'end': round(b, 3), 'score': 10.0, 'tail': 0.0, 'kind': 'moment',
+                           'title': 'Favourite', 'bars': 0, 'moment': f'favourite {round(t)}', 'favourite': True})
+    return chosen
+
+
+def choose_musical(candidates, count, mode='best', duration=None, preset=()):
     """A varied pick: each drop is used once before any is reused, clips spread over the whole set,
     the kinds are mixed, and no two share a single frame (not even the last ringing beat), so clips of
     different lengths are never the same scene.
@@ -646,8 +676,8 @@ def choose_musical(candidates, count, mode='best', duration=None):
         return []
     span = duration or max(c['end'] for c in candidates)
     spacing = span / count if count else 90.0
-    want = count or len(candidates)
-    chosen = []
+    want = (count + len(preset)) if count else len(candidates) + len(preset)
+    chosen = list(preset)
 
     def free(c):
         return all(c['end'] <= o['start'] + 1e-6 or c['start'] >= o['end'] - 1e-6 for o in chosen)
@@ -674,14 +704,14 @@ def choose_musical(candidates, count, mode='best', duration=None):
     if mode == 'sequence':
         cursor = -1.0
         while len(chosen) < want:
-            pool = [c for c in candidates if c['start'] >= cursor - 1e-6]
+            pool = [c for c in candidates if c['start'] >= cursor - 1e-6 and free(c)]
             if not pool:
                 break
             soonest = min(c['start'] for c in pool)
             best = best_of([c for c in pool if c['start'] <= soonest + 30], False)
             chosen.append(best)
             cursor = best['end']
-        return chosen
+        return sorted(chosen, key=lambda c: c['start'])
     while len(chosen) < want:
         pool = [c for c in candidates if free(c)]
         if not pool:
@@ -690,12 +720,16 @@ def choose_musical(candidates, count, mode='best', duration=None):
     return sorted(chosen, key=lambda c: c['start'])
 
 
-def social_clips(music, cameras, total, fps, count, mode='best', lengths=(), scores=None, excludes=()):
-    """Engine 2's social clips: musical candidates (or timed highlights without a beat grid), chosen for variety."""
+def social_clips(music, cameras, total, fps, count, mode='best', lengths=(), scores=None, excludes=(), favourites=()):
+    """Engine 2's social clips: musical candidates (or timed highlights without a beat grid), chosen for variety.
+    Moments the DJ marked as favourites always get a clip, on top of the count."""
     candidates = musical_clips(music, cameras, total, fps, scores, excludes)
     if not candidates:
         candidates = highlight_clips(music, cameras, total, fps, list(lengths), scores, excludes)
-    return choose_musical(candidates, count, mode, total / fps)
+    preset = favourite_clips(candidates, favourites, music, total, fps) if favourites else []
+    if count < 0:
+        return sorted(preset, key=lambda c: c['start'])
+    return choose_musical(candidates, count, mode, total / fps, preset)
 
 
 def lead_camera(cameras, frame, n, main):

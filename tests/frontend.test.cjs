@@ -236,3 +236,41 @@ test('schedule diagnostics, tiktok workspace, and multicam shared drafts render 
   assert.match(out.mcHtml, /2 spoken gaps cut \(1m 15s\)/);
 });
 
+
+test('finished multicam edits show the missing camera, and redo carries favourites in set time', async () => {
+  const {context} = await loginPage();
+  const out = await vm.runInContext(`
+    state = {settings:{}, channels:{}, channel_details:{}, attention:{}, counts:{}};
+    const preview = {file:'preview.mp4', kind:'video', removed:[[100,130],[400,600]], parts:[{start:0,duration:300},{start:500,duration:500}]};
+    const job = {id:'2222222222222222', name:'OConnor', status:'done', progress:1, sources:true,
+      config:{audio:[{upload:'p1.wav'},{upload:'p2.wav'}], cameras:[{label:'Camera A', clips:[{upload:'d74b80f4-IMG_6792.mov'}]}, {label:'Camera B', clips:[{upload:'716a800d-IMG_0826.mov'}]}],
+              main:0, clips:0, full:true, youtube:true, queue:true, mode:'mix', pace:'balanced', looks:'auto', quality:'1080', notes:'',
+              trim_talk:true, remove_ranges:[], favourites:[700], offsets:{}, shape:'auto', seed:5},
+      result:{clips:[{id:'x', title:'Drop', duration:15, start:700, end:715, favourite:true}], shape:'16:9', preview, runs:2, replaced:3, added:1, retired:2,
+              sync:[{name:'716a800d-IMG_0826.mov', camera:'Camera B', start:0, end:5880, method:'automatic', anchors:21}],
+              missed:[{name:'d74b80f4-IMG_6792.mov', camera:'Camera A', reason:'Audio matches disagree.'}]}};
+    const cleared = {...job, id:'3333333333333333', sources:false};
+    const card = mcJob(job), clearedCard = mcJob(cleared);
+    // Heard 0-300 is part 1 (joined 0-300); heard 300-800 is part 2 (joined 500-1000).
+    // The preview also lost joined 100-130 (talk) and 400-600 (the break plus some talk).
+    const round = h => Math.round(mcPreviewToHeard(mcHeardToPreview(h, preview), preview) * 10) / 10;
+    ({card, clearedCard, heard50: mcPreviewToHeard(50, preview), heard200: mcPreviewToHeard(200, preview),
+      preview400: mcHeardToPreview(400, preview), trips: [50, 250, 420, 790].map(round), clock: mcClock(3725), secs: mcSeconds('1:02:05')});
+  `, context);
+  assert.match(out.card, /Camera A<\/strong> · IMG_6792\.mov/);
+  assert.match(out.card, /Could not be lined up with the mix/);
+  assert.match(out.card, /1 left out/);
+  assert.match(out.card, /Camera B<\/strong> · IMG_0826\.mov/);
+  assert.match(out.card, /0:00–1:38:00 of the set · 21 matching moments/);
+  assert.match(out.card, /data-mc-redo="2222222222222222"/);
+  assert.match(out.card, /★<\/span> Drop/);
+  assert.match(out.card, /last redo: 3 replaced, 1 new, 2 taken out of the queue/);
+  assert.match(out.clearedCard, /Reopen to add files/);
+  assert.doesNotMatch(out.clearedCard, /data-mc-redo=/);
+  assert.equal(out.heard50, 50);
+  assert.equal(out.heard200, 230);          // preview 200 → joined 230 (past the 30 s of talk)
+  assert.equal(out.preview400, 370);        // heard 400 → joined 600 → minus 30 s and 200 s cut
+  assert.equal(JSON.stringify(out.trips), '[50,250,420,790]');
+  assert.equal(out.clock, '1:02:05');
+  assert.equal(out.secs, 3725);
+});

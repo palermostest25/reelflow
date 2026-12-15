@@ -19,6 +19,9 @@ def isolated(tmp_path,monkeypatch):
     monkeypatch.setattr(c,'DEMO',False)
     monkeypatch.setattr(c,'PUBLIC_URL','https://reelflow.test')
     monkeypatch.setattr(c,'AI_KEY','')
+    # Main posts wait for a clip's song check; tests that need that switch it back on.
+    import app.planner
+    monkeypatch.setattr(app.planner,'songs_available',lambda:False)
     init()
 
 def seed(count=12,status='ready',prefix='clip'):

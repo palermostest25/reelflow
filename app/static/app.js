@@ -2091,7 +2091,28 @@ function captionProviderFields(s) {
  <label>Model ID<input name="ai_model" value="${esc(s.ai_model)}" placeholder="Enter or pick a model ID"></label>
  <div class="inline-actions"><button type="button" class="button small" data-action="models">Save endpoint &amp; browse models</button></div>
  <div id="model-picker-wrap"></div>
- ${toggle('ai_vision', 'Use sampled footage frames', 'Sends three sampled frames to your vision model.')}`;
+ ${toggle('ai_vision', 'Use sampled footage frames', 'Sends three sampled frames to your vision model.')}
+ <h3>Backup models</h3>
+ <p class="help">When a model fails or runs out of quota (for example a 5-hour subscription limit), captions move straight to the next model here. The failed model rests and is tried again after the wait below.</p>
+ <label>Backup models on this connection<textarea name="ai_fallback_models" rows="3" maxlength="1600" placeholder="One model ID per line, best first&#10;e.g. gemini-3.1-flash-lite">${esc(s.ai_fallback_models || '')}</textarea></label>
+ <label>Backup connection<input name="ai_backup_base" type="url" maxlength="2048" value="${esc(p.backup_base || '')}" placeholder="https://openrouter.ai/api/v1">
+ <span>Optional: a second provider for when the main one is down or out of credit. Leave empty to remove it.</span></label>
+ <label>Backup connection key<input name="ai_backup_key" type="password" maxlength="1000" autocomplete="new-password" placeholder="${p.backup_base ? 'Leave blank to keep the saved key' : 'API key for the backup connection'}"></label>
+ <label>Models on the backup connection<textarea name="ai_backup_models" rows="2" maxlength="1600" placeholder="One model ID per line">${esc(s.ai_backup_models || '')}</textarea></label>
+ ${field('ai_retry_hours', 'Retry a failed model after (hours)', 'number', 'Rate limits and timeouts are retried after 10 minutes.', 'min="1" max="24"')}
+ <div id="ai-chain" class="ai-chain" aria-live="polite"></div>`;
+}
+
+async function loadAiChain() {
+  const box = $('#ai-chain');
+  if (!box) return;
+  try {
+    const { models } = await api('/api/ai/chain');
+    if (!$('#ai-chain')) return;
+    box.innerHTML = models.length ? `<ol>${models.map((m, i) => `<li><strong>${esc(m.model)}</strong> <small>${i === 0 ? 'main' : 'backup'}</small> ${m.resting_until
+      ? badge('Resting until ' + new Date(m.resting_until * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }), 'amber') + `<br><small>${esc(m.reason)}</small>`
+      : badge('Ready', 'green')}</li>`).join('')}</ol>` : '';
+  } catch { box.innerHTML = ''; }
 }
 
 function renderModelPicker(query = '') {
@@ -2216,6 +2237,7 @@ function bindForms() {
     });
   }
   const form = $('#settings-form');
+  loadAiChain();
   form?.elements.ui_theme?.addEventListener('change', e => setUiTheme(e.currentTarget.value));
   const mode = form?.elements.caption_provider_mode;
   mode?.addEventListener('change', () => {
@@ -2246,6 +2268,10 @@ function bindForms() {
         const ai_key = fd.get('ai_key') || '', ntfy_token = fd.get('ntfy_token') || '';
         if (mode && (custom !== state.ai_provider.custom || (custom && (base_url !== state.ai_provider.base_url || ai_key)))) {
           await api('/api/ai/provider', 'PUT', { custom, base_url, key: custom ? ai_key : '' });
+        }
+        const backupBase = (fd.get('ai_backup_base') || '').trim().replace(/\/+$/, ''), backupKey = fd.get('ai_backup_key') || '';
+        if (form.elements.ai_backup_base && (backupBase !== (state.ai_provider.backup_base || '') || backupKey)) {
+          await api('/api/ai/backup-provider', 'PUT', { base_url: backupBase, key: backupKey });
         }
         const defaultKey = custom ? '' : ai_key;
         if (defaultKey || ntfy_token) await api('/api/keys', 'POST', { ai_key: defaultKey, ntfy_token });
@@ -2572,7 +2598,18 @@ function mcRoomBody() {
  <p class="mc-invite">Another phone or computer? Sign in with this same ReelFlow login, open <strong>Multicam</strong> and tap <strong>Join</strong> on this edit, or send them the invite link. Everyone's files land here.</p>
  <div class="mc-add"><button type="button" class="primary mc-add-btn" data-mc-pick>${icon('plus')}Add files</button><span class="mc-add-hint">${mcTouch() ? 'Choose videos and audio from your phone. They upload right away.' : 'Or drop files anywhere in this box. They upload right away.'}</span></div>
  <p class="mc-device">Uploading as <button type="button" class="text-button" data-mc-device>${esc(mcDevice)} ${icon('edit')}</button></p>
- ${mcChecklist()}${keep}<div id="mc-file-list">${mcFileList()}</div>`;
+ ${mcReopenNote()}${mcChecklist()}${keep}<div id="mc-file-list">${mcFileList()}</div>`;
+}
+
+function mcPrevious() {
+  const job = (mcData?.jobs || []).find(j => j.id === mcRoomId);
+  return job && job.config && job.config.audio ? job : null;
+}
+
+function mcReopenNote() {
+  const prev = mcPrevious(); if (!prev) return '';
+  const n = (prev.result?.clips || []).length;
+  return `<p class="mc-reopen">${icon('refresh')}<span><strong>Redoing an earlier edit.</strong> ${n ? `The new clips replace the ${n} from last time at the same moments, keeping their captions and queue places. Nothing is added twice.` : 'The new render replaces the last one.'} Your favourite moments and hand-lined-up clips carry over.</span></p>`;
 }
 
 function mcStartPanel(data) {
@@ -2606,8 +2643,12 @@ function mcJob(j) {
  ${active ? `<p class="help">${esc(j.stage)}</p><progress max="1" value="${j.progress}"></progress><p class="help">${Math.round(j.progress * 100)}%</p>` : ''}
  ${j.message ? `<p class="${['failed', 'interrupted'].includes(j.status) ? 'editor-error' : 'help'}">${esc(j.message)}</p>` : ''}
  ${facts ? `<p class="help">${esc(facts)}</p>` : ''}${r.guide ? `<p class="help">AI: ${esc(r.guide)}</p>` : ''}
- ${r.clips?.length ? `<ul class="mc-clips">${r.clips.map(c => `<li>${esc(c.title || 'Clip')} <span>${Math.round(c.duration || 0)}s${c.look && c.look !== 'none' ? ' · ' + esc(c.look) : ''}</span></li>`).join('')}</ul>` : ''}
- <div class="inline-actions" style="margin-top:8px">${active ? `<button type="button" class="text-button" data-mc-action="cancel" data-id="${j.id}">Cancel</button>` : ''}${['failed', 'interrupted', 'cancelled'].includes(j.status) ? `<button type="button" class="button small" data-mc-action="retry" data-id="${j.id}">Retry</button>` : ''}${r.full && !r.youtube && j.status === 'done' ? `<a class="button small" href="/api/multicam/jobs/${j.id}/full" download>${icon('upload')}Download full edit</a>` : ''}${r.queued ? `<a class="text-button" href="#library">See clips</a>` : ''}${r.youtube_job_id ? `<button type="button" class="text-button" data-mc-youtube="${r.youtube_job_id}">Review on YouTube</button>` : r.youtube ? '<a class="text-button" href="#youtube">Open YouTube</a>' : ''}${!active ? `<button type="button" class="text-button" data-mc-action="delete" data-id="${j.id}">Delete</button>` : ''}</div>
+ ${mcSyncReport(j)}
+ ${r.clips?.length ? `<details class="mc-cliplist"><summary>${r.clips.length} clip${r.clips.length === 1 ? '' : 's'}${(r.replaced || r.added || r.retired) && r.runs > 1 ? ` · last redo: ${[r.replaced ? r.replaced + ' replaced' : '', r.added ? r.added + ' new' : '', r.retired ? r.retired + ' taken out of the queue' : ''].filter(Boolean).join(', ')}` : ''}</summary><ul class="mc-clips">${r.clips.map(c => `<li>${c.favourite ? '<span class="mc-star" title="Your favourite moment">★</span> ' : ''}${esc(c.title || 'Clip')} <span>${c.start != null ? mcClock(c.start) + ' · ' : ''}${Math.round(c.duration || 0)}s${c.look && c.look !== 'none' ? ' · ' + esc(c.look) : ''}</span></li>`).join('')}</ul></details>` : ''}
+ ${!active && ['done', 'failed', 'cancelled', 'interrupted'].includes(j.status) && j.config?.audio ? (j.sources
+    ? `<div class="mc-redo-bar"><button type="button" class="button small" data-mc-redo="${j.id}">${icon('edit')}Change &amp; redo</button><span class="help">Mark favourite moments, fix a camera, change the clip shape or count. Only what changes is rendered again, and nothing is added twice.</span></div>`
+    : `<div class="mc-redo-bar"><button type="button" class="button small" data-mc-action="reopen" data-id="${j.id}">${icon('upload')}Reopen to add files</button><span class="help">The camera files were cleared after this render. Add them again to redo it: the new clips replace these, keeping captions and queue places.</span></div>`) : ''}
+ <div class="inline-actions" style="margin-top:8px">${active ? `<button type="button" class="text-button" data-mc-action="cancel" data-id="${j.id}">Cancel</button>` : ''}${['failed', 'interrupted', 'cancelled'].includes(j.status) && j.sources ? `<button type="button" class="button small" data-mc-action="retry" data-id="${j.id}">Retry</button>` : ''}${!active && j.sources && j.status !== 'draft' ? `<button type="button" class="text-button" data-mc-action="reopen" data-id="${j.id}">Add or swap files</button>` : ''}${r.full && !r.youtube && j.status === 'done' ? `<a class="button small" href="/api/multicam/jobs/${j.id}/full" download>${icon('upload')}Download full edit</a>` : ''}${r.queued ? `<a class="text-button" href="#library">See clips</a>` : ''}${r.youtube_job_id ? `<button type="button" class="text-button" data-mc-youtube="${r.youtube_job_id}">Review on YouTube</button>` : r.youtube ? '<a class="text-button" href="#youtube">Open YouTube</a>' : ''}${!active && j.sources ? `<button type="button" class="text-button" data-mc-action="free" data-id="${j.id}" title="Camera files are kept for 30 days after the last render so you can redo the edit.">Clear camera files</button>` : ''}${!active ? `<button type="button" class="text-button" data-mc-action="delete" data-id="${j.id}">Delete</button>` : ''}</div>
  ${j.log?.length ? `<details class="mc-log"><summary>Engine log</summary><pre>${esc(j.log.join('\n'))}</pre></details>` : ''}</article>`;
 }
 
@@ -2624,7 +2665,8 @@ function multicamView(data) {
   const options = `<details class="mc-options" ${wide ? 'open' : ''}><summary>What to make <span class="help">The defaults are a good start.</span></summary>
  <label class="toggle field"><span>Full edit (16:9)</span><input type="checkbox" name="full" checked></label>
  <label class="toggle field"><span>Add full set to YouTube for review</span><input type="checkbox" name="youtube" checked></label>
- <label class="field">Social clips (9:16)<select name="clips">${[[12, '12 clips'], [6, '6 clips'], [20, '20 clips'], [30, '30 clips'], [0, 'As many as the music offers'], [-1, 'None']].map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select></label>
+ <label class="field">Social clips<select name="clips">${MC_COUNTS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select></label>
+ <label class="field">Clip shape<select name="shape">${MC_SHAPES.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select><span>Landscape cameras make landscape clips: no black bars or blurred fill. Instagram and TikTok show them as filmed; YouTube Shorts gets its own vertical copy.</span></label>
  <label class="toggle field"><span>Add clips to queue (Instagram, mirrored to YouTube &amp; TikTok)</span><input type="checkbox" name="queue" checked></label>
  <label class="toggle field"><span>Cut stretches with no consistent song (talking between sets) from both the full set &amp; clips</span><input type="checkbox" name="trim_talk" checked></label>
  <label class="field">Extra spoken ranges to remove<textarea name="remove_ranges" rows="2" placeholder="12:30-13:15&#10;28:00-28:40"></textarea><span>Optional start–end ranges from mix start.</span></label>
@@ -2857,8 +2899,10 @@ async function mcStart() {
   let body = {
     clips, full: form.elements.full.checked, youtube: form.elements.youtube.checked, queue: form.elements.queue.checked, mode: fd.get('mode'),
     pace: fd.get('pace'), looks: fd.get('looks'), quality: fd.get('quality'), notes: fd.get('notes') || '',
-    trim_talk: form.elements.trim_talk.checked, remove_ranges: fd.get('remove_ranges') || '',
+    trim_talk: form.elements.trim_talk.checked, remove_ranges: fd.get('remove_ranges') || '', shape: fd.get('shape') || 'auto',
   };
+  const prev = mcPrevious();
+  if (prev) Object.assign(body, { favourites: prev.config.favourites || [], offsets: prev.config.offsets || {}, seed: prev.config.seed });
   if (mcSrc.mix || mcSrc.cams.length) {
     const byId = mcById(), cams = mcRoom.cameras || [];
     body = {
@@ -2877,6 +2921,187 @@ async function mcStart() {
   } catch (e) { toast(e.message, true); mcPaintStart(); }
 }
 
+const MC_COUNTS = [[12, '12 clips'], [6, '6 clips'], [20, '20 clips'], [30, '30 clips'], [0, 'As many as the music offers'], [-1, 'None (only favourite moments)']];
+const MC_SHAPES = [['auto', 'Match the cameras (recommended)'], ['9:16', 'Vertical 9:16'], ['16:9', 'Landscape 16:9'], ['1:1', 'Square 1:1'], ['4:5', 'Portrait 4:5']];
+
+function mcClock(s) {
+  const neg = s < 0; s = Math.abs(Math.round(Number(s) || 0));
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60;
+  return (neg ? '-' : '') + (h ? `${h}:${String(m).padStart(2, '0')}:${String(x).padStart(2, '0')}` : `${m}:${String(x).padStart(2, '0')}`);
+}
+
+function mcSeconds(text) {
+  const raw = String(text || '').trim(); if (!raw) return null;
+  const neg = raw.startsWith('-'), body = neg ? raw.slice(1) : raw;
+  if (!/^\d+(?::[0-5]?\d){0,2}(?:\.\d+)?$/.test(body)) return NaN;
+  const v = body.split(':').reduce((sum, part) => sum * 60 + Number(part), 0);
+  return neg ? -v : v;
+}
+
+// The preview is the full edit as rendered: talking and recorder breaks are cut out of it. Favourite moments
+// are kept as times in the set as heard (audio parts back to back), so they survive any later change.
+function mcMerged(ranges) {
+  const out = [];
+  [...(ranges || [])].map(r => [Number(r[0]), Number(r[1])]).filter(r => r[1] > r[0]).sort((a, b) => a[0] - b[0])
+    .forEach(r => { const last = out[out.length - 1]; if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1]); else out.push(r); });
+  return out;
+}
+function mcToJoined(h, parts) {
+  if (!parts || !parts.length) return h;
+  let heard = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (h < heard + p.duration || i === parts.length - 1) return p.start + Math.min(Math.max(0, h - heard), p.duration);
+    heard += p.duration;
+  }
+  return h;
+}
+function mcToHeard(t, parts) {
+  if (!parts || !parts.length) return t;
+  let heard = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (t < p.start + p.duration || i === parts.length - 1) return heard + Math.min(Math.max(0, t - p.start), p.duration);
+    heard += p.duration;
+  }
+  return t;
+}
+function mcPreviewToHeard(t, pv) {
+  if (!pv || pv.kind !== 'video') return t;
+  let j = t;
+  for (const [a, b] of mcMerged(pv.removed)) { if (j >= a) j += b - a; else break; }
+  return mcToHeard(j, pv.parts);
+}
+function mcHeardToPreview(h, pv) {
+  if (!pv || pv.kind !== 'video') return h;
+  const j = mcToJoined(h, pv.parts);
+  let cut = 0;
+  for (const [a, b] of mcMerged(pv.removed)) { if (a >= j) break; cut += Math.min(b, j) - a; }
+  return Math.max(0, j - cut);
+}
+
+function mcSyncReport(j) {
+  const r = j.result || {};
+  const missed = r.missed || (r.skipped || []).map(line => { const i = line.indexOf(': '); return { name: line.slice(0, i), reason: line.slice(i + 2), camera: '' }; });
+  if (!(r.sync || []).length && !missed.length) return '';
+  const name = n => esc(String(n).replace(/^[0-9a-f]{8}-/, ''));
+  return `<details class="mc-sync" ${missed.length ? 'open' : ''}><summary>Cameras${missed.length ? ` · <span class="mc-bad">${missed.length} left out</span>` : ' · all lined up'}</summary><ul>
+   ${missed.map(m => `<li class="mc-bad">${m.camera ? `<strong>${esc(m.camera)}</strong> · ` : ''}${name(m.name)}<br><small>Could not be lined up with the mix: ${esc(m.reason)} ${j.sources ? 'Use Change &amp; redo to line it up by hand.' : ''}</small></li>`).join('')}
+   ${(r.sync || []).map(s => `<li><strong>${esc(s.camera || '')}</strong> · ${name(s.name)}<br><small>${mcClock(s.start)}–${mcClock(s.end)} of the set${s.method === 'manual' ? ' · lined up by hand' : s.anchors ? ` · ${s.anchors} matching moments` : ''}</small></li>`).join('')}
+  </ul></details>`;
+}
+
+function openMcRedo(id) {
+  const j = (mcData?.jobs || []).find(x => x.id === id); if (!j) return;
+  const cfg = j.config || {}, r = j.result || {}, pv = r.preview;
+  let favourites = [...(cfg.favourites || [])];
+  const missed = new Set((r.missed || []).map(m => m.name));
+  const sync = Object.fromEntries((r.sync || []).map(s => [s.name, s]));
+  const short = n => String(n).replace(/^[0-9a-f]{8}-/, '');
+  const choice = (name, options, checked) => options.map(([v, l, h]) => `<label><input type="radio" name="${name}" value="${v}" ${v === checked ? 'checked' : ''}><span><strong>${l}</strong>${h ? esc(h) : ''}</span></label>`).join('');
+  const clipRow = (clip, ci, cami) => {
+    const n = clip.upload || clip.source, s = sync[n], off = (cfg.offsets || {})[n];
+    const status = missed.has(n) ? `<span class="mc-bad">Left out last time: it could not be lined up automatically.</span>`
+      : s ? `${mcClock(s.start)}–${mcClock(s.end)} of the set${s.method === 'manual' ? ' (by hand)' : ''}` : 'Not rendered yet';
+    return `<div class="mc-redo-clip ${missed.has(n) ? 'mc-redo-missed' : ''}"><div><strong>${esc(short(n))}</strong><small>${status}</small></div>
+     <details ${missed.has(n) ? 'open' : ''}><summary>Line it up by hand</summary>
+      <p class="help">Find one moment you can hear in both, such as a drop. Enter where it is in the set (the preview above shows set times) and where it is in this clip.</p>
+      <div class="form-row"><label>In the set<input data-off-set="${esc(n)}" inputmode="numeric" placeholder="42:10" value="${off != null ? esc(mcClock(off)) : ''}"></label>
+      <label>In this clip<input data-off-clip="${esc(n)}" inputmode="numeric" placeholder="0:00" value="${off != null ? '0:00' : ''}"></label></div>
+      ${off != null ? `<button type="button" class="text-button" data-off-clear="${esc(n)}">Go back to automatic</button>` : ''}
+     </details></div>`;
+  };
+  $('#editor-title').textContent = 'Change & redo';
+  $('#editor-body').innerHTML = `<form id="mc-redo-form" class="mc-redo"><p class="editor-name">${esc(j.name)}</p>
+   <p class="help">Only what you change is rendered again. New clips take the place of the earlier ones at the same moments, so captions, queue places and anything already posted stay put. Clips that are no longer made leave the queue.</p>
+   <section><h3>${icon('spark')}Favourite moments</h3>
+    ${pv && pv.file ? `<${pv.kind === 'video' ? 'video playsinline' : 'audio'} id="mc-preview" controls preload="metadata" src="/api/multicam/jobs/${id}/preview?v=${encodeURIComponent(r.runs || 0)}"></${pv.kind === 'video' ? 'video' : 'audio'}>
+      <div class="mc-mark"><button type="button" class="primary" data-mc-mark>★ This bit is really good</button><span class="help" id="mc-at">Play or scrub to the moment, then tap the star.</span></div>`
+      : '<p class="help">There is no preview for this edit yet (it was made before previews existed). Type set times instead, one per line.</p>'}
+    <div id="mc-favs" class="mc-favs"></div>
+    ${pv && pv.file ? '' : `<label class="field">Favourite moments<textarea name="fav_text" rows="2" placeholder="42:10&#10;1:05:30">${esc(favourites.map(mcClock).join('\n'))}</textarea></label>`}
+    <p class="help">Each favourite always gets its own clip, on top of the count below, even where only the audio and one camera were rolling.</p>
+   </section>
+   <section><h3>${icon('camera')}Cameras</h3>
+    ${(cfg.cameras || []).map((cam, i) => `<fieldset class="mc-redo-cam"><legend><input name="label_${i}" value="${esc(cam.label)}" maxlength="40" aria-label="Camera name"></legend>
+     <label class="mc-main"><input type="radio" name="main" value="${i}" ${i === cfg.main ? 'checked' : ''}> Main camera</label>
+     ${(cam.clips || []).map((clip, ci) => clipRow(clip, ci, i)).join('')}</fieldset>`).join('')}
+    <p class="help">Missing a camera or clip? Close this and use <strong>Add or swap files</strong> on the edit.</p>
+   </section>
+   <section><h3>${icon('settings')}What to make</h3>
+    <label class="field">Social clips<select name="clips">${MC_COUNTS.map(([v, l]) => `<option value="${v}" ${v === cfg.clips ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+    <label class="field">Clip shape<select name="shape">${MC_SHAPES.map(([v, l]) => `<option value="${v}" ${v === (cfg.shape || 'auto') ? 'selected' : ''}>${l}${v === 'auto' && r.shape ? ` (made ${r.shape} last time)` : ''}</option>`).join('')}</select></label>
+    <label class="toggle field"><span>Full edit (16:9)</span><input type="checkbox" name="full" ${cfg.full ? 'checked' : ''}></label>
+    <label class="toggle field"><span>Add full set to YouTube for review</span><input type="checkbox" name="youtube" ${cfg.youtube ? 'checked' : ''}></label>
+    <label class="toggle field"><span>Add clips to the queue</span><input type="checkbox" name="queue" ${cfg.queue ? 'checked' : ''}></label>
+    <label class="field">In the queue<select name="mode"><option value="mix" ${cfg.mode !== 'next' ? 'selected' : ''}>Mix in with everything else</option><option value="next" ${cfg.mode === 'next' ? 'selected' : ''}>Keep together, post next</option></select></label>
+    <fieldset class="field choice"><legend>Pace</legend>${choice('pace', [['chilled', 'Chilled', ''], ['balanced', 'Balanced', ''], ['energetic', 'Energetic', '']], cfg.pace || 'balanced')}</fieldset>
+    <fieldset class="field choice"><legend>Looks on the clips</legend>${choice('looks', [['auto', 'Mix it up', ''], ['off', 'Natural colour', '']], cfg.looks || 'auto')}</fieldset>
+    <label class="field">Quality<select name="quality"><option value="1080" ${cfg.quality !== '2160' ? 'selected' : ''}>1080p · fastest</option><option value="2160" ${cfg.quality === '2160' ? 'selected' : ''}>4K · slower</option></select></label>
+    <label class="toggle field"><span>Cut talking between songs</span><input type="checkbox" name="trim_talk" ${cfg.trim_talk ? 'checked' : ''}></label>
+    <label class="field">Extra ranges to remove<textarea name="remove_ranges" rows="2" placeholder="12:30-13:15">${esc((cfg.remove_ranges || []).map(([a, b]) => mcClock(a) + '-' + mcClock(b)).join('\n'))}</textarea></label>
+    <label class="field">Notes for the AI<textarea name="notes" maxlength="2000" rows="3">${esc(cfg.notes || '')}</textarea></label>
+   </section>
+   <div class="drawer-actions"><button class="primary" type="submit">${icon('spark')}Redo the edit</button></div></form>`;
+  const form = $('#mc-redo-form'), media = $('#mc-preview');
+  const paintFavs = () => {
+    $('#mc-favs').innerHTML = favourites.length ? favourites.map((h, i) => `<span class="mc-fav"><button type="button" class="text-button" data-fav-seek="${i}">★ ${mcClock(h)}</button><button type="button" class="mc-fav-x" data-fav-drop="${i}" aria-label="Remove ${mcClock(h)}">×</button></span>`).join('') : '<p class="help">No favourites yet.</p>';
+  };
+  paintFavs();
+  if (media) media.addEventListener('timeupdate', () => { const at = $('#mc-at'); if (at) at.textContent = 'Set time ' + mcClock(mcPreviewToHeard(media.currentTime, pv)); });
+  form.addEventListener('click', e => {
+    const b = e.target.closest('button'); if (!b) return;
+    if (b.dataset.mcMark !== undefined && media) {
+      const h = Math.round(mcPreviewToHeard(media.currentTime, pv) * 10) / 10;
+      if (favourites.some(f => Math.abs(f - h) < 5)) { toast('That moment is already a favourite.'); return; }
+      favourites.push(h); favourites.sort((a, b) => a - b); paintFavs(); toast('Marked ' + mcClock(h) + ' as a favourite.');
+    }
+    if (b.dataset.favSeek !== undefined && media) { media.currentTime = mcHeardToPreview(favourites[Number(b.dataset.favSeek)], pv); media.play?.().catch(() => {}); }
+    if (b.dataset.favDrop !== undefined) { favourites.splice(Number(b.dataset.favDrop), 1); paintFavs(); }
+    if (b.dataset.offClear) { form.querySelector(`[data-off-set="${CSS.escape(b.dataset.offClear)}"]`).value = ''; form.querySelector(`[data-off-clip="${CSS.escape(b.dataset.offClear)}"]`).value = ''; b.remove(); }
+  });
+  form.addEventListener('submit', async e => {
+    e.preventDefault();
+    const fd = new FormData(form);
+    if (fd.has('fav_text')) {
+      const typed = String(fd.get('fav_text')).split(/\n+/).map(mcSeconds).filter(v => v !== null);
+      if (typed.some(v => Number.isNaN(v) || v < 0)) { toast('Write each favourite as a time in the set, such as 42:10.', true); return; }
+      favourites = typed;
+    }
+    const offsets = {};
+    for (const input of form.querySelectorAll('[data-off-set]')) {
+      const n = input.dataset.offSet, set = mcSeconds(input.value), clip = mcSeconds(form.querySelector(`[data-off-clip="${CSS.escape(n)}"]`).value);
+      if (set === null) continue;
+      if (Number.isNaN(set) || Number.isNaN(clip ?? 0)) { toast('Write times like 42:10 or 1:05:30.', true); return; }
+      offsets[n] = set - (clip || 0);
+    }
+    const clips = Number(fd.get('clips'));
+    if (!form.elements.full.checked && clips < 0 && !favourites.length) { toast('Choose a full edit, social clips or a favourite moment.', true); return; }
+    const body = {
+      clips, shape: fd.get('shape'), full: form.elements.full.checked, youtube: form.elements.youtube.checked, queue: form.elements.queue.checked,
+      mode: fd.get('mode'), pace: fd.get('pace'), looks: fd.get('looks'), quality: fd.get('quality'), notes: fd.get('notes') || '',
+      trim_talk: form.elements.trim_talk.checked, remove_ranges: fd.get('remove_ranges') || '', favourites, offsets,
+      main: Number(fd.get('main') ?? cfg.main), labels: (cfg.cameras || []).map((_, i) => fd.get('label_' + i) || ''),
+    };
+    await busy(e.submitter, async () => {
+      await api(`/api/multicam/jobs/${id}/redo`, 'POST', body);
+      $('#editor').close(); toast('Redoing the edit. Only what changed is rendered again.');
+      await render();
+    });
+  });
+  $('#editor').showModal(); icons();
+}
+
+function mcPrefill(form) {
+  const prev = mcPrevious(); if (!prev || form.dataset.prefilled === prev.id) return;
+  const cfg = prev.config; form.dataset.prefilled = prev.id;
+  const set = (name, value) => { const el = form.elements.namedItem(name); if (!el || value === undefined) return; if (el.type === 'checkbox') el.checked = !!value; else if (el instanceof RadioNodeList) el.value = value; else el.value = value; };
+  ['full', 'youtube', 'queue', 'trim_talk'].forEach(k => set(k, cfg[k]));
+  ['clips', 'mode', 'pace', 'looks', 'quality', 'notes'].forEach(k => set(k, cfg[k]));
+  set('shape', cfg.shape || 'auto');
+  set('remove_ranges', (cfg.remove_ranges || []).map(([a, b]) => mcClock(a) + '-' + mcClock(b)).join('\n'));
+}
+
 function bindMulticam() {
   const form = $('#mc-form'); if (!form) return;
   const input = $('#mc-files'), zone = $('#mc-room-box');
@@ -2885,6 +3110,7 @@ function bindMulticam() {
   zone.addEventListener('dragleave', e => { if (!zone.contains(e.relatedTarget)) zone.classList.remove('dragging'); });
   zone.addEventListener('drop', e => { e.preventDefault(); zone.classList.remove('dragging'); mcAddFiles(e.dataTransfer.files); });
   form.addEventListener('submit', e => { e.preventDefault(); mcStart(); });
+  mcPrefill(form);
   form.addEventListener('change', e => {
     const t = e.target;
     if (t.name === 'name' && mcRoomId) api(`/api/multicam/jobs/${mcRoomId}`, 'PATCH', { name: t.value }).then(st => { mcRoom = st; }).catch(err => toast(err.message, true));
@@ -3330,12 +3556,16 @@ document.addEventListener('click', async e => {
       });
       return;
     }
+    if (target.dataset.mcRedo) { openMcRedo(target.dataset.mcRedo); return; }
     if (target.dataset.mcAction) {
       const action = target.dataset.mcAction;
       if (action === 'delete' && !confirm('Delete this edit and its files? Clips already in the library stay.')) return;
+      if (action === 'free' && !confirm('Clear this edit’s camera and audio files to free up space? You can still reopen it and add them again later.')) return;
       await busy(target, async () => {
         await api(`/api/multicam/jobs/${target.dataset.id}/${action}`, 'POST');
-        toast({ cancel: 'Cancelling the edit.', retry: 'Edit queued again.', delete: 'Edit deleted.' }[action]);
+        toast({ cancel: 'Cancelling the edit.', retry: 'Edit queued again.', delete: 'Edit deleted.', free: 'Camera files cleared.',
+          reopen: 'Edit reopened. Add the files, then start it: the new clips replace the earlier ones.' }[action]);
+        if (action === 'reopen') { mcLeave(true); location.hash = 'multicam/' + target.dataset.id; }
         await render();
       });
       return;

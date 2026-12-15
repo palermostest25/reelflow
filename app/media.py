@@ -381,7 +381,7 @@ def scan(now=None):
             path = Path(clip['source'])
             if not path.is_file():
                 raise ValueError('Original footage is missing. Restore it to its import location, then retry preparation.')
-            if digest(path) != clip['id']:
+            if digest(path) not in (clip['id'], clip['source_key'] if 'source_key' in clip.keys() else ''):
                 raise ValueError('Source changed after import. Restore the original or import the updated clip.')
             process(path,clip['id'])
         except Exception as exc:

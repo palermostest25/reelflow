@@ -9,7 +9,7 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from . import config as c
 from .db import connect, settings, event, route_allows
-from .songs import groups as song_groups, song_artist
+from .songs import groups as song_groups, song_artist, available as songs_available
 
 ACTIVE = ('queued', 'retry')
 
@@ -169,10 +169,17 @@ def day_or_none(text):
 def clip_meta(db):
     songs = song_groups(db)
     rows = db.execute('SELECT c.id,c.name,c.song,c.batch,COALESCE(b.mode,\'mix\') mode,COALESCE(b.created_at,c.created_at) batch_at,'
-                      +KIND_SQL+' kind,c.post_on,c.post_at,c.not_before,c.not_after FROM clips c LEFT JOIN intake_batches b ON b.id=c.batch').fetchall()
+                      +KIND_SQL+' kind,c.post_on,c.post_at,c.not_before,c.not_after,c.audio_state,c.media_version,c.created_at FROM clips c LEFT JOIN intake_batches b ON b.id=c.batch').fetchall()
+    listening = songs_available()
+    now = time.time()
     return {r['id']:{'name':r['name'],'batch':r['batch'] or 'set:'+r['id'],'mode':r['mode'],'batch_at':r['batch_at'],
                      'song':songs.get(r['id'],r['id']),'artist':song_artist(r['song']),'kind':r['kind'],'post_on':day_or_none(r['post_on']),'post_at':r['post_at'],
-                     'not_before':day_or_none(r['not_before']),'not_after':day_or_none(r['not_after'])} for r in rows}
+                     'not_before':day_or_none(r['not_before']),'not_after':day_or_none(r['not_after']),
+                     # A clip whose audio has not been checked yet could be a song that is already scheduled
+                     # this week. Main posts wait for the check (it takes minutes); a stuck check never blocks for long.
+                     'unheard':bool(listening and r['audio_state']==0 and (r['media_version'] or 0) > 0 and not (r['song'] or '').strip()
+                                    and now-(r['created_at'] or 0) < 12*3600)}
+            for r in rows}
 
 def in_window(m, day):
     return not ((m['not_before'] and day < m['not_before']) or (m['not_after'] and day > m['not_after']))
@@ -227,7 +234,9 @@ def plan(now=None, *, db=None):
             pending = [j for j in pending if j['id'] not in dated_ids and lane in mix_for(s,meta[j['clip_id']]['kind'])[0]]
             dated_at = []
             song_days = {}
-            song_gap = s['song_gap_days']
+            # A song never returns to the main posts (grid, Shorts, TikTok) within the gap. Trial Reels
+            # only reach non-followers, so they may repeat a song.
+            song_gap = s['song_gap_days'] if lane == 'main' else 0
             def remember_song(clip_id, at):
                 if song_gap and at is not None and clip_id in meta:
                     d = datetime.fromtimestamp(at, tz).date()
@@ -301,6 +310,7 @@ def plan(now=None, *, db=None):
                     if any(abs(ts - x) < 5400 for x in near_ts):
                         continue
                     eligible = [j for j in pending if in_window(meta[j['clip_id']], cur_date) and
+                                not (lane == 'main' and meta[j['clip_id']]['unheard']) and
                                 all(abs((cur_date-seen).days)>=song_gap for seen in song_days.get(meta[j['clip_id']]['song'], ()))]
                     for j in candidates(eligible, position, meta, recent_songs, last, recent_kinds, spacing, recent_batches, recent_artists):
                         if other_enabled:

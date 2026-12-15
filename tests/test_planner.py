@@ -88,3 +88,24 @@ def test_main_every_days_spaces_main_lane_and_extends_runway():
     assert len(main_days) == 4
     assert all((main_days[i+1] - main_days[i]).days >= 2 for i in range(len(main_days) - 1))
     assert summary['runway_days'] == 8
+
+
+def test_main_posts_wait_for_the_song_check_and_never_repeat_a_song_within_a_week(monkeypatch):
+    import app.planner as planner_module
+    from app.db import connect
+    from conftest import seed, set_settings
+    monkeypatch.setattr(planner_module, 'songs_available', lambda: True)
+    ids = seed(4)
+    set_settings(conserve=False, min_gap_days=0, main_per_day=1, main_every_days=1, trials_per_day=3, song_gap_days=7)
+    with connect(True) as db:
+        db.executemany("UPDATE clips SET media_version=1,audio_state=1,song='Artist — Same Track' WHERE id=?", [(i,) for i in ids[:3]])
+        db.execute("UPDATE clips SET media_version=1,audio_state=0 WHERE id=?", (ids[3],))
+    planner_module.plan(time.time())
+    with connect() as db:
+        main = db.execute("SELECT clip_id,scheduled_at FROM jobs WHERE lane='main' AND scheduled_at IS NOT NULL ORDER BY scheduled_at").fetchall()
+        trial = db.execute("SELECT clip_id,scheduled_at FROM jobs WHERE lane='trial' AND scheduled_at IS NOT NULL").fetchall()
+    same = [r for r in main if r['clip_id'] in ids[:3]]
+    assert len(same) >= 2
+    assert all(b['scheduled_at'] - a['scheduled_at'] >= 6.5*86400 for a, b in zip(same, same[1:]))  # a week apart by calendar day
+    assert ids[3] not in {r['clip_id'] for r in main}           # its song is not known yet
+    assert {r['clip_id'] for r in trial} >= set(ids[:3])        # Trial Reels may repeat a song

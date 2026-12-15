@@ -88,6 +88,7 @@ def save_provider(custom, base_url, key):
         else:
             db.execute("DELETE FROM secrets WHERE name='caption_provider'")
         db.execute("INSERT OR REPLACE INTO runtime VALUES('caption_retry_at','0')")
+        db.execute("DELETE FROM runtime WHERE key LIKE 'ai_cooldown:%'")
         event('Caption provider settings updated.', db=db)
 
 
@@ -409,28 +410,175 @@ def frames(clip_id, which=(0, 1, 2)):
     return out
 
 
-def complete(s, active, system, content, schema=CAPTION_SCHEMA, name='reelflow_caption', *, timeout=90):
-    """One chat completion, with provider failures turned into CaptionError."""
+def _post(active, model, system, content, schema, name, timeout):
+    """One request to one model. Returns the response JSON or raises CaptionError (with .status)."""
     try:
         with httpx.Client(timeout=timeout) as client:
             response = client.post(active.base_url+'/chat/completions', headers={'Authorization': 'Bearer '+active.key},
-                json={'model': s['ai_model'], 'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': content}],
-                      **request_options(s['ai_model'], schema, name, base_url=active.base_url)})
+                json={'model': model, 'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': content}],
+                      **request_options(model, schema, name, base_url=active.base_url)})
     except httpx.TimeoutException:
-        raise CaptionError('Caption provider timed out. The clip is held and will be retried.', 60) from None
+        error = CaptionError('Caption provider timed out. The clip is held and will be retried.', 60)
+        error.status = 'timeout'
+        raise error from None
     except httpx.HTTPError:
-        raise CaptionError('Could not reach the caption provider. Check the connection; the clip is held for retry.', 60) from None
+        error = CaptionError('Could not reach the caption provider. Check the connection; the clip is held for retry.', 60)
+        error.status = 'network'
+        raise error from None
     if not response.is_success:
-        raise provider_error(response.status_code)
+        error = provider_error(response.status_code)
+        error.status = response.status_code
+        try:
+            body = response.text[:2000].lower()
+        except Exception:
+            body = ''
+        error.quota = response.status_code in (402, 429) or any(w in body for w in (
+            'quota', 'limit', 'exhausted', 'insufficient', 'credit', 'usage', 'rate'))
+        raise error
     try:
         return response.json()
     except ValueError:
-        raise CaptionError('Caption provider returned a non-JSON response. Check the provider endpoint and retry.', 60) from None
+        error = CaptionError('Caption provider returned a non-JSON response. Check the provider endpoint and retry.', 60)
+        error.status = 'invalid'
+        raise error from None
+
+
+def backup_provider(db=None):
+    """The optional second connection used by the backup models, or None."""
+    saved = secret('caption_backup_provider', db=db) if db is not None else secret('caption_backup_provider')
+    if not saved:
+        return None
+    data = json.loads(saved)
+    return Provider(data['base_url'], data['key'], custom=True)
+
+
+def save_backup_provider(base_url, key):
+    with connect(True) as db:
+        if not base_url.strip():
+            db.execute("DELETE FROM secrets WHERE name='caption_backup_provider'")
+        else:
+            base_url = normalize_base(base_url)
+            key = key.strip()
+            current = backup_provider(db)
+            if key and (len(key) > 1000 or any(not 33 <= ord(ch) <= 126 for ch in key)):
+                raise CaptionError('Enter a valid API key without spaces or line breaks.')
+            if not key:
+                if not current or current.base_url != base_url:
+                    raise CaptionError('Enter an API key for the backup connection.')
+                key = current.key
+            secret('caption_backup_provider', json.dumps({'base_url': base_url, 'key': key}), db=db)
+        db.execute("INSERT OR REPLACE INTO runtime VALUES('caption_retry_at','0')")
+        db.execute("DELETE FROM runtime WHERE key LIKE 'ai_cooldown:%'")
+        event('Backup caption connection updated.', db=db)
+
+
+def model_lines(text):
+    out = []
+    for line in re.split(r'[\n,]+', text or ''):
+        line = line.strip()
+        if line and len(line) <= 200 and line not in out:
+            out.append(line)
+    return out[:8]
+
+
+def routes(s, active=None):
+    """Every (connection, model) to try, in order: the main model, its backups, then the backup connection's."""
+    active = active or provider()
+    plan = []
+
+    def add(conn, model):
+        if conn and conn.key and model and (conn.base_url, model) not in [(p.base_url, m) for p, m in plan]:
+            plan.append((conn, model))
+            # OpenRouter-style IDs (google/gemini-…) do not exist on a CLIProxyAPI or similar proxy.
+            if conn.base_url != OPENROUTER_BASE and '/' in model:
+                add(conn, model.split('/', 1)[1])
+    add(active, s.get('ai_model', ''))
+    for model in model_lines(s.get('ai_fallback_models', '')):
+        add(active, model)
+    backup = backup_provider()
+    for model in model_lines(s.get('ai_backup_models', '')):
+        add(backup, model)
+    return plan
+
+
+def route_key(conn, model):
+    import hashlib
+    return 'ai_cooldown:' + hashlib.sha256((conn.base_url+'|'+model).encode()).hexdigest()[:20]
+
+
+def route_status(s):
+    """For Settings: each model in the chain and whether it is resting after a failure."""
+    now = time.time()
+    out = []
+    for conn, model in routes(s):
+        raw = runtime(route_key(conn, model)) or ''
+        until, _, reason = raw.partition('|')
+        try:
+            until = float(until or 0)
+        except ValueError:
+            until = 0
+        out.append({'model': model, 'base_url': conn.base_url, 'resting_until': until if until > now else 0,
+                    'reason': reason if until > now else ''})
+    return out
+
+
+used_model = ''
+
+
+def complete(s, active, system, content, schema=CAPTION_SCHEMA, name='reelflow_caption', *, timeout=90):
+    """One chat completion. When a model fails or runs out of quota it rests for a few hours and the
+    next model in the chain answers instead, so one exhausted subscription never stops captions."""
+    global used_model
+    now = time.time()
+    chain = routes(s, active)
+    if not chain:
+        raise CaptionError('Connect an AI provider and choose a model, or write a caption manually.')
+    rest_hours = max(0.25, min(24, float(s.get('ai_retry_hours') or 3)))
+    last, waits = None, []
+    for conn, model in chain:
+        key = route_key(conn, model)
+        try:
+            until = float((runtime(key) or '0').partition('|')[0] or 0)
+        except ValueError:
+            until = 0
+        if until > now:
+            waits.append(until - now)
+            continue
+        try:
+            data = _post(conn, model, system, content, schema, name, timeout)
+        except CaptionError as exc:
+            last = exc
+            status = getattr(exc, 'status', None)
+            # Out of quota (a subscription's usage window, credit, rate limit): rest for hours.
+            # Anything else keeps the provider's own short retry.
+            rest = rest_hours*3600 if getattr(exc, 'quota', False) else exc.retry_after
+            runtime(key, f'{now+rest}|{exc}')
+            waits.append(rest)
+            if len(chain) > 1:
+                event(f'AI model {model} failed ({exc}). Trying the next model; {model} is retried in {fmt_wait(rest)}.', 'warning')
+            continue
+        if runtime(key):
+            runtime(key, '0')
+        used_model = model
+        return data
+    wait = max(60, min(waits)) if waits else 1800
+    message = str(last) if last else 'Every AI model is resting after a failure.'
+    if len(chain) > 1:
+        message = (f'All {len(chain)} AI models are unavailable ({message}). '
+                   f'Reelflow tries again in {fmt_wait(wait)}; add backup models in Settings → Captions.')
+    raise CaptionError(message, wait)
+
+
+def fmt_wait(seconds):
+    seconds = int(seconds)
+    if seconds >= 3600:
+        return f'{seconds/3600:.1f} hours'.replace('.0 ', ' ')
+    return f'{max(1, round(seconds/60))} minutes'
 
 
 def require_provider(s):
     active = provider()
-    if not active.key or not s['ai_model']:
+    if not routes(s, active):
         raise CaptionError('Connect an AI provider and choose a model, or write a caption manually.')
     return active
 
@@ -527,7 +675,7 @@ def caption_pending():
     def save_caption(clip, caption, category):
         with connect(True) as db:
             db.execute("UPDATE clips SET caption=?,category=?,status='ready',caption_source=?,error='' WHERE id=? AND status IN ('captioning','needs_caption')",
-                       (caption, category, s['ai_model'], clip['id']))
+                       (caption, category, used_model or s['ai_model'], clip['id']))
             event('Caption ready: '+clip['name'], db=db)
 
     def handle_error(clip, exc):

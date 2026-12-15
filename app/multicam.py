@@ -16,6 +16,7 @@ operator's notes into engine settings, progress, and delivery of the clips into 
 full edit to YouTube when it fits).
 """
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -43,7 +44,18 @@ MAX_FILE = 200*1024**3
 MARGIN = 512*1024**2     # Free space to keep on the drive beyond the uploads themselves.
 PACE = {'chilled': 1.35, 'balanced': 1.0, 'energetic': 0.72}
 CLIP_COUNTS = (-1, 0, 6, 12, 20, 30)   # -1 = no clips, 0 = as many as the music offers
+# Social clip shape. 'auto' follows the main camera: landscape cameras make 16:9 clips (no bars, no blurred
+# fill); each platform shows them its own way, and YouTube Shorts gets its own vertical copy at upload.
+SHAPES = {'auto': None, '9:16': '9:16', '16:9': '16:9', '1:1': '1:1', '4:5': '4:5'}
+KEEP_SOURCES = 30*86400  # Camera files stay this long after the last render, so an edit can be redone.
+# What each deliverable depends on: change only clip settings and the full edit is left alone, and the other way round.
+FULL_KEYS = ('audio', 'cameras', 'main', 'pace', 'quality', 'trim_talk', 'remove_ranges', 'notes', 'seed', 'offsets')
+CLIP_KEYS = ('audio', 'cameras', 'main', 'pace', 'looks', 'clips', 'shape', 'favourites', 'notes', 'seed', 'offsets',
+             'trim_talk', 'remove_ranges')
 ACTIVE = ('queued', 'running', 'cancelling')
+FINISHED = ('done', 'failed', 'cancelled', 'interrupted')
+REDO_FIELDS = ('clips', 'full', 'youtube', 'queue', 'mode', 'pace', 'looks', 'quality', 'notes', 'trim_talk',
+               'remove_ranges', 'shape', 'favourites', 'offsets', 'main')
 STALE = 25               # Seconds without new bytes before an upload shows as paused.
 CLIENT = re.compile(r'[A-Za-z0-9-]{8,48}')
 _lock = threading.Lock()
@@ -113,6 +125,8 @@ def public(row):
     job['config'] = json.loads(job['config'] or '{}')
     job['result'] = json.loads(job['result'] or '{}')
     job['log'] = (job['log'] or '').splitlines()[-12:]
+    if job['status'] in FINISHED:
+        job['sources'] = not missing_sources(job['id'], job['config']) if job['config'].get('audio') else False
     if job['status'] == 'draft':
         try:
             files = entries(job['id'])
@@ -128,6 +142,10 @@ def public(row):
 
 
 def jobs():
+    try:
+        prune_sources()
+    except OSError:
+        pass
     with connect() as db:
         return [public(r) for r in db.execute('SELECT * FROM multicam_jobs ORDER BY created_at DESC LIMIT 30')]
 
@@ -749,8 +767,27 @@ def validate(job_id, raw):
         remove_ranges.append((a, b))
     if len(remove_ranges) > 100:
         raise ValueError('Use at most 100 spoken ranges.')
+    favourites = []
+    for value in (raw.get('favourites') or [])[:40]:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < 48*3600:
+            raise ValueError('Each favourite moment needs a time inside the set.')
+        if all(abs(value - f) >= 5 for f in favourites):
+            favourites.append(round(float(value), 2))
+    offsets = {}
+    names = {clip['upload'] if 'upload' in clip else clip['source'] for cam in clean for clip in cam['clips']}
+    for name, value in (raw.get('offsets') or {}).items() if isinstance(raw.get('offsets'), dict) else ():
+        if name not in names:
+            continue  # a clip that is no longer in the edit
+        if value is None or value == '':
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not -3600 <= value < 48*3600:
+            raise ValueError('Line a clip up with a time inside the set, such as 12:30.')
+        offsets[name] = round(float(value), 3)
+    seed = raw.get('seed')
     options = {
         'audio': audio, 'cameras': clean, 'main': main, 'clips': count, 'full': full,
+        'shape': raw.get('shape') if raw.get('shape') in SHAPES else 'auto',
+        'favourites': sorted(favourites), 'offsets': offsets,
         'youtube': bool(raw.get('youtube', True)) and full, 'queue': queue,
         'mode': raw.get('mode') if raw.get('mode') in ('mix', 'next') else 'mix',
         'pace': raw.get('pace') if raw.get('pace') in PACE else 'balanced',
@@ -758,9 +795,9 @@ def validate(job_id, raw):
         'quality': raw.get('quality') if raw.get('quality') in ('1080', '2160') else '1080',
         'notes': str(raw.get('notes') or '').strip()[:2000],
         'trim_talk': bool(raw.get('trim_talk', True)), 'remove_ranges': remove_ranges,
-        'seed': secrets.randbelow(10**6),
+        'seed': seed if type(seed) is int and 0 <= seed < 10**6 else secrets.randbelow(10**6),
     }
-    if not options['full'] and options['clips'] < 0:
+    if not options['full'] and options['clips'] < 0 and not options['favourites']:
         raise ValueError('Make a full edit, social clips or both.')
     return options
 
@@ -918,7 +955,28 @@ def output_name(name):
     return clean if clean and clean[0].isalnum() else 'Multicam edit'
 
 
-def command(job_id, options, cameras, guide, workdir, name, breaks=()):
+def clip_shape(options, cameras):
+    """The social clip shape: what the person chose, or the main camera's own shape."""
+    if SHAPES.get(options.get('shape')):
+        return SHAPES[options['shape']]
+    order = [cameras[options['main']]] + [cam for i, cam in enumerate(cameras) if i != options['main']]
+    for cam in order:
+        for path in cam['paths']:
+            probe = inspect(Path(path), 'video')
+            if probe.get('width') and probe.get('height'):
+                ratio = probe['width'] / probe['height']
+                return '16:9' if ratio > 1.2 else '9:16' if ratio < 0.85 else '1:1'
+    return '9:16'
+
+
+def signature(options, keys):
+    return hashlib.sha256(json.dumps({k: options.get(k) for k in keys}, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def command(job_id, options, cameras, guide, workdir, name, breaks=(), *, full=None, clips=None, shape='9:16',
+            at=lambda t: t):
+    full = options['full'] if full is None else full
+    clips = (options['clips'] >= 0 or bool(options.get('favourites'))) if clips is None else clips
     project = {'cameras': [{'id': cam['id'], 'label': cam['label'],
                             'clips': [{'path': path, 'framing': {'mode': 'fit'}} for path in cam['paths']]}
                            for cam in cameras],
@@ -931,14 +989,23 @@ def command(job_id, options, cameras, guide, workdir, name, breaks=()):
             '--main-camera', main, '--seed', str(options['seed']), '--cut-scale', f'{max(0.3, min(3.0, scale)):.3f}',
             '--resolution', options['quality'], '--fps', '30', '--preset', 'veryfast', '--crf', '20',
             '--encoder', 'auto' if settings()['gpu_mode'] == 'auto' else 'software', '--planner', 'smart', '--vision', 'auto', '--engine', '2',
-            '--no-clip-alternatives', '--clip-aspect', '9:16', '--clip-resolution', '1080', '--clip-framing', 'smart',
+            '--no-clip-alternatives', '--clip-aspect', shape, '--clip-resolution', '1080', '--clip-framing', 'smart',
             '--clip-filters', options['looks'], '--clip-fade', '0.08', '--overwrite']
     if 'main_share' in guide:
         args += ['--main-share', str(guide['main_share'])]
-    if options['clips'] >= 0:
-        args += ['--clips', '30', '--clip-count', str(options['clips'])]
-    if not options['full']:
+    if clips:
+        args += ['--clips', '30', '--clip-count', str(max(0, options['clips']))]
+        if options['clips'] < 0:
+            args += ['--favourites-only']
+        for moment in options.get('favourites') or []:
+            args += ['--favourite', f'{at(moment):.3f}']
+    if not full:
         args += ['--clips-only']
+    paths = {Path(p).name: p for cam in cameras for p in cam['paths']}
+    for name_, heard in (options.get('offsets') or {}).items():
+        path = paths.get(Path(name_).name)
+        if path:
+            args += ['--offset', f'{path}={at(heard) if heard >= 0 else heard:.3f}']
     if options.get('trim_talk'):
         args += ['--auto-trim-talk']
     for a, b in list(options.get('remove_ranges', [])) + list(breaks):
@@ -1052,9 +1119,54 @@ def shift_guide(guide, at):
     return guide
 
 
+def heard_of(report):
+    """The inverse of timeline(): a time on the joined file as people hear it (parts back to back)."""
+    parts = report['parts']
+
+    def back(t):
+        heard = 0.0
+        for index, part in enumerate(parts):
+            if t < part['start'] + part['duration'] or index == len(parts) - 1:
+                return round(heard + min(max(0.0, t - part['start']), part['duration']), 3)
+            heard += part['duration']
+        return t
+    return back
+
+
+def engine_report(out, base):
+    path = out/'Project files'/base/'Report.json'
+    return json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
+
+
+def make_preview(job_id, source, kind):
+    """A small copy to scrub through and mark favourite moments: the full edit, or the mix when there is none."""
+    target = job_dir(job_id)/('preview.mp4' if kind == 'video' else 'preview.m4a')
+    temp = target.with_name('.'+target.name)
+    if kind == 'video':
+        args = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-i', str(source), '-map', '0:v:0', '-map', '0:a:0?',
+                '-vf', 'scale=-2:360', '-r', '24', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '30',
+                '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', '-f', 'mp4', str(temp)]
+    else:
+        args = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y']
+        for path in source:
+            args += ['-i', str(path)]
+        args += ['-filter_complex', ''.join(f'[{i}:a:0]' for i in range(len(source))) + f'concat=n={len(source)}:v=0:a=1[a]',
+                 '-map', '[a]', '-ac', '2', '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', '-f', 'mp4', str(temp)]
+    try:
+        subprocess.run(args, capture_output=True, timeout=4*3600, check=True)
+        os.replace(temp, target)
+    except (OSError, subprocess.SubprocessError):
+        temp.unlink(missing_ok=True)
+        return None
+    other = job_dir(job_id)/('preview.m4a' if kind == 'video' else 'preview.mp4')
+    other.unlink(missing_ok=True)
+    return target.name
+
+
 def run(job_id):
     row = get(job_id)
     options = json.loads(row['config'])
+    previous = json.loads(row['result'] or '{}')
     workdir = job_dir(job_id)
     update(job_id, status='running', stage='Getting ready', progress=0.01, message='')
     joined = workdir/'mix.wav'
@@ -1063,8 +1175,19 @@ def run(job_id):
         parts = [resolve(job_id, ref) for ref in audio_refs]
         cameras = [{'id': chr(65+i), 'label': cam['label'], 'paths': [str(resolve(job_id, clip)) for clip in cam['clips']]}
                    for i, cam in enumerate(camera_refs)]
+        signatures = {'full': signature(options, FULL_KEYS), 'clips': signature(options, CLIP_KEYS)}
+        before = previous.get('signatures') or {}
+        want_clips = options['clips'] >= 0 or bool(options.get('favourites'))
+        # A redo renders only what the change affects; the rest of the last result stays as it is.
+        redo_full = bool(options['full']) and not (before.get('full') == signatures['full'] and previous.get('full'))
+        redo_clips = want_clips and not (before.get('clips') == signatures['clips'] and previous.get('clips'))
+        if previous and not redo_full and not redo_clips:
+            result = {**previous, 'signatures': signatures, 'sources_until': time.time() + KEEP_SOURCES}
+            update(job_id, status='done', stage='Finished', progress=1, result=json.dumps(result),
+                   message='Nothing needed redoing: these settings make the same edit as last time.')
+            return
         progress = Progress(job_id)
-        breaks, report, at = [], None, (lambda t: t)
+        breaks, report, at, back = [], None, (lambda t: t), (lambda t: t)
         if len(parts) > 1:
             update(job_id, stage=f'Joining {len(parts)} audio parts')
             report_path = workdir/'parts.json'
@@ -1082,7 +1205,7 @@ def run(job_id):
             if proc.returncode or not report_path.is_file():
                 raise RuntimeError(failure(progress, 'Joining the audio parts failed. Check the log below.'))
             report = json.loads(report_path.read_text(encoding='utf-8'))
-            breaks, at = report['silences'], timeline(report)
+            breaks, at, back = report['silences'], timeline(report), heard_of(report)
             options['_audio'] = joined
             heard = sum(p['duration'] for p in report['parts'])
         else:
@@ -1093,7 +1216,9 @@ def run(job_id):
         guide = shift_guide(guidance(options, [{'id': cam['id'], 'label': cam['label']} for cam in cameras], heard), at)
         name = output_name(row['name'])
         shutil.rmtree(workdir/'out', ignore_errors=True)
-        args = command(job_id, options, cameras, guide, workdir, name, breaks)
+        shape = clip_shape(options, cameras) if redo_clips else previous.get('shape', '9:16')
+        args = command(job_id, options, cameras, guide, workdir, name, breaks,
+                       full=redo_full, clips=redo_clips, shape=shape, at=at)
         proc = launch(args)
         cancelled = follow(proc, job_id, progress)
         progress.save()
@@ -1102,10 +1227,39 @@ def run(job_id):
             return
         if proc.returncode:
             raise RuntimeError(failure(progress, 'The editing engine stopped unexpectedly. Check the log below.'))
-        result = deliver(job_id, row['name'], options, workdir/'out', name, guide)
+        engine = engine_report(workdir/'out', name)
+        # The preview is what people scrub to mark favourite moments, so it is made before the full edit moves on.
+        timing = {'removed': sorted(engine.get('removed_ranges') or []), 'parts': report['parts'] if report else None}
+        preview = previous.get('preview')
+        full_file = (engine.get('outputs') or {}).get('video')
+        if redo_full and full_file and Path(full_file).is_file():
+            update(job_id, stage='Making a preview to scrub through')
+            preview = {'file': make_preview(job_id, full_file, 'video'), 'kind': 'video', **timing}
+        elif not preview or not (workdir/(preview.get('file') or '-')).is_file():
+            update(job_id, stage='Making a preview to scrub through')
+            preview = {'file': make_preview(job_id, parts, 'audio'), 'kind': 'audio', 'removed': [], 'parts': None}
+        update(job_id, stage='Adding the clips to the library')
+        result = deliver(job_id, row['name'], options, workdir/'out', name, guide, previous=previous,
+                         full_done=redo_full, clips_done=redo_clips)
         close = lambda r: any(abs(r[0]-a) < 0.01 and abs(r[1]-b) < 0.01 for a, b in breaks)
         result['removed_ranges'] = [r for r in result.get('removed_ranges', []) if not close(r)]
         result['skipped'] = progress.skipped
+        names = {Path(p).name: (cam['label'], Path(p)) for cam in cameras for p in cam['paths']}
+        result['sync'] = [{'name': Path(s['source_path']).name, 'camera': s.get('label') or s.get('angle'),
+                           'start': back(max(0.0, s['coverage_start_seconds'])), 'end': back(s['coverage_end_seconds']),
+                           'offset': back(s['offset_seconds']) if s['offset_seconds'] >= 0 else round(s['offset_seconds'], 3),
+                           'method': s.get('method'), 'anchors': s.get('matched_anchors')} for s in engine.get('sync') or []]
+        result['missed'] = []
+        for line in progress.skipped:
+            file, _, reason = line.partition(': ')
+            if file in names:
+                result['missed'].append({'name': file, 'camera': names[file][0], 'reason': reason})
+        result['preview'] = preview if preview and preview.get('file') else None
+        result['signatures'] = signatures
+        result['shape'] = shape
+        result['sources_until'] = time.time() + KEEP_SOURCES
+        result['rendered'] = {'full': redo_full, 'clips': redo_clips}
+        result['runs'] = previous.get('runs', 1 if previous else 0) + 1
         if report:
             result['parts'] = len(report['parts'])
             result['breaks'] = [g['seconds'] for g in report['gaps']]
@@ -1142,75 +1296,285 @@ def summary(result):
     return note[0].upper() + note[1:]
 
 
-def deliver(job_id, name, options, out, base, guide):
-    """Move the rendered clips into the library and the full edit to YouTube or the download slot."""
+STAMP = re.compile(r' - (?:(\d+)h)?(\d+)m(\d+)s - ')
+
+
+def window(clip):
+    """Where a delivered clip sits in the mix. Older results only carry it in the file name."""
+    if clip.get('start') is not None:
+        return float(clip['start']), float(clip.get('end') or clip['start'] + (clip.get('duration') or 15))
+    match = STAMP.search(clip.get('name') or '')
+    if not match:
+        return None
+    h, m, s = (int(v or 0) for v in match.groups())
+    start = h*3600 + m*60 + s
+    return float(start), start + float(clip.get('duration') or 15)
+
+
+def pair_clips(new, old):
+    """Each new clip takes over the old clip covering the same moment, so a redo replaces instead of adding."""
+    pairs, taken = {}, set()
+    scored = []
+    for i, clip in enumerate(new):
+        a = window(clip)
+        for j, previous in enumerate(old):
+            b = window(previous)
+            if not a or not b or not previous.get('id'):
+                continue
+            overlap = min(a[1], b[1]) - max(a[0], b[0])
+            union = max(a[1], b[1]) - min(a[0], b[0])
+            if overlap > 0 and overlap/union >= 0.4:
+                scored.append((overlap/union, i, j))
+    for _, i, j in sorted(scored, reverse=True):
+        if i not in pairs and j not in taken:
+            pairs[i] = j
+            taken.add(j)
+    return pairs
+
+
+def publishing_now(db, clip_id):
+    return db.execute("SELECT 1 FROM jobs WHERE clip_id=? AND status IN ('publishing','uncertain')", (clip_id,)).fetchone()
+
+
+def ever_posted(db, clip_id):
+    return (db.execute("SELECT 1 FROM jobs WHERE clip_id=? AND status IN ('published','publishing','uncertain')", (clip_id,)).fetchone()
+            or db.execute("SELECT 1 FROM youtube_jobs WHERE kind='short' AND source_key=? AND status IN ('uploaded','uploading')", (clip_id,)).fetchone()
+            or db.execute("SELECT 1 FROM tiktok_jobs WHERE clip_id=? AND status IN ('published','processing')", (clip_id,)).fetchone())
+
+
+def place_file(source, folder):
+    """Move a render into the library folder. The intake scanner is told first, so it never imports it as new footage."""
+    target = folder/source.name
+    with connect(True) as db:
+        db.execute('INSERT OR REPLACE INTO files VALUES(?,?,?,?,1)', (str(target), 0, 0, time.time()))
+    os.replace(source, target)
+    with connect(True) as db:
+        db.execute('INSERT OR REPLACE INTO files VALUES(?,?,?,?,1)', (str(target), target.stat().st_size, target.stat().st_mtime, time.time()))
+    return target
+
+
+def deliver(job_id, name, options, out, base, guide, previous=None, full_done=True, clips_done=True):
+    """Move the rendered clips into the library and the full edit to YouTube or the download slot.
+
+    On a redo the clips replace the earlier ones at the same moments (same library clip, so its caption,
+    queue slot and posting history stay), clips that are no longer wanted leave the queue, and the full
+    edit replaces its YouTube draft instead of adding a second one."""
     from . import media
-    report_path = out/'Project files'/base/'Report.json'
-    report = json.loads(report_path.read_text(encoding='utf-8')) if report_path.exists() else {}
+    previous = previous or {}
+    report = engine_report(out, base)
     music = report.get('music') or {}
-    removed_ranges = report.get('removed_ranges') or []
     result = {'clips': [], 'queued': False, 'full': None, 'youtube': False, 'guide': guide.get('summary', ''),
-              'bpm': music.get('bpm'), 'drops': len(music.get('drops') or []),
-              'removed_ranges': removed_ranges}
-    clips = [clip for clip in report.get('clips', []) if clip.get('rendered') and Path(clip.get('path', '')).is_file()]
-    if clips and options['queue']:
+              'bpm': music.get('bpm') or previous.get('bpm'), 'drops': len(music.get('drops') or []) or previous.get('drops', 0),
+              'removed_ranges': report.get('removed_ranges') or [], 'replaced': 0, 'added': 0, 'retired': 0}
+    if not clips_done:
+        for key in ('clips', 'queued', 'batch'):
+            if key in previous:
+                result[key] = previous[key]
+    clips = [clip for clip in report.get('clips', []) if clip.get('rendered') and Path(clip.get('path', '')).is_file()] if clips_done else []
+    if clips_done and options['queue']:
         token = secrets.token_hex(8)
         folder = c.DATA/'uploads'/token
         folder.mkdir(parents=True, exist_ok=True)
-        batch = 'upload:'+token
+        batch = previous.get('batch') or 'upload:'+token
         with connect(True) as db:
             db.execute('INSERT OR IGNORE INTO intake_batches(id,name,mode,created_at,kind) VALUES(?,?,?,?,?)',
                        (batch, name+' · multicam', options['mode'], time.time(), 'performance'))
-        for clip in clips:
+            db.execute('UPDATE intake_batches SET mode=? WHERE id=?', (options['mode'], batch))
+        old = [c_ for c_ in previous.get('clips') or [] if c_.get('id')]
+        pairs = pair_clips(clips, old)
+        kept = set()
+        for index, clip in enumerate(clips):
             source = Path(clip['path'])
-            target = folder/source.name
-            os.replace(source, target)
-            clip_id = media.digest(target)
             note = f"{clip.get('title') or 'Highlight'} from a multicam edit of {name}"
             if clip.get('bars'):
                 note += f", {clip['bars']} bars"
             note += '.' + (' ' + options['notes'] if options['notes'] else '')
+            entry = {'title': clip.get('title'), 'kind': clip.get('kind'), 'duration': clip.get('duration'),
+                     'look': clip.get('look'), 'lead': clip.get('lead_camera'), 'start': clip.get('start'),
+                     'end': clip.get('end'), 'favourite': bool(clip.get('favourite'))}
+            earlier = old[pairs[index]]['id'] if index in pairs else None
+            with connect() as db:
+                row = db.execute('SELECT * FROM clips WHERE id=?', (earlier,)).fetchone() if earlier else None
+                busy = bool(row) and bool(publishing_now(db, earlier))
+            if row and busy:
+                # Instagram is fetching the old file this minute: keep it, and do not add a second copy.
+                source.unlink(missing_ok=True)
+                kept.add(earlier)
+                result['clips'].append({**entry, 'id': earlier, 'name': row['name']})
+                continue
+            target = place_file(source, folder)
+            key = media.digest(target)
+            if row:
+                with connect(True) as db:
+                    db.execute("""UPDATE clips SET source=?,name=?,source_key=?,media_version=?,audio_state=0,audio_fp=NULL,
+                        status=CASE WHEN status IN ('error','processing') THEN 'processing' ELSE status END,error='' WHERE id=?""",
+                               (str(target), target.name, key, media.REBUILD_REQUESTED, earlier))
+                    db.execute('DELETE FROM song_matches WHERE a=? OR b=?', (earlier, earlier))
+                old_source = Path(row['source'])
+                if old_source != target and old_source.is_relative_to(c.DATA/'uploads') and old_source.is_file():
+                    old_source.unlink(missing_ok=True)
+                kept.add(earlier)
+                result['replaced'] += 1
+                result['clips'].append({**entry, 'id': earlier, 'name': target.name})
+                continue
             with connect(True) as db:
-                if not db.execute('SELECT 1 FROM clips WHERE id=?', (clip_id,)).fetchone():
+                if not db.execute('SELECT 1 FROM clips WHERE id=?', (key,)).fetchone():
                     db.execute("""INSERT INTO clips(id,name,source,created_at,status,notes,batch)
-                        VALUES(?,?,?,?,'processing',?,?)""", (clip_id, target.name, str(target), time.time(), note[:3000], batch))
-                db.execute('INSERT OR REPLACE INTO files VALUES(?,?,?,?,1)', (str(target), target.stat().st_size, target.stat().st_mtime, time.time()))
-            result['clips'].append({'id': clip_id, 'name': target.name, 'title': clip.get('title'), 'kind': clip.get('kind'),
-                                    'duration': clip.get('duration'), 'look': clip.get('look'), 'lead': clip.get('lead_camera')})
+                        VALUES(?,?,?,?,'processing',?,?)""", (key, target.name, str(target), time.time(), note[:3000], batch))
+            result['added'] += 1
+            result['clips'].append({**entry, 'id': key, 'name': target.name})
+        # Earlier clips this render no longer makes leave the queue, unless they were already posted somewhere.
+        # A render that made no clips at all retires nothing: that is a problem to look at, not a new plan.
+        for clip in (old if clips else []):
+            if clip['id'] in kept:
+                continue
+            with connect(True) as db:
+                if ever_posted(db, clip['id']):
+                    continue
+                if db.execute("UPDATE clips SET disabled=1,error=? WHERE id=? AND disabled=0",
+                              ('Replaced when the multicam edit was redone.', clip['id'])).rowcount:
+                    db.execute("DELETE FROM jobs WHERE clip_id=? AND status IN ('queued','retry','failed','rejected')", (clip['id'],))
+                    db.execute("DELETE FROM youtube_jobs WHERE kind='short' AND source_key=? AND status IN ('draft','queued','failed')", (clip['id'],))
+                    db.execute("DELETE FROM tiktok_jobs WHERE clip_id=? AND status IN ('draft','queued','failed')", (clip['id'],))
+                    result['retired'] += 1
         result['queued'] = True
-    else:
+        result['batch'] = batch
+    elif clips_done:
         result['clips'] = [{'name': Path(clip['path']).name, 'title': clip.get('title'), 'duration': clip.get('duration'),
-                            'look': clip.get('look')} for clip in clips]
+                            'look': clip.get('look'), 'start': clip.get('start'), 'end': clip.get('end'),
+                            'favourite': bool(clip.get('favourite'))} for clip in clips]
+    if not full_done:
+        for key in ('full', 'youtube', 'youtube_job_id', 'youtube_note'):
+            if key in previous:
+                result[key] = previous[key]
+        return result
     video = (report.get('outputs') or {}).get('video')
     full = Path(video) if video else None
     if options['full'] and full and full.is_file():
         result['full'] = full.name
         if options['youtube']:
-            from . import youtube as yt
-            length = media.video_info(full)[0]
-            target = c.DATA/'uploads'/media.YOUTUBE_SET_FOLDER/(job_id[:10]+'-'+full.name)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if 0 < length <= 12*3600 and 0 < full.stat().st_size <= yt.MAX_SET_BYTES:
-                key = media.digest(full)
-                with connect(True) as db:
-                    existing = db.execute("SELECT id FROM youtube_jobs WHERE kind='set' AND source_key=?", (key,)).fetchone()
-                    if existing:
-                        result['youtube_job_id'] = existing['id']
-                    else:
-                        os.replace(full, target)
-                        st = target.stat()
-                        result['youtube_job_id'] = yt.add_draft(db,yt.preferences(db),'set',key,full.name,length,
-                            path=str(target),stamp=yt.source_stamp(st))
-                        db.execute('INSERT OR REPLACE INTO files VALUES(?,?,?,?,1)',
-                                   ('youtube:'+str(target), st.st_size, st.st_mtime, time.time()))
-                result['youtube'] = True
-            else:
-                result['youtube_note'] = 'This render exceeds YouTube’s duration or file size limit. Download it from Multicam.'
-    # Uploaded sources are large and no longer needed once everything is delivered.
-    if (job_dir(job_id)/'inputs').is_dir():
-        shutil.rmtree(job_dir(job_id)/'inputs', ignore_errors=True)
-        (job_dir(job_id)/'inputs').mkdir()
+            deliver_youtube(job_id, full, previous, result)
     return result
+
+
+def deliver_youtube(job_id, full, previous, result):
+    """Queue the full edit for YouTube. A redo replaces the source of the earlier draft when it has not
+    been uploaded yet, so the channel never gets the same set twice."""
+    from . import media
+    from . import youtube as yt
+    length = media.video_info(full)[0]
+    if not (0 < length <= 12*3600 and 0 < full.stat().st_size <= yt.MAX_SET_BYTES):
+        result['youtube_note'] = 'This render exceeds YouTube’s duration or file size limit. Download it from Multicam.'
+        return
+    key = media.digest(full)
+    folder = c.DATA/'uploads'/media.YOUTUBE_SET_FOLDER
+    folder.mkdir(parents=True, exist_ok=True)
+    with connect(True) as db:
+        existing = db.execute("SELECT id FROM youtube_jobs WHERE kind='set' AND source_key=?", (key,)).fetchone()
+        earlier = db.execute('SELECT * FROM youtube_jobs WHERE id=?', (previous.get('youtube_job_id'),)).fetchone() \
+            if previous.get('youtube_job_id') else None
+    if existing:
+        result['youtube'], result['youtube_job_id'] = True, existing['id']
+        return
+    reuse = earlier and earlier['status'] in ('draft', 'queued', 'failed', 'invalid') and not earlier['video_id']
+    target = folder/(job_id[:10]+'-'+full.name)
+    if earlier and not reuse:
+        # The earlier version is on YouTube (or on its way): this one becomes a new draft beside it.
+        target = target.with_name(f'{job_id[:10]}-{int(time.time())}-{full.name}')
+    with connect(True) as db:
+        db.execute('INSERT OR REPLACE INTO files VALUES(?,?,?,?,1)', ('youtube:'+str(target), 0, 0, time.time()))
+    os.replace(full, target)
+    st = target.stat()
+    with connect(True) as db:
+        db.execute('INSERT OR REPLACE INTO files VALUES(?,?,?,?,1)', ('youtube:'+str(target), st.st_size, st.st_mtime, time.time()))
+        if reuse:
+            db.execute("""UPDATE youtube_jobs SET source_key=?,source_path=?,source_name=?,duration=?,source_stamp=?,
+                error='',status=CASE WHEN status IN ('failed','invalid') THEN 'draft' ELSE status END,
+                total_bytes=0,uploaded_bytes=0,attempts=0,next_attempt=0 WHERE id=?""",
+                       (key, str(target), full.name, length, yt.source_stamp(st), earlier['id']))
+            old_path = Path(earlier['source_path'] or '')
+            if earlier['source_path'] and old_path != target and old_path.is_file() and old_path.is_relative_to(c.DATA/'uploads'):
+                old_path.unlink(missing_ok=True)
+            result['youtube_job_id'] = earlier['id']
+            result['youtube_replaced'] = True
+        else:
+            result['youtube_job_id'] = yt.add_draft(db, yt.preferences(db), 'set', key, full.name, length,
+                                                    path=str(target), stamp=yt.source_stamp(st))
+    result['youtube'] = True
+
+
+def clock(seconds):
+    seconds = int(round(seconds))
+    return f'{seconds//3600}:{seconds%3600//60:02d}:{seconds%60:02d}'
+
+
+def missing_sources(job_id, options):
+    try:
+        audio, cameras = normalise(options)
+        for ref in audio + [clip for cam in cameras for clip in cam['clips']]:
+            resolve(job_id, ref)
+    except ValueError:
+        return True
+    return False
+
+
+def redo(job_id, changes):
+    """Change settings on an edit and render again. Only what the change affects is re-rendered, and the
+    new clips replace the earlier ones (same captions and queue places) instead of being added beside them."""
+    row = get(job_id)
+    if row['status'] not in FINISHED:
+        raise ValueError('Wait for this edit to finish before changing it.')
+    config = json.loads(row['config'] or '{}')
+    if not config.get('audio'):
+        raise ValueError('Start this edit from the form.')
+    if missing_sources(job_id, config):
+        raise ValueError('The camera files for this edit were cleared to save space. Press Reopen, add the files '
+                         'again, then start: the new clips replace the earlier ones.')
+    raw = {**config, 'remove_ranges': '\n'.join(f'{clock(a)}-{clock(b)}' for a, b in config.get('remove_ranges') or [])}
+    for key in REDO_FIELDS:
+        if key in changes:
+            raw[key] = changes[key]
+    labels = changes.get('labels')
+    if isinstance(labels, list):
+        raw['cameras'] = [{**cam, 'label': labels[i] if i < len(labels) and isinstance(labels[i], str) and labels[i].strip() else cam['label']}
+                          for i, cam in enumerate(raw['cameras'])]
+    options = validate(job_id, raw)
+    with connect(True) as db:
+        if db.execute("UPDATE multicam_jobs SET status='queued',stage='Queued',progress=0,message='',config=?,updated_at=? WHERE id=? AND status IN ('done','failed','cancelled','interrupted')",
+                      (json.dumps(options), time.time(), job_id)).rowcount != 1:
+            raise ValueError('This edit is already running.')
+        event('Multicam edit queued again with new settings: '+get_name(db, job_id), db=db)
+    kick()
+
+
+def free_sources(job_id):
+    folder = job_dir(job_id)/'inputs'
+    if folder.is_dir():
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir()
+    row = get(job_id)
+    result = json.loads(row['result'] or '{}')
+    result['sources_until'] = 0
+    update(job_id, result=json.dumps(result))
+
+
+def prune_sources(now=None):
+    """Camera files are big: they stay for a month after the last render so an edit can be redone, then go."""
+    now = now or time.time()
+    with connect() as db:
+        rows = db.execute("SELECT id,result FROM multicam_jobs WHERE status IN ('done','failed','cancelled','interrupted')").fetchall()
+    for row in rows:
+        until = json.loads(row['result'] or '{}').get('sources_until')
+        folder = job_dir(row['id'])/'inputs'
+        if until and until < now and folder.is_dir() and any(folder.iterdir()):
+            free_sources(row['id'])
+            event('Multicam camera files cleared after a month: '+row['id'])
+
+
+def preview_path(job_id):
+    preview = json.loads(get(job_id)['result'] or '{}').get('preview') or {}
+    path = job_dir(job_id)/(preview.get('file') or '-')
+    return path if preview.get('file') and path.is_file() else None
 
 
 def full_path(job_id):
@@ -1244,6 +1608,17 @@ def control(job_id, action):
             raise ValueError(str(exc)+' Start a new edit with the files.') from None
         update(job_id, status='queued', stage='Queued', progress=0, message='')
         kick()
+    elif action == 'reopen':
+        # Back to the shared room, keeping the last result: files can be added again (or swapped), and the
+        # next render replaces the earlier clips instead of adding a second set.
+        if row['status'] not in FINISHED:
+            raise ValueError('Wait for this edit to finish before reopening it.')
+        (job_dir(job_id)/'inputs').mkdir(parents=True, exist_ok=True)
+        update(job_id, status='draft', stage='Waiting for files', progress=0, message='')
+    elif action == 'free':
+        if row['status'] in ACTIVE:
+            raise ValueError('Wait for this edit to finish first.')
+        free_sources(job_id)
     elif action == 'delete':
         if row['status'] in ACTIVE:
             raise ValueError('Cancel the edit before deleting it.')
