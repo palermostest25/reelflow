@@ -45,9 +45,12 @@ def test_explicit_destinations_share_the_grid_slot_and_respect_exclusions(monkey
             json={'destinations':['youtube'],'action':'queue'})
         assert response.status_code == 200,response.text
         with connect() as db:
-            assert not db.execute('SELECT 1 FROM jobs WHERE clip_id=?',(clip_id,)).fetchone()
+            # YouTube copies the grid, so the clip stays on the grid; TikTok was left out for this clip.
+            grid = db.execute("SELECT id,scheduled_at FROM jobs WHERE clip_id=? AND lane='main'",(clip_id,)).fetchone()
+            assert grid
             assert not db.execute('SELECT 1 FROM tiktok_jobs WHERE clip_id=?',(clip_id,)).fetchone()
-            assert db.execute("SELECT 1 FROM youtube_jobs WHERE source_key=?",(clip_id,)).fetchone()
+            short = db.execute("SELECT mirror_of,scheduled_at FROM youtube_jobs WHERE source_key=?",(clip_id,)).fetchone()
+            assert short['mirror_of'] == grid['id'] and short['scheduled_at'] == grid['scheduled_at']
 
 
 def test_post_now_rejects_unconnected_platform_before_changing_queue(monkeypatch):

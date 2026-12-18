@@ -52,7 +52,8 @@ class TikTokError(Exception):
 
 def preferences(db):
     row = db.execute("SELECT value FROM runtime WHERE key='tiktok_preferences'").fetchone()
-    return Preferences.model_validate_json(row[0]) if row else Preferences()
+    prefs = Preferences.model_validate_json(row[0]) if row else Preferences()
+    return prefs.model_copy(update={'mirror_grid': True})  # TikTok always mirrors the Instagram grid.
 
 
 def _auto_approve_pending(db, prefs):
@@ -279,12 +280,16 @@ def scan_clips(force=False, now=None):
 
 
 def mirror(db, now, horizon=30*86400):
-    """A TikTok post beside every scheduled Instagram grid Reel, at the same time."""
-    stale = "DELETE FROM tiktok_jobs WHERE mirror_of IS NOT NULL AND forced=0 AND status IN ('draft','queued')"
+    """TikTok always mirrors the Instagram grid: a post beside every grid Reel, at the same time.
+
+    A post made earlier for the same clip is taken over rather than duplicated, and a post no grid Reel
+    matches goes back to drafts, so TikTok never keeps a schedule of its own.
+    """
+    stale = "DELETE FROM tiktok_jobs WHERE mirror_of IS NOT NULL AND forced=0 AND status IN ('draft','queued') AND publish_id IS NULL"
     prefs = preferences(db)
     connected = (db.execute("SELECT 1 FROM tiktok_account WHERE id=1 AND error=''").fetchone() if prefs.backend == 'direct'
                  else db.execute("SELECT 1 FROM runtime WHERE key='zernio_tiktok_account' AND value!=''").fetchone())
-    if not prefs.mirror_grid or not connected:
+    if not connected:
         db.execute(stale)
         return
     if prefs.auto_approve:
@@ -297,27 +302,49 @@ def mirror(db, now, horizon=30*86400):
     keep = {row[0] for row in db.execute("""SELECT t.id FROM tiktok_jobs t JOIN jobs j ON t.mirror_of=j.id
         WHERE j.post_now_at IS NOT NULL""")}
     routes = {r['clip_id']: set(json.loads(r['destinations'])) for r in db.execute('SELECT clip_id,destinations FROM clip_routes')}
-    posts = {r['clip_id']: r for r in db.execute('SELECT id,clip_id,mirror_of,status,scheduled_at FROM tiktok_jobs')}
+    posts = {r['clip_id']: dict(r) for r in db.execute('SELECT id,clip_id,mirror_of,status,scheduled_at,forced,publish_id FROM tiktok_jobs')}
+    grid_clips = set()
     for job in grid:
         allowed = routes.get(job['clip_id'])
         if allowed is not None and 'tiktok' not in allowed:
             continue
+        grid_clips.add(job['clip_id'])
         post = posts.get(job['clip_id'])
         if post:
-            if post['mirror_of'] == job['id']:
+            sending_now = post['forced'] and post['status'] == 'queued' and (post['scheduled_at'] or 0) <= now+3600
+            if (post['mirror_of'] != job['id'] and post['status'] in ('draft', 'queued') and post['publish_id'] is None
+                    and job['status'] in ('queued', 'retry') and not sending_now):
+                # Made before mirroring was enforced: it now follows the grid Reel.
+                db.execute("UPDATE tiktok_jobs SET mirror_of=?,status='queued',forced=0,scheduled_at=?,error='' WHERE id=?",
+                           (job['id'], job['at'], post['id']))
+                keep.add(post['id'])
+            elif post['mirror_of'] == job['id']:
                 keep.add(post['id'])
                 if post['status'] in ('draft', 'queued') and post['scheduled_at'] != job['at']:
                     db.execute("UPDATE tiktok_jobs SET scheduled_at=?,status='queued' WHERE id=?", (job['at'], post['id']))
-            continue  # The clip already has its own TikTok post.
+            continue  # The clip already has its TikTok post.
         if job['status'] == 'published' and job['at'] < now-3600:
             continue
         if not 3 <= (job['duration'] or 0) <= 600:
             continue
         post_id = add_job(db, {'id': job['clip_id'], 'caption': job['caption'] or job['clip_caption']}, job['at'], job['id'])
-        posts[job['clip_id']] = {'id': post_id, 'clip_id': job['clip_id'], 'mirror_of': job['id'], 'status': 'queued', 'scheduled_at': job['at']}
+        posts[job['clip_id']] = {'id': post_id, 'clip_id': job['clip_id'], 'mirror_of': job['id'], 'status': 'queued',
+                                 'scheduled_at': job['at'], 'forced': 0, 'publish_id': None}
         keep.add(post_id)
     marks = ','.join('?'*len(keep))
     db.execute(stale + (f' AND id NOT IN ({marks})' if keep else ''), tuple(keep))
+    upcoming = {r[0] for r in db.execute("""SELECT j.clip_id FROM jobs j JOIN clips c ON c.id=j.clip_id
+        WHERE j.lane='main' AND j.status IN ('queued','retry') AND j.held=0 AND c.disabled=0""")}
+    for post in posts.values():
+        # Posts you placed or sent yourself (forced) keep their time. Others never keep a time of their own:
+        # they wait for their grid Reel, or go back to drafts when the clip has none coming up.
+        if (post['status'] == 'queued' and post['mirror_of'] is None and post['publish_id'] is None
+                and not post['forced'] and post['clip_id'] not in grid_clips):
+            if post['clip_id'] in upcoming:
+                db.execute("UPDATE tiktok_jobs SET scheduled_at=NULL WHERE id=? AND scheduled_at IS NOT NULL", (post['id'],))
+            else:
+                db.execute("""UPDATE tiktok_jobs SET status='draft',forced=0,scheduled_at=NULL
+                    WHERE id=? AND status='queued' AND mirror_of IS NULL AND publish_id IS NULL""", (post['id'],))
 
 
 _creator = {'at': 0, 'data': None}

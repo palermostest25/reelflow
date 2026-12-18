@@ -106,13 +106,15 @@ def running_order(pending, meta, seed, lane):
             position[j['id']] = (i+offset)/len(members)
     return position
 
-def candidates(pending, position, meta, recent_songs, last, recent_kinds=(), spacing=None, recent_batches=(), recent_artists=()):
+def candidates(pending, position, meta, recent_songs, last, recent_kinds=(), spacing=None, recent_batches=(), recent_artists=(), wanted=frozenset()):
     """Clips to try for the next slot, best first.
 
     1. Never repeat a song sooner than its share of the stock allows (up to five posts apart),
        and keep talking, behind-the-scenes and promo clips at least their configured gap apart.
     2. A song holding half of what is left goes whenever it may, or it would bunch up at the end.
-    3. Near the front of the mix, prefer a different set (avoiding the last few sets), then a different artist, then a different scene.
+    3. A set with a weekly amount that is behind its pace for the week goes first, so the amounts spread
+       evenly through the week instead of bunching at the start.
+    4. Near the front of the mix, prefer a different set (avoiding the last few sets), then a different artist, then a different scene.
     """
     ordered = sorted(pending,key=lambda j:position[j['id']])
     if ordered and position[ordered[0]['id']] < 0:
@@ -147,7 +149,7 @@ def candidates(pending, position, meta, recent_songs, last, recent_kinds=(), spa
                      bool(last.get('category')) and j['category']==last.get('category'), position[j['id']])
         else:
             local = (1, 0, 0, False, position[j['id']])
-        return (too_soon, not dominant, local)
+        return (too_soon, not dominant, m['batch'] not in wanted, local)
     return sorted(ordered,key=key)
 
 KIND_SQL = "COALESCE(NULLIF(c.kind,''),b.kind,'performance')"
@@ -169,10 +171,12 @@ def day_or_none(text):
 def clip_meta(db):
     songs = song_groups(db)
     rows = db.execute('SELECT c.id,c.name,c.song,c.batch,COALESCE(b.mode,\'mix\') mode,COALESCE(b.created_at,c.created_at) batch_at,'
+                      'b.main_per_week,b.trial_per_week,'
                       +KIND_SQL+' kind,c.post_on,c.post_at,c.not_before,c.not_after,c.audio_state,c.media_version,c.created_at FROM clips c LEFT JOIN intake_batches b ON b.id=c.batch').fetchall()
     listening = songs_available()
     now = time.time()
     return {r['id']:{'name':r['name'],'batch':r['batch'] or 'set:'+r['id'],'mode':r['mode'],'batch_at':r['batch_at'],
+                     'quota':{'main':r['main_per_week'],'trial':r['trial_per_week']},
                      'song':songs.get(r['id'],r['id']),'artist':song_artist(r['song']),'kind':r['kind'],'post_on':day_or_none(r['post_on']),'post_at':r['post_at'],
                      'not_before':day_or_none(r['not_before']),'not_after':day_or_none(r['not_after']),
                      # A clip whose audio has not been checked yet could be a song that is already scheduled
@@ -204,6 +208,10 @@ def plan(now=None, *, db=None):
                 # This type no longer goes to this destination: drop untouched, never-attempted posts there.
                 db.execute("""DELETE FROM jobs WHERE clip_id=? AND lane=? AND status IN ('queued','retry') AND pinned=0 AND caption_locked=0
                     AND attempts=0 AND container_id IS NULL AND post_now_at IS NULL""",(r['id'],lane))
+        # An excluded clip never posts, so it must not keep a slot (it would show as overdue and leave a gap).
+        db.execute("""UPDATE jobs SET scheduled_at=NULL,pinned=0,forced=0,reason='Excluded from posting'
+            WHERE status IN ('queued','retry') AND post_now_at IS NULL AND scheduled_at IS NOT NULL
+            AND clip_id IN (SELECT id FROM clips WHERE disabled=1)""")
         jobs = db.execute("SELECT j.*,c.created_at,c.category FROM jobs j JOIN clips c ON c.id=j.clip_id WHERE j.status IN ('queued','retry') AND c.disabled=0 AND c.status='ready'").fetchall()
         main_count = sum(j['lane'] == 'main' for j in jobs)
         trial_count = sum(j['lane'] == 'trial' for j in jobs)
@@ -234,6 +242,18 @@ def plan(now=None, *, db=None):
             pending = [j for j in pending if j['id'] not in dated_ids and lane in mix_for(s,meta[j['clip_id']]['kind'])[0]]
             dated_at = []
             song_days = {}
+            # Weekly amounts per set (Monday to Sunday, account time zone).
+            quotas = {}
+            for m in meta.values():
+                if m['quota'][lane] is not None:
+                    quotas[m['batch']] = m['quota'][lane]
+            week_counts = {}
+            def week_of(d):
+                return d - timedelta(days=d.weekday())
+            def count_week(clip_id, at):
+                if at is not None and clip_id in meta and meta[clip_id]['batch'] in quotas:
+                    key = (meta[clip_id]['batch'], week_of(datetime.fromtimestamp(at, tz).date()))
+                    week_counts[key] = week_counts.get(key, 0) + 1
             # A song never returns to the main posts (grid, Shorts, TikTok) within the gap. Trial Reels
             # only reach non-followers, so they may repeat a song.
             song_gap = s['song_gap_days'] if lane == 'main' else 0
@@ -259,6 +279,7 @@ def plan(now=None, *, db=None):
                     lane_times[(j['clip_id'], lane)] = ts
                     dated_at.append(ts)
                     remember_song(j['clip_id'], ts)
+                    count_week(j['clip_id'], ts)
             cap = daily_limit(s, lane, interval)
             if not cap:
                 continue
@@ -271,6 +292,7 @@ def plan(now=None, *, db=None):
                 occupied_by_day.setdefault(datetime.fromtimestamp(x, tz).date(), []).append(x)
             for row in fixed:
                 remember_song(row['clip_id'], row['published_at'] or row['scheduled_at'])
+                count_week(row['clip_id'], row['published_at'] or row['scheduled_at'])
             # Manual publishes don't occupy a slot but viewers can still hear the song again.
             for row in db.execute("""SELECT clip_id,published_at FROM jobs
                 WHERE lane=? AND status='published' AND post_now_at IS NOT NULL AND published_at>=?""",
@@ -309,10 +331,15 @@ def plan(now=None, *, db=None):
                         break
                     if any(abs(ts - x) < 5400 for x in near_ts):
                         continue
+                    week = week_of(cur_date)
                     eligible = [j for j in pending if in_window(meta[j['clip_id']], cur_date) and
                                 not (lane == 'main' and meta[j['clip_id']]['unheard']) and
+                                (meta[j['clip_id']]['batch'] not in quotas or
+                                 week_counts.get((meta[j['clip_id']]['batch'], week), 0) < quotas[meta[j['clip_id']]['batch']]) and
                                 all(abs((cur_date-seen).days)>=song_gap for seen in song_days.get(meta[j['clip_id']]['song'], ()))]
-                    for j in candidates(eligible, position, meta, recent_songs, last, recent_kinds, spacing, recent_batches, recent_artists):
+                    elapsed = ((cur_date - week).days + 1) / 7
+                    wanted = frozenset(b for b, n in quotas.items() if n and week_counts.get((b, week), 0) < n * elapsed)
+                    for j in candidates(eligible, position, meta, recent_songs, last, recent_kinds, spacing, recent_batches, recent_artists, wanted):
                         if other_enabled:
                             other_at = lane_times.get((j['clip_id'], other_lane))
                             if other_at is not None and abs(ts - other_at) < min_gap_sec:
@@ -327,6 +354,7 @@ def plan(now=None, *, db=None):
                     occupied_by_day.setdefault(cur_date, []).append(ts)
                     near_ts.append(ts)
                     remember_song(j['clip_id'], ts)
+                    count_week(j['clip_id'], ts)
                     recent_songs.append(meta[j['clip_id']]['song'])
                     recent_kinds.append(meta[j['clip_id']]['kind'])
                     recent_batches.append(meta[j['clip_id']]['batch'])
@@ -336,7 +364,9 @@ def plan(now=None, *, db=None):
                     pending.remove(j)
             for j in pending:
                 m = meta[j['clip_id']]
-                if m['not_after'] and m['not_after'] < run_day:
+                if quotas.get(m['batch']) == 0:
+                    db.execute('UPDATE jobs SET reason=? WHERE id=?',('Its set is set to 0 a week. Change the amount in Footage › Sets & mixing.',j['id']))
+                elif m['not_after'] and m['not_after'] < run_day:
                     db.execute('UPDATE jobs SET reason=? WHERE id=?',('Its posting window ended '+m['not_after'].strftime('%-d %b')+'. Change the dates or exclude the clip.',j['id']))
                 elif m['not_before'] or m['not_after']:
                     db.execute('UPDATE jobs SET reason=? WHERE id=?',('Waiting for a free slot in its posting window.',j['id']))

@@ -144,17 +144,30 @@ def init():
                             # A multicam redo swaps a clip's file but keeps the clip: the new file's digest.
                             ("source_key","TEXT NOT NULL DEFAULT ''"),
                             # Extra clockwise turn for footage filmed on its side; NULL until checked.
-                            ("turn","INTEGER")):
+                            ("turn","INTEGER"),
+                            # Picture kept when bars baked into the footage are cut away ('w:h:x:y'); '' = whole
+                            # frame; NULL = not checked yet.
+                            ("crop","TEXT")):
             if column not in clip_columns:
                 db.execute(f'ALTER TABLE clips ADD COLUMN {column} {kind}')
         if 'turn' not in clip_columns:
             # Footage already in the library was prepared before the check existed: leave it as it is.
             db.execute('UPDATE clips SET turn=0')
+        if 'crop' not in clip_columns:
+            # Only older multicam edits put pictures over a blurred fill: those are checked (and cut free of
+            # their bars) in the background. Everything else already in the library stays as it is.
+            db.execute("""UPDATE clips SET crop='' WHERE batch NOT IN
+                (SELECT id FROM intake_batches WHERE name LIKE '% · multicam')""")
         if 'batch' not in clip_columns:
             from .media import assign_legacy_batches
             assign_legacy_batches(db)
-        if 'kind' not in {row['name'] for row in db.execute('PRAGMA table_info(intake_batches)')}:
+        batch_columns = {row['name'] for row in db.execute('PRAGMA table_info(intake_batches)')}
+        if 'kind' not in batch_columns:
             db.execute("ALTER TABLE intake_batches ADD COLUMN kind TEXT NOT NULL DEFAULT 'performance'")
+        # How many posts a week may come from a set (NULL = no limit, 0 = none for now).
+        for column in ('main_per_week', 'trial_per_week'):
+            if column not in batch_columns:
+                db.execute(f'ALTER TABLE intake_batches ADD COLUMN {column} INTEGER')
         if 'collaborators' not in job_columns:
             db.execute("ALTER TABLE jobs ADD COLUMN collaborators TEXT NOT NULL DEFAULT ''")
         tt_columns = {row['name'] for row in db.execute('PRAGMA table_info(tiktok_jobs)')}

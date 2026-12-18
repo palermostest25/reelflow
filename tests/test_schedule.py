@@ -109,21 +109,22 @@ def test_grid_reels_go_to_youtube_as_shorts_and_follow_when_moved():
     with connect() as db:
         moved = db.execute("SELECT scheduled_at FROM youtube_jobs WHERE id=?", (short['id'],)).fetchone()[0]
     assert moved == job(ids[0], 'main')['scheduled_at']
-    # Holding the Reel stops its Short; a Short moved by hand stops following.
+    # Holding the Reel stops its Short; moving a Short by hand moves its grid Reel with it.
     hand.hold('job', grid['id'])
     with connect() as db:
         assert not db.execute("SELECT 1 FROM youtube_jobs WHERE id=?", (short['id'],)).fetchone()
         other = db.execute("SELECT id FROM youtube_jobs WHERE source_key=?", (ids[1],)).fetchone()[0]
-    hand.place('youtube', other, 'youtube', day)
+    later = (datetime.now(TZ) + timedelta(days=5)).date().isoformat()
+    at = hand.place('youtube', other, 'youtube', later)
     with connect() as db:
-        row = db.execute('SELECT mirror_of,forced FROM youtube_jobs WHERE id=?', (other,)).fetchone()
-    assert row['mirror_of'] is None and row['forced'] == 1
-    # Mirroring can be switched off.
+        row = db.execute('SELECT mirror_of,scheduled_at FROM youtube_jobs WHERE id=?', (other,)).fetchone()
+    assert row['mirror_of'] == job(ids[1], 'main')['id'] and row['scheduled_at'] == at == job(ids[1], 'main')['scheduled_at']
+    # Mirroring can't be switched off: an old saved preference is ignored.
     with connect(True) as db:
         db.execute("INSERT OR REPLACE INTO runtime VALUES('youtube_preferences',?)", (yt.Preferences(mirror_grid=False).model_dump_json(),))
     hand.release('job', grid['id'])
     with connect() as db:
-        assert not db.execute("SELECT 1 FROM youtube_jobs WHERE source_key=? AND mirror_of IS NOT NULL", (ids[0],)).fetchone()
+        assert db.execute("SELECT 1 FROM youtube_jobs WHERE source_key=? AND mirror_of IS NOT NULL", (ids[0],)).fetchone()
 
 def test_schedule_api_places_holds_and_lists():
     ids = seed(2)
@@ -192,12 +193,16 @@ def test_bidirectional_sync_from_youtube_and_tiktok_and_rejected_restore(monkeyp
     assert tt_b['mirror_of'] == ig_b['id'] and tt_b['scheduled_at'] == at_b
     assert yt_b['mirror_of'] == ig_b['id'] and yt_b['scheduled_at'] == at_b
 
-    # Holding and releasing a TikTok post works cleanly.
+    # Holding a TikTok post holds the grid Reel; releasing it brings both back, still together.
     hand.hold('tiktok', tt_b['id'])
+    with connect() as db:
+        assert db.execute('SELECT held FROM jobs WHERE id=?', (ig_b['id'],)).fetchone()[0] == 1
     hand.release('tiktok', tt_b['id'])
     with connect() as db:
         released = db.execute('SELECT status,mirror_of,scheduled_at FROM tiktok_jobs WHERE id=?', (tt_b['id'],)).fetchone()
-    assert released['status'] == 'queued' and released['mirror_of'] == ig_b['id'] and released['scheduled_at'] == at_b
+        grid_b = db.execute('SELECT held,scheduled_at FROM jobs WHERE id=?', (ig_b['id'],)).fetchone()
+    assert grid_b['held'] == 0
+    assert released['status'] == 'queued' and released['mirror_of'] == ig_b['id'] and released['scheduled_at'] == grid_b['scheduled_at']
 
 
 def test_schedule_reports_disconnected_when_youtube_has_error_or_no_token():

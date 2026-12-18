@@ -58,7 +58,9 @@ class YouTubeError(Exception):
 
 def preferences(db):
     row = db.execute("SELECT value FROM runtime WHERE key='youtube_preferences'").fetchone()
-    return Preferences.model_validate_json(row[0]) if row else Preferences()
+    prefs = Preferences.model_validate_json(row[0]) if row else Preferences()
+    # YouTube always mirrors the Instagram grid (and so TikTok): same clips, same times. No standalone Shorts.
+    return prefs.model_copy(update={'mirror_grid': True, 'auto_shorts': False})
 
 
 def credentials(db):
@@ -324,7 +326,8 @@ def plan(db, prefs, now):
     zone = ZoneInfo(workspace['timezone'])
     song_gap = workspace['song_gap_days']
     today = datetime.fromtimestamp(now,zone).date()
-    for kind, interval, cap, hour in (('short',1,prefs.shorts_per_day,prefs.short_hour),('set',prefs.sets_every_days,1,prefs.set_hour)):
+    # Shorts are never scheduled on their own: they follow the Instagram grid (see mirror). Only full sets are planned here.
+    for kind, interval, cap, hour in (('set',prefs.sets_every_days,1,prefs.set_hour),):
         queued = db.execute("""SELECT id,source_key,scheduled_at FROM youtube_jobs WHERE kind=? AND status='queued' AND pinned=0 AND manual=0
             ORDER BY created_at,id""",(kind,)).fetchall()
         if not queued:
@@ -371,6 +374,19 @@ def grid_reels(db, start, end):
         AND COALESCE(j.published_at,j.scheduled_at) BETWEEN ? AND ?""",(start,end)).fetchall()
 
 
+def follow_on_grid(db, short_ids, now):
+    """Approved Shorts go out with their grid Reels: a Reel that was held is given back to the planner,
+    and the Shorts join their Reels' times."""
+    ids = list(short_ids)
+    if not ids:
+        return
+    marks = ','.join('?'*len(ids))
+    db.execute(f"""UPDATE jobs SET held=0,pinned=0,forced=0 WHERE lane='main' AND held=1 AND status IN ('queued','retry')
+        AND clip_id IN (SELECT source_key FROM youtube_jobs WHERE kind='short' AND id IN ({marks}))""", ids)
+    from .planner import plan as plan_grid
+    plan_grid(now, db=db)  # also mirrors
+
+
 def mirror_status(db, now):
     counts = Counter()
     prefs = preferences(db)
@@ -401,15 +417,19 @@ def mirror_status(db, now):
 
 
 def mirror(db, now, horizon=30*86400):
-    """Keep a YouTube Short beside every scheduled Instagram grid Reel, at the same time.
+    """YouTube always mirrors the Instagram grid: a Short beside every grid Reel, at the same time.
 
-    The Short follows its Reel when the planner or a drag moves it. A Short you move yourself stops
-    following. Horizontal clips up to 3 minutes are converted to 9:16 blurred Shorts on upload by default.
+    The Short follows its Reel whenever it moves. A Short made earlier for the same clip (by hand or by
+    the old standalone schedule) is taken over rather than duplicated; standalone Shorts that no grid
+    Reel matches go back to drafts, so YouTube never runs a schedule of its own. Horizontal clips up to
+    3 minutes are converted to 9:16 Shorts on upload by default.
     """
     prefs = preferences(db)
     account = db.execute("SELECT error FROM youtube_account WHERE id=1").fetchone()
-    stale = "DELETE FROM youtube_jobs WHERE mirror_of IS NOT NULL AND forced=0 AND manual=0 AND status IN ('draft','queued') AND uploaded_bytes=0"
-    if not prefs.mirror_grid or not account:
+    untouched = ("uploaded_bytes=0 AND NOT EXISTS(SELECT 1 FROM secrets WHERE name='youtube_upload:'||youtube_jobs.id)")
+    stale = ("DELETE FROM youtube_jobs WHERE mirror_of IS NOT NULL AND forced=0 AND manual=0 AND status IN ('draft','queued') AND "
+             + untouched)
+    if not account:
         db.execute(stale)
         return
     if account['error']:
@@ -420,18 +440,27 @@ def mirror(db, now, horizon=30*86400):
     keep = {row[0] for row in db.execute("""SELECT y.id FROM youtube_jobs y JOIN jobs j ON y.mirror_of=j.id
         WHERE j.post_now_at IS NOT NULL""")}
     routes = {r['clip_id']: set(json.loads(r['destinations'])) for r in db.execute('SELECT clip_id,destinations FROM clip_routes')}
-    shorts = {r['source_key']: r for r in db.execute("SELECT * FROM youtube_jobs WHERE kind='short'")}
+    shorts = {r['source_key']: dict(r) for r in db.execute(f"SELECT *,({untouched}) AS fresh FROM youtube_jobs WHERE kind='short'")}
+    grid_clips = set()
     for clip in grid_reels(db, now-86400, now+horizon):
         allowed = routes.get(clip['id'])
         if allowed is not None and 'youtube' not in allowed:
             continue
+        grid_clips.add(clip['id'])
         short = shorts.get(clip['id'])
         if short:
-            if short['mirror_of'] == clip['grid_id']:
+            adoptable = (short['mirror_of'] != clip['grid_id'] and short['status'] in ('draft', 'queued')
+                         and not short['manual'] and short['fresh'] and clip['grid_status'] in ('queued', 'retry'))
+            if adoptable:
+                # Made before mirroring was enforced: it now follows the grid Reel instead of its own slot.
+                db.execute("""UPDATE youtube_jobs SET mirror_of=?,status='queued',pinned=1,forced=0,scheduled_at=?,error=''
+                    WHERE id=?""", (clip['grid_id'], clip['at'], short['id']))
+                keep.add(short['id'])
+            elif short['mirror_of'] == clip['grid_id']:
                 keep.add(short['id'])
                 if short['status'] == 'queued' and not short['manual'] and short['scheduled_at'] != clip['at']:
                     db.execute("UPDATE youtube_jobs SET scheduled_at=?,pinned=1 WHERE id=?", (clip['at'], short['id']))
-            continue  # The clip already has its own YouTube post: never upload it twice.
+            continue  # The clip already has its YouTube post: never upload it twice.
         if clip['grid_status'] == 'published' and clip['at'] < now-3600:
             continue  # Too late to go out together.
         if clip['status'] != 'ready' or clip['media_version'] < media.MEDIA_VERSION:
@@ -443,12 +472,27 @@ def mirror(db, now, horizon=30*86400):
         duration = clip['duration']
         short_id = add_draft(db, prefs, 'short', clip['id'], clip['name'], duration,
                              caption=clip['grid_caption'] or clip['caption'], approve=True)
-        db.execute('UPDATE youtube_jobs SET mirror_of=?,pinned=1,scheduled_at=? WHERE id=?', (clip['grid_id'], clip['at'], short_id))
-        shorts[clip['id']] = {'id': short_id, 'mirror_of': clip['grid_id'], 'status': 'queued', 'manual': 0, 'scheduled_at': clip['at']}
+        db.execute("UPDATE youtube_jobs SET mirror_of=?,pinned=1,scheduled_at=? WHERE id=?",
+                   (clip['grid_id'], clip['at'], short_id))
+        shorts[clip['id']] = {'id': short_id, 'source_key': clip['id'], 'mirror_of': clip['grid_id'], 'status': 'queued',
+                              'manual': 0, 'scheduled_at': clip['at']}
         keep.add(short_id)
     # Shorts whose Reel was rejected, held or removed stop too (unless already uploading).
     marks = ','.join('?'*len(keep))
     db.execute(stale + (f' AND id NOT IN ({marks})' if keep else ''), tuple(keep))
+    # A Short never keeps a schedule of its own. One whose clip is still coming up on the grid (further out
+    # than the mirror looks) waits without a time and joins its Reel later; one with no grid Reel to follow
+    # goes back to drafts. Posts you asked to go now (manual) or placed yourself (forced) are left alone.
+    upcoming = {r[0] for r in db.execute("""SELECT j.clip_id FROM jobs j JOIN clips c ON c.id=j.clip_id
+        WHERE j.lane='main' AND j.status IN ('queued','retry') AND j.held=0 AND c.disabled=0""")}
+    for short in shorts.values():
+        if (short['status'] == 'queued' and short.get('mirror_of') is None and not short.get('manual') and short.get('fresh', 1)
+                and not short.get('forced') and short.get('source_key') not in grid_clips):
+            if short.get('source_key') in upcoming:
+                db.execute("UPDATE youtube_jobs SET scheduled_at=NULL,pinned=0 WHERE id=? AND scheduled_at IS NOT NULL", (short['id'],))
+            else:
+                db.execute("""UPDATE youtube_jobs SET status='draft',pinned=0,forced=0,scheduled_at=NULL
+                    WHERE id=? AND status='queued' AND mirror_of IS NULL AND manual=0""", (short['id'],))
 
 
 def session_url(value):
@@ -590,9 +634,9 @@ def publish_due(now):
             return False
         job = db.execute("""SELECT * FROM youtube_jobs WHERE next_attempt<=? AND (manual=1 OR ?=0)
             AND (status='uploading' OR (status='queued' AND scheduled_at<=?))
-            AND (manual=1 OR status='uploading' OR mirror_of IS NOT NULL OR forced=1 OR (kind='short' AND ?>0) OR (kind='set' AND ?>0))
+            AND (manual=1 OR status='uploading' OR mirror_of IS NOT NULL OR forced=1 OR (kind='set' AND ?>0))
             ORDER BY status='uploading' DESC,manual DESC,scheduled_at,id LIMIT 1""",
-            (now,prefs.paused,now,prefs.shorts_per_day,prefs.sets_every_days)).fetchone()
+            (now,prefs.paused,now,prefs.sets_every_days)).fetchone()
         if not job:
             return False
         if job['kind']=='short' and job['status']=='queued':
@@ -624,7 +668,6 @@ def tick():
             return False
         now = time.time()
         scan_sets(now)
-        scan_shorts()
         with connect(True) as db:
             prefs = preferences(db)
             if prefs.paused and prefs.paused_until and now >= prefs.paused_until:

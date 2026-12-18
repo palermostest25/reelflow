@@ -102,11 +102,11 @@ def test_queue_slots_follow_format_cadence_and_workspace_timezone():
             for i in range(count):
                 yt.add_draft(db,prefs,kind,f'{kind}-{i}',f'{kind}-{i}.mp4',30,approve=True)
         yt.plan(db,prefs,now)
-        shorts = [datetime.fromtimestamp(row[0],zone) for row in db.execute(
-            "SELECT scheduled_at FROM youtube_jobs WHERE kind='short' ORDER BY id")]
+        shorts = [row[0] for row in db.execute("SELECT scheduled_at FROM youtube_jobs WHERE kind='short' ORDER BY id")]
         sets = [datetime.fromtimestamp(row[0],zone) for row in db.execute(
             "SELECT scheduled_at FROM youtube_jobs WHERE kind='set' ORDER BY id")]
-    assert [(t.day,t.hour,t.minute) for t in shorts]==[(12,17,0),(12,17,5),(13,17,0)]
+    # Shorts never keep a schedule of their own: they only go out with a grid Reel (see mirror).
+    assert shorts==[None,None,None]
     assert [(t.day,t.hour) for t in sets]==[(12,18),(19,18)]
 
 
@@ -153,20 +153,27 @@ def test_grid_sync_counts_blockers_and_preserves_held_shorts(monkeypatch):
         assert client.post('/api/login',json={'password':c.PASSWORD}).status_code==200
         headers = {'x-csrf-token':client.get('/api/state').json()['csrf']}
         response = client.post('/api/youtube/sync-grid',headers=headers)
-        assert response.json()=={'linked':1,'format':1,'review':1,'excluded':1,'missing':1}
+        # The draft made earlier for a clip on the grid is taken over: YouTube always matches the grid.
+        assert response.json()=={'linked':2,'format':1,'excluded':1,'missing':1}
         with connect() as db:
             job = db.execute('SELECT * FROM youtube_jobs WHERE source_key=?',(linked,)).fetchone()
             assert job['scheduled_at']==at and job['status']=='queued'
+            taken = db.execute('SELECT status,scheduled_at,mirror_of FROM youtube_jobs WHERE source_key=?',(review,)).fetchone()
+            assert taken['status']=='queued' and taken['scheduled_at']==at and taken['mirror_of']
+        # Holding the copy holds its grid Reel too: the three never drift apart.
         assert client.post(f'/api/youtube/jobs/{job["id"]}/action',json={'action':'hold'},headers=headers).status_code==200
-        assert client.post('/api/youtube/sync-grid',headers=headers).json()=={'format':1,'review':2,'excluded':1,'missing':1}
         with connect() as db:
             held = db.execute('SELECT status,mirror_of,scheduled_at FROM youtube_jobs WHERE source_key=?',(linked,)).fetchone()
             assert tuple(held)==('draft',None,None)
+            assert db.execute("SELECT held FROM jobs WHERE clip_id=? AND lane='main'",(linked,)).fetchone()[0]==1
+        assert client.post('/api/youtube/sync-grid',headers=headers).json()=={'linked':1,'format':1,'excluded':1,'missing':1}
+        # Approving it again gives the grid Reel back to the planner, and the Short follows it.
         approved = client.post('/api/youtube/jobs/approve-all', headers=headers)
-        assert approved.status_code == 200 and approved.json()['approved'] == 2
+        assert approved.status_code == 200 and approved.json()['approved'] == 1
         with connect() as db:
-            statuses = [r[0] for r in db.execute('SELECT status FROM youtube_jobs').fetchall()]
-            assert statuses == ['queued', 'queued']
+            assert db.execute("SELECT held FROM jobs WHERE clip_id=? AND lane='main'",(linked,)).fetchone()[0]==0
+            back = db.execute('SELECT status,mirror_of FROM youtube_jobs WHERE source_key=?',(linked,)).fetchone()
+            assert back['status']=='queued'
 
 
 def test_horizontal_dj_clip_links_as_short_by_default(monkeypatch):

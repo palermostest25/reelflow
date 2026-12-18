@@ -211,7 +211,8 @@ test('schedule diagnostics, tiktok workspace, and multicam shared drafts render 
   assert.match(out.schedHtml, /YouTube isn’t signed in/);
   assert.match(out.schedHtml, /Rebuild queue/);
   assert.match(out.ttAutoHtml, /Hands-free auto-approval is on/);
-  assert.match(out.ttAutoHtml, /Build from footage/);
+  assert.match(out.ttAutoHtml, /Matches your Instagram grid/);
+  assert.doesNotMatch(out.ttAutoHtml, /Build from footage/);
   assert.match(out.ttManualHtml, /require your OK/);
   assert.match(out.mcHtml, /Add files/);
   assert.match(out.mcHtml, /Mix in 2 parts/);

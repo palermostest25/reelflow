@@ -385,7 +385,7 @@ class HoldBody(BaseModel):
 def schedule_place(body: PlaceBody):
     from . import schedule as hand
     try:
-        at = hand.place(body.kind,body.id,body.lane,body.day,body.after,body.before,sync_linked=body.sync_linked)
+        at = hand.place(body.kind,body.id,body.lane,body.day,body.after,body.before)  # copies always move with the grid
     except (hand.PlaceError, ValueError) as exc:
         raise HTTPException(422,str(exc))
     return {'ok':True,'at':at}
@@ -394,7 +394,7 @@ def schedule_place(body: PlaceBody):
 def schedule_hold(body: HoldBody):
     from . import schedule as hand
     try:
-        hand.hold(body.kind,body.id,sync_linked=body.sync_linked)
+        hand.hold(body.kind,body.id)
     except (hand.PlaceError, ValueError) as exc:
         raise HTTPException(422,str(exc))
     return {'ok':True}
@@ -480,7 +480,7 @@ def clips(offset: int=0, limit: int=100, view: Literal['all','unposted','posted'
         else:
             params = ()
         rows = [dict(r) for r in db.execute("""SELECT c.id,c.name,c.created_at,c.duration,c.width,c.height,c.status,c.error,c.notes,c.caption,c.caption_source,c.category,c.disabled,
-            c.cover_manual_ms,c.cover_auto_ms,c.cover_color_ms,c.song,c.audio_state,c.batch,c.edit_of,c.turn,b.name AS batch_name,b.mode AS batch_mode,
+            c.cover_manual_ms,c.cover_auto_ms,c.cover_color_ms,c.song,c.audio_state,c.batch,c.edit_of,c.turn,c.crop,b.name AS batch_name,b.mode AS batch_mode,
             c.kind AS own_kind,COALESCE(b.kind,'performance') AS set_kind,"""+KIND_SQL+""" AS kind,c.post_on,c.post_at,c.not_before,c.not_after,
             (c.media_version=? AND c.status!='error') AS rebuilding FROM clips c LEFT JOIN intake_batches b ON b.id=c.batch
             WHERE """+where+""" ORDER BY c.created_at DESC,c.id LIMIT ? OFFSET ?""",(media.REBUILD_REQUESTED,*params,limit,offset))]
@@ -527,6 +527,8 @@ def clip_destinations(clip_id: str, body: ClipDestinations, background: Backgrou
     if body.action=='now':
         from .publishing import post_now as publish_selected
         return publish_selected(clip_id,chosen,background)
+    # YouTube and TikTok are copies of the Instagram grid, so queueing a clip for either puts it on the grid.
+    chosen.add('instagram')
     now = time.time()
     with connect() as db:
         clip = db.execute('SELECT * FROM clips WHERE id=?',(clip_id,)).fetchone()
@@ -603,25 +605,51 @@ def clip_destinations(clip_id: str, body: ClipDestinations, background: Backgrou
 @app.get('/api/batches')
 def batches():
     with connect() as db:
-        return [dict(r) for r in db.execute("""SELECT b.*,COUNT(c.id) AS clips,
-            SUM(EXISTS (SELECT 1 FROM jobs j WHERE j.clip_id=c.id AND j.status='published')) AS posted
+        zone = ZoneInfo(settings(db)['timezone'])
+        today = datetime.now(zone).replace(hour=0,minute=0,second=0,microsecond=0)
+        week = (today - timedelta(days=today.weekday())).timestamp()
+        rows = [dict(r) for r in db.execute("""SELECT b.*,COUNT(c.id) AS clips,
+            SUM(EXISTS (SELECT 1 FROM jobs j WHERE j.clip_id=c.id AND j.status='published')) AS posted,
+            SUM(c.disabled=0 AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.clip_id=c.id AND j.lane='main' AND j.status='published')) AS left_main,
+            SUM(c.disabled=0 AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.clip_id=c.id AND j.lane='trial' AND j.status='published')) AS left_trial
             FROM intake_batches b JOIN clips c ON c.batch=b.id GROUP BY b.id ORDER BY b.created_at DESC LIMIT 50""")]
+        # Posts from each set in this week and the next (Monday to Sunday), posted or scheduled.
+        counts = {}
+        for r in db.execute("""SELECT c.batch,j.lane,COALESCE(j.published_at,j.scheduled_at) AS at FROM jobs j JOIN clips c ON c.id=j.clip_id
+                WHERE j.status IN ('queued','retry','processing','publishing','published') AND j.held=0 AND c.disabled=0
+                AND COALESCE(j.published_at,j.scheduled_at) BETWEEN ? AND ?""", (week, week+14*86400)):
+            slot = 'this' if r['at'] < week+7*86400 else 'next'
+            key = (r['batch'], r['lane'], slot)
+            counts[key] = counts.get(key, 0) + 1
+    for r in rows:
+        r['week'] = {lane: {slot: counts.get((r['id'], lane, slot), 0) for slot in ('this','next')} for lane in ('main','trial')}
+    return rows
 
 class BatchEdit(BaseModel):
     model_config = ConfigDict(extra='forbid')
     name: str = Field(default=None,min_length=1,max_length=80)
     mode: Literal['mix','next'] = None
     kind: Literal['performance','talking','bts','promo'] = None
+    # Posts a week from this set: a number (0 = none for now) or null for no limit.
+    main_per_week: int | None = Field(default=None,ge=0,le=70)
+    trial_per_week: int | None = Field(default=None,ge=0,le=140)
 
 @app.patch('/api/batches/{batch_id:path}')
 def batch_edit(batch_id: str, body: BatchEdit):
-    values = {k:(v.strip() if isinstance(v,str) else v) for k,v in body.model_dump(exclude_unset=True).items() if v is not None}
+    given = body.model_dump(exclude_unset=True)
+    values = {k:(v.strip() if isinstance(v,str) else v) for k,v in given.items() if v is not None or k.endswith('_per_week')}
     if not values or values.get('name')=='':
-        raise HTTPException(422,'Supply a set name, type or posting order.')
+        raise HTTPException(422,'Supply a set name, type, posting order or weekly amount.')
     with connect(True) as db:
         if db.execute('UPDATE intake_batches SET '+','.join(k+'=?' for k in values)+' WHERE id=?',(*values.values(),batch_id)).rowcount!=1:
             raise HTTPException(404,'Set not found.')
-        event('Set updated: '+db.execute('SELECT name FROM intake_batches WHERE id=?',(batch_id,)).fetchone()[0]+('. Posting it next, in order.' if values.get('mode')=='next' else '. Mixed into the queue.' if values.get('mode')=='mix' else '.'),db=db)
+        name = db.execute('SELECT name FROM intake_batches WHERE id=?',(batch_id,)).fetchone()[0]
+        amounts = []
+        for key, label in (('main_per_week','grid'),('trial_per_week','Trial')):
+            if key in values:
+                amounts.append(f'{label} posts: no limit' if values[key] is None else f'{values[key]} {label} post{"" if values[key]==1 else "s"} a week')
+        event('Set updated: '+name+('. Posting it next, in order.' if values.get('mode')=='next' else '. Mixed into the queue.' if values.get('mode')=='mix'
+              else ('. '+', '.join(amounts)+'.') if amounts else '.'),db=db)
     plan()
     return {'ok':True}
 
@@ -649,6 +677,38 @@ def clip_turn(clip_id: str, body: ClipTurn):
             WHERE id=?""",(body.turn,media.REBUILD_REQUESTED,clip_id))
         event(f'{clip["name"]}: turned {body.turn}°; preparing it again.' if body.turn else f'{clip["name"]}: back to how it was filmed; preparing it again.',db=db)
     return {'ok':True,'turn':body.turn}
+
+class ClipBars(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    bars: Literal['cut','keep']
+
+@app.post('/api/clips/{clip_id}/bars')
+def clip_bars(clip_id: str, body: ClipBars):
+    """Cut bars baked into the footage away (found afresh), or show the whole frame again."""
+    from . import bars
+    with connect() as db:
+        clip = db.execute('SELECT * FROM clips WHERE id=?',(clip_id,)).fetchone()
+        if not clip:
+            raise HTTPException(404,'Clip not found.')
+        if db.execute("SELECT 1 FROM jobs WHERE clip_id=? AND status IN ('processing','publishing')",(clip_id,)).fetchone():
+            raise HTTPException(409,'This clip is being published. Wait for it to finish first.')
+    source = Path(clip['source'])
+    if not source.is_file():
+        raise HTTPException(409,'The original footage is missing, so the clip cannot be prepared again.')
+    crop = ''
+    if body.bars == 'cut':
+        try:
+            duration, width, height = media.video_info(source)
+            crop = bars.detect(source, duration, width, height)
+        except Exception:
+            crop = ''
+        if not crop:
+            raise HTTPException(422,'No bars found: the picture already fills the frame.')
+    with connect(True) as db:
+        db.execute("""UPDATE clips SET crop=?,media_version=?,status=CASE WHEN status='error' THEN 'processing' ELSE status END,error=''
+            WHERE id=?""",(crop,media.REBUILD_REQUESTED,clip_id))
+        event(f'{clip["name"]}: bars cut away; preparing it again.' if crop else f'{clip["name"]}: showing the whole frame; preparing it again.',db=db)
+    return {'ok':True,'crop':crop}
 
 @app.post('/api/clips/rebuild')
 def rebuild_clips():
@@ -1555,9 +1615,6 @@ def tiktok_sync_grid():
     from . import tiktok
     now = time.time()
     with connect(True) as db:
-        prefs = tiktok.preferences(db)
-        if not prefs.mirror_grid:
-            raise HTTPException(409,'Turn on grid Reel mirroring in TikTok settings.')
         if not tiktok.is_connected(db, now):
             raise HTTPException(409,'Connect TikTok before syncing the schedule.')
         tiktok.mirror(db, now)
@@ -1565,9 +1622,14 @@ def tiktok_sync_grid():
 
 @app.post('/api/tiktok/build')
 def tiktok_build():
+    """Older screens: TikTok no longer builds its own queue; it copies the Instagram grid."""
     from . import tiktok
-    created = tiktok.scan_clips(force=True)
-    return {'created': created}
+    now = time.time()
+    with connect(True) as db:
+        before = db.execute("SELECT COUNT(*) FROM tiktok_jobs WHERE mirror_of IS NOT NULL").fetchone()[0]
+        tiktok.mirror(db, now)
+        after = db.execute("SELECT COUNT(*) FROM tiktok_jobs WHERE mirror_of IS NOT NULL").fetchone()[0]
+    return {'created': max(0, after-before)}
 
 class ZernioKey(BaseModel):
     model_config = ConfigDict(extra='forbid')

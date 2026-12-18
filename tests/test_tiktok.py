@@ -106,12 +106,18 @@ def test_grid_reels_are_mirrored_and_follow_moves(fake):
     with connect() as db:
         assert db.execute('SELECT scheduled_at FROM tiktok_jobs WHERE id=?', (post['id'],)).fetchone()[0] == \
                db.execute('SELECT scheduled_at FROM jobs WHERE id=?', (grid['id'],)).fetchone()[0]
-    hand.place('tiktok', post['id'], 'tiktok', day)
+    # Moving the TikTok copy moves the grid Reel (and YouTube) with it: they never drift apart.
+    later = (datetime.now(ZoneInfo('Australia/Perth')) + timedelta(days=6)).date().isoformat()
+    at = hand.place('tiktok', post['id'], 'tiktok', later)
     with connect() as db:
-        moved = db.execute('SELECT mirror_of,forced FROM tiktok_jobs WHERE id=?', (post['id'],)).fetchone()
-    assert moved['mirror_of'] is None and moved['forced'] == 1
+        moved = db.execute('SELECT mirror_of,scheduled_at FROM tiktok_jobs WHERE id=?', (post['id'],)).fetchone()
+        assert moved['mirror_of'] == grid['id'] and moved['scheduled_at'] == at
+        assert db.execute('SELECT scheduled_at FROM jobs WHERE id=?', (grid['id'],)).fetchone()[0] == at
+    # Holding the copy holds the grid Reel too.
     hand.hold('tiktok', post['id'])
     assert hand.tray()['drafts'][0]['kind'] == 'tiktok'
+    with connect() as db:
+        assert db.execute('SELECT held FROM jobs WHERE id=?', (grid['id'],)).fetchone()[0] == 1
 
 def test_upload_in_chunks_then_publish(fake):
     cid = seed(1)[0]
@@ -221,5 +227,11 @@ def test_tiktok_sync_grid_and_build_endpoints():
         extra = seed(1, prefix='ttextra')[0]
         with connect(True) as db:
             db.execute('UPDATE clips SET duration=20,media_version=? WHERE id=?', (media.MEDIA_VERSION, extra))
+        # TikTok no longer builds a queue of its own: the clip reaches TikTok once it is on the grid.
         built = client.post('/api/tiktok/build', headers=h)
-        assert built.status_code == 200 and built.json()['created'] == 1
+        assert built.status_code == 200 and built.json()['created'] == 0
+        plan()
+        with connect() as db:
+            grid = db.execute("SELECT id FROM jobs WHERE clip_id=? AND lane='main' AND scheduled_at IS NOT NULL", (extra,)).fetchone()
+            post = db.execute('SELECT mirror_of FROM tiktok_jobs WHERE clip_id=?', (extra,)).fetchone()
+        assert grid and post and post['mirror_of'] == grid['id']

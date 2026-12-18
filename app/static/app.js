@@ -27,6 +27,8 @@ const paths = {
   moon: 'M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z',
   'rotate-cw': 'M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5',
   'rotate-ccw': 'M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5',
+  crop: 'M6 2v14a2 2 0 0 0 2 2h14M18 22V8a2 2 0 0 0-2-2H2',
+  maximize: 'M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3',
 };
 const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[name] || paths.film}"/></svg>`;
 function icons() { document.querySelectorAll('[data-icon]').forEach(el => { el.innerHTML = icon(el.dataset.icon); }); }
@@ -615,17 +617,15 @@ function youtubePreferences(data) {
   return `<section class="youtube-panel" aria-labelledby="youtube-preferences-title">
  <details id="youtube-preferences" open><summary id="youtube-preferences-title">Automation &amp; defaults</summary>
  <form id="youtube-preferences-form">
-  ${youtubeToggle('mirror_grid', 'Mirror every Instagram Grid Reel to YouTube', p.mirror_grid, 'Automatically queues every Instagram Grid Reel up to 3 minutes at the same time and caption.')}
+  <p class="help mirror-rule">${icon('check')}YouTube always matches your Instagram grid and TikTok: every grid Reel goes out here too, at the same time with the same caption. Move or hold a post on any of the three and the others follow.</p>
   ${youtubeSelect('landscape_mode', 'Horizontal videos (like DJ sets)', landscapeOptions, p.landscape_mode || 'pad')}
   <h3>Defaults for new uploads</h3>
   <div class="form-row">${youtubeSelect('visibility', 'Visibility', youtubeOptions.visibility, p.visibility)}${youtubeSelect('category', 'Category', youtubeOptions.category, p.category)}</div>
   ${youtubeToggle('made_for_kids', 'Made for kids', p.made_for_kids)}
   <label class="field">Description footer<textarea name="description_footer" rows="3" maxlength="2000" placeholder="Booking email, links or credits">${esc(p.description_footer)}</textarea></label>
-  <details class="workspace-tools" style="margin:12px 0"><summary>Standalone Shorts &amp; full-set schedule (advanced)</summary>
-   <p class="help">Only needed for full sets or extra Shorts that aren’t mirroring Instagram. Times use ${esc(data.timezone)}.</p>
-   ${youtubeToggle('auto_shorts', 'Also add standalone Short drafts automatically', p.auto_shorts, 'Creates extra Short drafts from Footage independently of Instagram.')}
-   ${youtubeToggle('auto_approve', 'Schedule new drafts automatically', p.auto_approve, 'Applies to new full sets and standalone Shorts.')}
-   <div class="form-row">${youtubeNumber('shorts_per_day', 'Standalone Shorts / day', p.shorts_per_day, 10)}${youtubeNumber('short_hour', 'First Short hour', p.short_hour, 23)}</div>
+  <details class="workspace-tools" style="margin:12px 0"><summary>Full-set schedule (advanced)</summary>
+   <p class="help">Full sets are long videos that only go to YouTube, so they keep a schedule of their own. Times use ${esc(data.timezone)}.</p>
+   ${youtubeToggle('auto_approve', 'Schedule new full sets automatically', p.auto_approve, 'Otherwise they wait in Review for your OK.')}
    <div class="form-row">${youtubeNumber('sets_every_days', 'Days between full sets', p.sets_every_days, 90)}${youtubeNumber('set_hour', 'Set upload hour', p.set_hour, 23)}</div>
   </details>
   <button class="primary" type="submit">Save preferences</button>
@@ -661,25 +661,24 @@ function youtubeQueueRow(job) {
 
 function youtubeMirrorSummary(data) {
   if (!data.connected) return '';
-  if (!data.preferences.mirror_grid) return '<p class="help">Grid Reel mirroring is off. <a href="#connect-youtube">YouTube settings</a></p>';
   const counts = data.mirrors || {};
   const labels = {
-    linked: 'following grid Reels', review: 'need review or attention', separate: 'have a separate YouTube entry',
+    linked: 'following grid Reels', review: 'need review or attention', separate: 'already on YouTube from before',
     format: 'need square/vertical ≤ 3 min', preparing: 'still preparing', missing: 'missing exports',
     excluded: 'exclude YouTube', awaiting_sync: 'waiting to sync',
   };
   const reasons = Object.entries(labels).filter(([key]) => counts[key]).map(([key, label]) => `${counts[key]} ${label}`);
   return `<div class="youtube-panel">
    <div class="inline-actions" style="justify-content:space-between">
-     <div><h3>Grid Reel mirroring</h3><p class="help" style="margin:2px 0 0">${reasons.length ? reasons.join(' · ') : 'No upcoming grid Reels to mirror.'}</p></div>
-     <button type="button" class="button small" data-yt-control="sync-grid">Sync grid Reels</button>
+     <div><h3>Matches your Instagram grid</h3><p class="help" style="margin:2px 0 0">${reasons.length ? reasons.join(' · ') : 'No upcoming grid Reels to mirror.'}</p></div>
+     <button type="button" class="button small" data-yt-control="sync-grid">Sync now</button>
    </div>
   </div>`;
 }
 
 function youtubeWorkspace(data) {
   const drafts = data.counts?.draft || 0;
-  const controls = `${drafts ? `<button class="primary small" type="button" data-yt-control="approve-all">Approve all drafts (${drafts})</button>` : ''}<button class="button small" type="button" data-yt-control="build-shorts">Build Shorts</button><button class="button small" type="button" data-yt-control="upload">${icon('plus')}Add full set</button>`;
+  const controls = `${drafts ? `<button class="primary small" type="button" data-yt-control="approve-all">Approve all drafts (${drafts})</button>` : ''}<button class="button small" type="button" data-yt-control="upload">${icon('plus')}Add full set</button>`;
   const tabs = [['queue', 'Queue'], ['drafts', drafts ? `Review (${drafts})` : 'Review'], ['scheduled', 'Scheduled'], ['uploaded', 'History'], ['skipped', 'Skipped']];
   const emptyCopy = {
     queue: ['No uploads in the queue', 'Grid Reels mirror here automatically once YouTube is signed in, or add a full set / Short below.'],
@@ -740,7 +739,7 @@ function quickMoveBox(kind, id, currentLane, scheduledAt) {
         <label class="field">Day<input type="date" name="day" value="${esc(defaultDay)}" min="${localDateIso()}" required></label>
         <label class="field">Destination<select name="lane">${lanes.map(([v, l]) => `<option value="${v}" ${v === currentLane ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
       </div>
-      <label class="toggle field"><span>Keep linked platforms in sync</span><input type="checkbox" name="sync_linked" checked></label>
+      <p class="help">Grid Reels, YouTube and TikTok always move together.</p>
       <div class="inline-actions">
         <button type="submit" class="button small">Move post</button>
         <button type="button" class="button small" data-quick-hold="${kind}:${id}">Put on hold</button>
@@ -749,6 +748,8 @@ function quickMoveBox(kind, id, currentLane, scheduledAt) {
   </details>`;
 }
 
+function currentLaneOf(form) { return form.elements.lane?.value || ''; }
+
 function bindQuickMove() {
   const form = $('#editor-body [data-quick-move]');
   if (!form) return;
@@ -756,19 +757,17 @@ function bindQuickMove() {
   form.addEventListener('submit', async e => {
     e.preventDefault();
     const fd = new FormData(form);
-    const sync_linked = !!form.elements.sync_linked?.checked;
     await busy(e.submitter, async () => {
-      const r = await api('/api/schedule/place', 'POST', { kind, id: String(id), lane: fd.get('lane'), day: fd.get('day'), sync_linked });
+      const r = await api('/api/schedule/place', 'POST', { kind, id: String(id), lane: fd.get('lane'), day: fd.get('day') });
       $('#editor').close();
       toast(`Moved to ${day(r.at)} at ${clock(r.at)}.`);
       await refresh(true);
     });
   });
   $('#editor-body [data-quick-hold]')?.addEventListener('click', e => busy(e.currentTarget, async () => {
-    const sync_linked = !!form.elements.sync_linked?.checked;
-    await api('/api/schedule/hold', 'POST', { kind, id: String(id), sync_linked });
+    await api('/api/schedule/hold', 'POST', { kind, id: String(id) });
     $('#editor').close();
-    toast(sync_linked ? 'Put on hold across linked platforms.' : 'Put on hold.');
+    toast(kind === 'job' && currentLaneOf(form) === 'trial' ? 'Put on hold.' : 'Put on hold on Instagram, YouTube and TikTok.');
     await refresh(true);
   }));
 }
@@ -1512,11 +1511,28 @@ function songSummary(clip) {
   return `Same song${clip.similar?.length ? ` · ${clip.top_match}%` : ` · ${clip.song_clips + 1}`}`;
 }
 
+function setAmount(set, lane) {
+  const key = `${lane}_per_week`, value = set[key];
+  const label = lane === 'main' ? 'Grid a week' : 'Trials a week';
+  return `<label class="set-amount"><span>${label}</span><input type="number" inputmode="numeric" min="0" max="${lane === 'main' ? 70 : 140}" step="1" placeholder="Any" value="${value === null || value === undefined ? '' : esc(String(value))}" data-set-amount="${esc(set.id)}" data-lane="${lane}" aria-label="${label} from ${esc(set.name)} (blank for no limit)"></label>`;
+}
+
+function setWeek(set) {
+  const w = set.week || { main: {}, trial: {} };
+  const part = (lane, word) => {
+    const cap = set[`${lane}_per_week`];
+    const now = w[lane]?.this || 0, next = w[lane]?.next || 0;
+    return `${now}${cap === null || cap === undefined ? '' : `/${cap}`} ${word} this week · ${next} next`;
+  };
+  return `${part('main', 'grid')} &nbsp;·&nbsp; ${part('trial', 'Trial')}`;
+}
+
 function setsPanel(sets) {
   if (!sets.length) return '';
-  return `<details class="sets-panel" ${setsOpen ? 'open' : ''}><summary>Sets &amp; mixing <span class="help" style="margin:0">${sets.length} set${sets.length === 1 ? '' : 's'} · ${sets.filter(x => x.mode === 'mix').length} mixed</span></summary>
- <p class="help">Mixed sets spread through the queue so you don’t get the same night back to back.</p>
- <div class="sets-list">${sets.map(set => `<div class="set-row"><div><strong>${esc(set.name)}</strong><span>${set.clips} clip${set.clips === 1 ? '' : 's'} · ${set.posted || 0} posted · ${day(set.created_at)}</span></div><div class="set-controls"><select data-set-kind="${esc(set.id)}" aria-label="Clip type for ${esc(set.name)}">${kindOptions(set.kind || 'performance')}</select><select data-set-mode="${esc(set.id)}" aria-label="Posting order for ${esc(set.name)}"><option value="mix" ${set.mode === 'mix' ? 'selected' : ''}>Mix in</option><option value="next" ${set.mode === 'next' ? 'selected' : ''}>Post next</option></select></div></div>`).join('')}</div></details>`;
+  const limited = sets.filter(x => x.main_per_week !== null && x.main_per_week !== undefined).length;
+  return `<details class="sets-panel" ${setsOpen ? 'open' : ''}><summary>Sets &amp; mixing <span class="help" style="margin:0">${sets.length} set${sets.length === 1 ? '' : 's'} · ${sets.filter(x => x.mode === 'mix').length} mixed${limited ? ` · ${limited} with a weekly amount` : ''}</span></summary>
+ <p class="help">Mixed sets spread through the queue so you don’t get the same night back to back. Set how many posts a week each set gets: leave it blank for no limit, or put 0 to hold a set back for now. Grid posts go to YouTube and TikTok at the same time.</p>
+ <div class="sets-list">${sets.map(set => `<div class="set-row"><div><strong>${esc(set.name)}</strong><span>${set.clips} clip${set.clips === 1 ? '' : 's'} · ${set.posted || 0} posted · ${set.left_main ?? ''}${set.left_main === undefined ? '' : ' left for the grid · '}${day(set.created_at)}</span><span class="set-week">${setWeek(set)}</span></div><div class="set-controls"><select data-set-kind="${esc(set.id)}" aria-label="Clip type for ${esc(set.name)}">${kindOptions(set.kind || 'performance')}</select><select data-set-mode="${esc(set.id)}" aria-label="Posting order for ${esc(set.name)}"><option value="mix" ${set.mode === 'mix' ? 'selected' : ''}>Mix in</option><option value="next" ${set.mode === 'next' ? 'selected' : ''}>Post next</option></select>${setAmount(set, 'main')}${setAmount(set, 'trial')}</div></div>`).join('')}</div></details>`;
 }
 
 function canRewrite(clip) { return !clip.rebuilding && !['processing', 'error'].includes(clip.status); }
@@ -1849,18 +1865,17 @@ function bindCollaborators() {
 
 function tiktokMirrorSummary(data) {
   if (!data.connected) return '';
-  if (data.mirror_grid === false) return '<p class="help">Grid Reel mirroring is off. <a href="#connect-tiktok">TikTok settings</a></p>';
   const counts = data.mirrors || {};
   const labels = {
     linked: 'ready & following grid Reels', waiting: 'waiting for your OK', review: 'need review or attention',
-    separate: 'scheduled separately', format: 'outside TikTok 3s–10m limit', preparing: 'still preparing',
+    separate: 'already on TikTok from before', format: 'outside TikTok 3s–10m limit', preparing: 'still preparing',
     excluded: 'exclude TikTok', awaiting_sync: 'waiting to sync',
   };
   const reasons = Object.entries(labels).filter(([key]) => counts[key]).map(([key, label]) => `${counts[key]} ${label}`);
   return `<div class="youtube-panel">
    <div class="inline-actions" style="justify-content:space-between">
-     <div><h3>Grid Reel mirroring</h3><p class="help" style="margin:2px 0 0">${reasons.length ? reasons.join(' · ') : 'No upcoming grid Reels to mirror.'}</p></div>
-     <button type="button" class="button small" data-tiktok-control="sync-grid">Sync grid Reels</button>
+     <div><h3>Matches your Instagram grid</h3><p class="help" style="margin:2px 0 0">${reasons.length ? reasons.join(' · ') : 'No upcoming grid Reels to mirror.'}</p></div>
+     <button type="button" class="button small" data-tiktok-control="sync-grid">Sync now</button>
    </div>
   </div>`;
 }
@@ -1868,7 +1883,7 @@ function tiktokMirrorSummary(data) {
 function tiktokWorkspace(data) {
   const waiting = state.attention?.tt_waiting || 0;
   const tabs = [['queue', 'Queue'], ['review', waiting ? `Review (${waiting})` : 'Review'], ['scheduled', 'Scheduled'], ['posted', 'History']];
-  const actions = `${waiting ? `<button type="button" class="primary small" data-tiktok-review>Approve waiting (${waiting})</button>` : ''}<button class="button small" type="button" data-tiktok-control="build">Build from footage</button><a class="button small" href="#library">Choose footage</a>`;
+  const actions = `${waiting ? `<button type="button" class="primary small" data-tiktok-review>Approve waiting (${waiting})</button>` : ''}<a class="button small" href="#library">Choose footage</a>`;
   const note = data.auto_approve
     ? `Hands-free auto-approval is on — mirrored Grid Reels are approved automatically using your standing TikTok defaults.${waiting ? ' Posts queued before auto-approval or after an account/key change still need a one-time OK above.' : ''} <a href="#connect-tiktok">TikTok settings</a>`
     : `Mirrored posts copy your grid Reel’s time and caption, but TikTok’s sharing rules require your OK for audience, comments/duets/stitches, and music consent before posting. Approve them in one batch above, or turn on hands-free auto-approval in <a href="#connect-tiktok">TikTok settings</a>.`;
@@ -1890,7 +1905,7 @@ function tiktokWorkspace(data) {
       actions: details + (review ? `<button type="button" class="button small" data-tiktok-review="${job.id}">Review</button>` : '') +
         (job.status === 'queued' ? `<button type="button" class="button small" data-route="now" data-clip="${job.clip_id}" data-platform="tiktok">Post now…</button>` : ''),
     });
-  }).join('') : empty(tiktokView === 'review' ? 'Nothing to review' : 'No TikTok posts here', 'Build from footage, pick clips in Footage, or sync Instagram Grid Reels.', '', 'play')}
+  }).join('') : empty(tiktokView === 'review' ? 'Nothing to review' : 'No TikTok posts here', 'TikTok copies your Instagram grid: put clips on the grid and they appear here at the same time.', '', 'play')}
  ${tiktokOffset || data.more ? `<div class="pager"><button class="button small" type="button" data-tiktok-page="previous" ${tiktokOffset ? '' : 'disabled'}>Previous</button><span>${tiktokOffset + 1}–${tiktokOffset + data.jobs.length}</span><button class="button small" type="button" data-tiktok-page="next" ${data.more ? '' : 'disabled'}>Next</button></div>` : ''}</section>`;
 }
 
@@ -1915,7 +1930,7 @@ function tiktokSettingsBody(t) {
  </details>
  ${acct ? `<form id="tiktok-prefs-form" class="channel-defaults"><h2>Posting defaults</h2>
  ${tog('paused', 'Pause TikTok posting', 'Nothing goes to TikTok while paused, except posts you place yourself.')}
- ${tog('mirror_grid', 'Post every grid Reel to TikTok too', 'At the same time as Instagram, with its caption.')}
+ <p class="help mirror-rule">${icon('check')}TikTok always matches your Instagram grid: every grid Reel goes out here and on YouTube at the same time, with the same caption.</p>
  ${tog('auto_approve', 'Auto-approve TikTok posts (hands-free)', 'Automatically approves mirrored and queued TikTok posts using the defaults below — no manual OK needed.')}
  <label class="field">Default audience<select name="default_privacy">${Object.entries(TT_PRIVACY).map(([v, l]) => `<option value="${v}" ${(p.default_privacy || 'PUBLIC_TO_EVERYONE') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
  <div class="inline-actions" style="margin:6px 0 10px">
@@ -2214,6 +2229,18 @@ function bindForms() {
   }, true);
   $('.sets-panel')?.addEventListener('toggle', e => { setsOpen = e.currentTarget.open; });
   document.querySelectorAll('[data-set-kind]').forEach(select => select.addEventListener('change', async () => { select.disabled = true; try { await api('/api/batches/' + encodeURIComponent(select.dataset.setKind), 'PATCH', { kind: select.value }); toast(`Set marked as ${KINDS[select.value]}.`); await refresh(true); } catch (e) { toast(e.message, true); select.disabled = false; } }));
+  document.querySelectorAll('[data-set-amount]').forEach(input => input.addEventListener('change', async () => {
+    const raw = input.value.trim();
+    const value = raw === '' ? null : Number(raw);
+    if (value !== null && (!Number.isInteger(value) || value < 0 || value > Number(input.max))) { toast(`Enter a whole number from 0 to ${input.max}, or leave it blank for no limit.`, true); return; }
+    input.disabled = true;
+    try {
+      await api('/api/batches/' + encodeURIComponent(input.dataset.setAmount), 'PATCH', { [`${input.dataset.lane}_per_week`]: value });
+      const word = input.dataset.lane === 'main' ? 'grid' : 'Trial';
+      toast(value === null ? `No weekly limit on ${word} posts from this set.` : value === 0 ? `This set is held back from ${word} posts for now.` : `${value} ${word} post${value === 1 ? '' : 's'} a week from this set. Schedule updated.`);
+      await refresh(true);
+    } catch (e) { toast(e.message, true); input.disabled = false; }
+  }));
   document.querySelectorAll('[data-set-mode]').forEach(select => select.addEventListener('change', async () => { select.disabled = true; try { await api('/api/batches/' + encodeURIComponent(select.dataset.setMode), 'PATCH', { mode: select.value }); toast(select.value === 'next' ? 'Posting next, in order.' : 'Mixed into the queue.'); await refresh(true); } catch (e) { toast(e.message, true); select.disabled = false; } }));
   const scheduleForm = $('#schedule-form');
   if (scheduleForm) {
@@ -3427,7 +3454,13 @@ function clipTurn(clip) {
     <button type="button" class="button" data-clip-turn="${clip.id}" data-turn="${turnBy(90)}" title="Turn right">${icon('rotate-cw')}Turn right</button>
     ${now ? `<button type="button" class="text-button" data-clip-turn="${clip.id}" data-turn="0">As filmed</button>` : ''}
    </div>
-   <small class="help">${now ? `Turned ${now}° from how it was filmed. ` : ''}The clip is prepared again from the original; its caption and queue place stay.</small></div>`;
+   <small class="help">${now ? `Turned ${now}° from how it was filmed. ` : ''}The clip is prepared again from the original; its caption and queue place stay.</small></div>
+  <div class="clip-turn field"><span>Bars around the picture?</span>
+   <div class="clip-turn-buttons">
+    ${clip.crop ? `<button type="button" class="button" data-clip-bars="${clip.id}" data-bars="keep">${icon('maximize')}Show the whole frame</button>`
+      : `<button type="button" class="button" data-clip-bars="${clip.id}" data-bars="cut">${icon('crop')}Cut bars away</button>`}
+   </div>
+   <small class="help">${clip.crop ? `Bars were cut away: only the picture inside them (${esc(clip.crop.split(':').slice(0, 2).join('×'))}) is posted.` : 'Cuts black or blurred bars off the top and bottom (or the sides), keeping only the real picture.'}</small></div>`;
 }
 
 async function openClip(id) {
@@ -3532,6 +3565,17 @@ document.addEventListener('visibilitychange', () => {
 });
 
 document.addEventListener('click', async e => {
+  const barsButton = e.target.closest?.('[data-clip-bars]');
+  if (barsButton) {
+    await busy(barsButton, async () => {
+      const bars = barsButton.dataset.bars;
+      await api('/api/clips/' + barsButton.dataset.clipBars + '/bars', 'POST', { bars });
+      $('#editor').close();
+      toast(bars === 'cut' ? 'Cutting the bars away. The clip will be ready again in a minute.' : 'Showing the whole frame again.');
+      await refresh(true);
+    });
+    return;
+  }
   const turnButton = e.target.closest?.('[data-clip-turn]');
   if (turnButton) {
     await busy(turnButton, async () => {

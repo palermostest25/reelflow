@@ -44,8 +44,8 @@ MAX_FILE = 200*1024**3
 MARGIN = 512*1024**2     # Free space to keep on the drive beyond the uploads themselves.
 PACE = {'chilled': 1.35, 'balanced': 1.0, 'energetic': 0.72}
 CLIP_COUNTS = (-1, 0, 6, 12, 20, 30)   # -1 = no clips, 0 = as many as the music offers
-# Social clip shape. 'auto' follows the main camera: landscape cameras make 16:9 clips (no bars, no blurred
-# fill); each platform shows them its own way, and YouTube Shorts gets its own vertical copy at upload.
+# Social clip shape. 'auto' follows the main camera: landscape cameras make 16:9 clips. Whatever the shape,
+# every camera is cropped to fill it around the action (never bars or a blurred fill).
 SHAPES = {'auto': None, '9:16': '9:16', '16:9': '16:9', '1:1': '1:1', '4:5': '4:5'}
 KEEP_SOURCES = 30*86400  # Camera files stay this long after the last render, so an edit can be redone.
 # What each deliverable depends on: change only clip settings and the full edit is left alone, and the other way round.
@@ -1118,8 +1118,12 @@ def command(job_id, options, cameras, guide, workdir, name, breaks=(), *, full=N
             '--output-dir', str(workdir/'out'), '--output-name', name, '--cache-dir', str(root()/'cache'),
             '--main-camera', main, '--seed', str(options['seed']), '--cut-scale', f'{max(0.3, min(3.0, scale)):.3f}',
             '--resolution', options['quality'], '--fps', '30', '--preset', 'veryfast', '--crf', '20',
-            '--encoder', 'auto' if settings()['gpu_mode'] == 'auto' else 'software', '--planner', 'smart', '--vision', 'auto', '--engine', '2',
-            '--no-clip-alternatives', '--clip-aspect', shape, '--clip-resolution', '1080', '--clip-framing', 'smart',
+            '--encoder', 'auto' if settings()['gpu_mode'] == 'auto' else 'software', '--planner', 'smart',
+            # Pictures are always scored (keyframes only, cheap without a GPU): it finds where the action is,
+            # so cropping a camera to the clip's shape keeps the DJs in frame.
+            '--vision', 'on', '--engine', '2',
+            # Every camera fills the clip: never bars or a blurred copy around a picture of another shape.
+            '--no-clip-alternatives', '--clip-aspect', shape, '--clip-resolution', '1080', '--clip-framing', 'crop',
             '--clip-filters', options['looks'], '--clip-fade', '0.08', '--overwrite']
     if 'main_share' in guide:
         args += ['--main-share', str(guide['main_share'])]

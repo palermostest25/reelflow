@@ -254,12 +254,62 @@ def clip_turn(path, clip_id, duration):
     return turn
 
 
+def clip_crop(path, clip_id, duration, width, height):
+    """The picture to keep inside bars baked into the footage: the stored choice, or a fresh check."""
+    from . import bars
+    with connect() as db:
+        row = db.execute('SELECT crop,name FROM clips WHERE id=?', (clip_id,)).fetchone()
+    if row is not None and row['crop'] is not None:
+        return row['crop']
+    crop = ''
+    if settings().get('remove_bars', True):
+        try:
+            crop = bars.detect(path, duration, width, height)
+        except Exception:
+            crop = ''
+    with connect(True) as db:
+        db.execute('UPDATE clips SET crop=? WHERE id=?', (crop, clip_id))
+        if crop:
+            event(f'{path.name} had bars around the picture; they were cut away. Use “Show the whole frame” on the clip '
+                  'if that was wrong.', 'warning', db=db)
+    return crop
+
+
+def check_bars(limit=6):
+    """Look for bars in footage not checked yet (older multicam clips) and rebuild the ones that have them."""
+    with connect() as db:
+        rows = db.execute("""SELECT id,name,source,duration,width,height FROM clips WHERE crop IS NULL AND disabled=0
+            AND status IN ('ready','captioning','needs_caption') AND media_version>=?
+            ORDER BY COALESCE((SELECT MIN(scheduled_at) FROM jobs WHERE clip_id=clips.id AND status IN ('queued','retry')),1e20),
+            created_at LIMIT ?""", (MEDIA_VERSION, limit)).fetchall()
+    found = 0
+    for row in rows:
+        path = Path(row['source'])
+        if not path.is_file():
+            with connect(True) as db:
+                db.execute("UPDATE clips SET crop='' WHERE id=? AND crop IS NULL", (row['id'],))
+            continue
+        try:
+            source_duration, width, height = probe(path)
+        except Exception:
+            source_duration, width, height = row['duration'], row['width'], row['height']
+        crop = clip_crop(path, row['id'], source_duration or row['duration'], width, height)
+        if crop:
+            found += 1
+            with connect(True) as db:
+                db.execute('UPDATE clips SET media_version=? WHERE id=? AND media_version>=?',
+                           (REBUILD_REQUESTED, row['id'], MEDIA_VERSION))
+    return found
+
+
 def process(path, clip_id):
     duration, width, height = probe(path)
     quality = settings()['export_quality']
     from .orientation import video_filter
+    from .bars import video_filter as crop_filter
+    crop = crop_filter(clip_crop(path, clip_id, duration, width, height))
     turn = video_filter(clip_turn(path, clip_id, duration))
-    picture = (turn + ',' if turn else '') + fit_frame(1920)
+    picture = ','.join(part for part in (crop, turn) if part) + (',' if crop or turn else '') + fit_frame(1920)
     with TemporaryDirectory(prefix='.encode-',dir=c.DATA) as workspace:
         temp = Path(workspace) / (clip_id + '.mp4')
         def encode(gpu_ok):
@@ -416,4 +466,9 @@ def scan(now=None):
             from . import notifications
             notifications.enqueue('clip-error:'+clip['id'], f'Clip "{clip["name"]}" failed to prepare: {message}',
                                   title='Reelflow · Footage needs attention', priority='high', tags='warning,film_strip')
+    if not pending:
+        try:
+            check_bars()
+        except Exception:
+            pass  # Never holds up intake; the next pass tries again.
     return imported

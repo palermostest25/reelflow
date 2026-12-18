@@ -167,8 +167,6 @@ def sync_grid():
     now = time.time()
     with connect(True) as db:
         prefs = yt.preferences(db)
-        if not prefs.mirror_grid:
-            raise HTTPException(409,'Turn on grid Reel mirroring in YouTube settings.')
         account = db.execute('SELECT error FROM youtube_account WHERE id=1').fetchone()
         if not account or account['error'] or not yt.credentials(db).get('refresh_token'):
             raise HTTPException(409,'Connect your YouTube channel before syncing the schedule.')
@@ -186,12 +184,13 @@ def scan(background: BackgroundTasks):
 
 @router.post('/api/youtube/build-shorts')
 def build_shorts():
-    """Let an operator make review drafts (or queued Shorts if auto-approve is on) from existing eligible footage."""
-    created = yt.scan_shorts(force=True)
-    if created:
-        with connect(True) as db:
-            yt.plan(db, yt.preferences(db), time.time())
-    return {'created':created}
+    """Older screens: Shorts are no longer built on their own; they copy the Instagram grid."""
+    now = time.time()
+    with connect(True) as db:
+        before = db.execute("SELECT COUNT(*) FROM youtube_jobs WHERE kind='short' AND mirror_of IS NOT NULL").fetchone()[0]
+        yt.mirror(db, now)
+        after = db.execute("SELECT COUNT(*) FROM youtube_jobs WHERE kind='short' AND mirror_of IS NOT NULL").fetchone()[0]
+    return {'created':max(0, after-before)}
 
 
 @router.post('/api/youtube/jobs/approve-all')
@@ -199,8 +198,10 @@ def approve_all_drafts():
     """Approve all waiting YouTube drafts at once and place them on the schedule."""
     now = time.time()
     with connect(True) as db:
+        ids = [r[0] for r in db.execute("SELECT id FROM youtube_jobs WHERE status='draft'")]
         count = db.execute("UPDATE youtube_jobs SET status='queued',error='' WHERE status='draft'").rowcount
         if count:
+            yt.follow_on_grid(db, ids, now)
             yt.plan(db, yt.preferences(db), now)
             event(f'Approved {count} YouTube draft{"s" if count != 1 else ""} for the schedule.', db=db)
     return {'approved': count}
@@ -233,14 +234,8 @@ def add_short(body: ShortDraft):
             raise HTTPException(409,'This clip changed. Refresh the library and try again.')
         prefs = yt.preferences(db)
         job_id = yt.add_draft(db,prefs,'short',clip['id'],clip['name'],duration,caption=clip['caption'],approve=prefs.auto_approve)
-        if prefs.auto_approve:
-            yt.plan(db, prefs, now)
-        if body.sync_linked and prefs.mirror_grid:
-            at = db.execute('SELECT scheduled_at FROM youtube_jobs WHERE id=?', (job_id,)).fetchone()[0]
-            if at:
-                from . import schedule as hand, planner
-                hand.sync_to_instagram_grid(db, clip, at, youtube_id=job_id)
-                planner.plan(now, db=db)
+        # Shorts follow the Instagram grid: this one joins the clip's grid Reel when it is scheduled.
+        yt.mirror(db, now)
     return {'id':job_id}
 
 
@@ -297,9 +292,23 @@ def edit(job_id: int, body: Edit):
             scheduled_at=?,pinned=?,manual=0 WHERE id=?''',
             (title,body.description.strip(),body.visibility,body.made_for_kids,body.category,
              body.scheduled_at,body.scheduled_at is not None,job_id))
-        if body.sync_linked and job['mirror_of'] and body.scheduled_at and body.scheduled_at != job['scheduled_at']:
-            from .schedule import move_linked
-            move_linked(db,job['mirror_of'],body.scheduled_at)
+        if job['kind']=='short' and body.scheduled_at and body.scheduled_at != job['scheduled_at']:
+            # A Short's time is its grid Reel's time: move the Reel and both copies together.
+            from . import schedule as hand
+            moved = job['mirror_of'] and hand.move_linked(db,job['mirror_of'],body.scheduled_at)
+            if not moved:
+                clip = db.execute('SELECT * FROM clips WHERE id=?',(job['source_key'],)).fetchone()
+                if not clip:
+                    raise HTTPException(409,'The footage for this Short is gone.')
+                try:
+                    grid_id = hand.follow_grid(db,clip,body.scheduled_at)
+                except hand.PlaceError as exc:
+                    raise HTTPException(409,str(exc)) from None
+                if grid_id:
+                    db.execute("UPDATE youtube_jobs SET mirror_of=?,pinned=1,forced=0 WHERE id=?",(grid_id,job_id))
+                else:
+                    db.execute("UPDATE youtube_jobs SET forced=1 WHERE id=?",(job_id,))
+            yt.mirror(db,time.time())
         yt.plan(db,yt.preferences(db),time.time())
     return {'ok':True}
 
@@ -325,7 +334,12 @@ def action(job_id: int, body: Action, background: BackgroundTasks):
             db.execute("UPDATE youtube_jobs SET status='queued',manual=1,pinned=0,scheduled_at=? WHERE id=?",(now,job_id))
         elif intent=='approve' and status=='draft':
             db.execute("UPDATE youtube_jobs SET status='queued' WHERE id=?",(job_id,))
+            yt.follow_on_grid(db,[job_id],now)
         elif intent=='hold' and status=='queued':
+            if job['mirror_of']:
+                # A copy can't wait while its grid Reel goes ahead: hold the Reel, and TikTok with it.
+                db.execute("""UPDATE jobs SET held=1,pinned=0,forced=0,scheduled_at=NULL
+                    WHERE id=? AND status IN ('queued','retry','failed')""",(job['mirror_of'],))
             db.execute("""UPDATE youtube_jobs SET status='draft',manual=0,
                 scheduled_at=CASE WHEN mirror_of IS NULL AND pinned=1 THEN scheduled_at END,
                 pinned=CASE WHEN mirror_of IS NULL THEN pinned ELSE 0 END,mirror_of=NULL WHERE id=?""",(job_id,))
