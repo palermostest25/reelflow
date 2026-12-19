@@ -1364,6 +1364,8 @@ def build_parser():
     parser.add_argument("--auto-trim-talk", action="store_true",
                         help="Conservatively remove sustained speech or silence from full edit and clips")
     parser.add_argument("--activity", type=seconds, action="append", default=[])
+    parser.add_argument("--clip-weights", type=json.loads, default=None,
+                        help='JSON {kind: factor} from how posted clips of each kind did, e.g. {"rise": 1.2}')
     parser.add_argument("--favourite", type=seconds, action="append", default=[],
                         help="A moment (seconds into the audio) that must get its own social clip; repeat")
     parser.add_argument("--favourites-only", action="store_true", help="Make clips only for the --favourite moments")
@@ -1737,7 +1739,8 @@ def main(argv=None):
         if args.engine >= 2 and args.clip_lengths:
             # Musical clips: whole phrases around the drops, build-ups and grooves, spread over the set.
             groups = [(None, planner.social_clips(args.music, cameras, total, args.fps, args.clip_count, args.clip_mode,
-                                                  args.clip_lengths, scores, args.clip_exclude, args.favourite)
+                                                  args.clip_lengths, scores, args.clip_exclude, args.favourite,
+                                                  args.clip_weights)
                        if not args.favourites_only else
                        planner.social_clips(args.music, cameras, total, args.fps, -1, args.clip_mode,
                                             args.clip_lengths, scores, args.clip_exclude, args.favourite))]

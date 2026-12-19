@@ -2818,3 +2818,73 @@ audio#mc-preview { background: none; }
 .mc-redo-turn select { width: auto; min-height: 32px; font-size: 13px; }
 .clip-turn { display: grid; gap: 6px; margin-top: 16px; }
 .clip-turn-buttons { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+/* Song spacing: one row per song, one column per day. */
+:root { --sp-grid: #1f7a4d; --sp-trial: #7b4fb5; --sp-close: var(--rust); }
+html[data-ui="studio"] { --sp-grid: #3fae76; --sp-trial: #a98ae6; }
+.sp-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin: 4px 0 14px; }
+.sp-tile { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; display: grid; gap: 2px; }
+.sp-tile strong { font-size: 26px; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.sp-tile span { color: var(--ink-soft); }
+.sp-tile small { color: var(--muted); }
+.sp-tile.warn strong { color: var(--rust); }
+.sp-tile.good strong { color: var(--green); }
+.sp-legend { display: flex; flex-wrap: wrap; gap: 6px 18px; color: var(--muted); font-size: 12.5px; margin-bottom: 8px; }
+.sp-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.sp-scroll { overflow: auto; max-height: 640px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+.sp-grid { display: grid; min-width: max-content; }
+.sp-row { display: grid; grid-template-columns: 260px repeat(var(--days), 20px); align-items: center; border-top: 1px solid var(--line); min-height: 30px; }
+.sp-row.sp-head { border-top: 0; min-height: 28px; position: sticky; top: 0; background: var(--surface); z-index: 3; }
+.sp-row.flagged { background: color-mix(in srgb, var(--rust) 5%, transparent); }
+.sp-name { position: sticky; left: 0; z-index: 1; background: var(--surface); padding: 4px 10px; display: grid; grid-template-columns: 26px minmax(0, 1fr); column-gap: 4px; align-self: stretch; align-content: center; border-right: 1px solid var(--line); overflow: hidden; }
+.sp-row.flagged .sp-name { background: color-mix(in srgb, var(--rust) 5%, var(--surface)); }
+.sp-name > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13px; direction: rtl; text-align: left; }
+.sp-name small { grid-column: 2; color: var(--muted); font-size: 11.5px; }
+.sp-head .sp-name { color: var(--muted); font-size: 12px; grid-template-columns: 1fr; z-index: 2; }
+.sp-flag { grid-row: span 2; display: inline-flex; align-items: center; gap: 2px; color: var(--rust); font-size: 12px; }
+.sp-flag svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 2; }
+.sp-day { font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: visible; padding-left: 3px; position: relative; z-index: 0; align-self: end; padding-bottom: 4px; }
+.sp-day.today { color: var(--ink); font-weight: 600; }
+.sp-cell { align-self: stretch; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; }
+.sp-cell.week, .sp-day.week { box-shadow: inset 1px 0 0 var(--line); }
+.sp-cell.today { background: color-mix(in srgb, var(--ink) 7%, transparent); }
+.sp-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; box-sizing: border-box; flex: none; outline-offset: 2px; }
+.sp-dot.main { background: var(--sp-grid); }
+.sp-dot.trial { background: transparent; border: 2.5px solid var(--sp-trial); }
+.sp-dot.planned.main { background: color-mix(in srgb, var(--sp-grid) 45%, transparent); }
+.sp-dot.planned.trial { border-style: dotted; }
+.sp-dot.close { box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--sp-close); }
+.sp-table { margin-top: 14px; }
+.sp-table summary { cursor: pointer; color: var(--ink-soft); }
+.sp-table table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 13px; }
+.sp-table th, .sp-table td { text-align: left; padding: 6px 8px; border-top: 1px solid var(--line); }
+@media (max-width: 720px) { .sp-row { grid-template-columns: 150px repeat(var(--days), 18px); } }
+
+/* How a clip was cut, on posts and in the clip drawer. */
+.cut-line { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; font-size: 12px; color: var(--muted); margin: 2px 0; }
+.cut-line > span { display: inline-flex; align-items: center; gap: 4px; }
+.cut-line svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.8; }
+.cut-kind { font-weight: 600; color: var(--ink-soft); }
+.cut-kind.payoff::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
+.cut-kind.tease::before { content: ""; width: 7px; height: 7px; border-radius: 50%; border: 1.5px solid var(--amber); box-sizing: border-box; }
+.cut-detail { margin: -4px 0 10px; }
+.cut-detail .cut-line { font-size: 13px; }
+.mc-learned { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; margin: 0 0 14px; }
+.mc-learned summary { cursor: pointer; display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.mc-learned summary svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; }
+.mc-learned summary .help { font-weight: 400; color: var(--muted); font-size: 12.5px; }
+.mc-learned > p { color: var(--ink-soft); margin: 10px 0; }
+.mc-advice { list-style: none; padding: 0; margin: 8px 0; display: grid; gap: 6px; }
+.mc-advice li { padding: 8px 10px; border-radius: var(--radius-sm); background: var(--surface-alt); }
+.mc-advice li.warn { background: var(--amber-soft); }
+.mc-advice li.good { background: var(--green-soft); }
+.mc-lifts { list-style: none; padding: 0; margin: 10px 0 4px; display: grid; gap: 6px; }
+.mc-lifts li { display: grid; grid-template-columns: 150px 1fr 52px 64px; gap: 10px; align-items: center; font-size: 13px; }
+.mc-lifts strong { text-align: right; font-variant-numeric: tabular-nums; }
+.mc-lifts small { color: var(--muted); }
+.mc-lift-track { position: relative; height: 10px; background: var(--surface-alt); border-radius: 5px; }
+.mc-lift-track i { position: absolute; inset: 0 auto 0 0; border-radius: 5px; background: var(--muted); }
+.mc-lift-track i.up { background: var(--green); }
+.mc-lift-track i.down { background: var(--amber); }
+.mc-lift-track b { position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--ink); border-radius: 1px; }
+@media (max-width: 640px) { .mc-lifts li { grid-template-columns: 110px 1fr 46px; } .mc-lifts small { display: none; } }

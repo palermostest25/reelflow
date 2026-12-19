@@ -149,7 +149,8 @@ def candidates(pending, position, meta, recent_songs, last, recent_kinds=(), spa
                      bool(last.get('category')) and j['category']==last.get('category'), position[j['id']])
         else:
             local = (1, 0, 0, False, position[j['id']])
-        return (too_soon, not dominant, m['batch'] not in wanted, local)
+        # A kind of cut that does badly once posted (say, build-ups) waits behind the ones that work.
+        return (too_soon, not dominant, m['batch'] not in wanted, bool(m.get('weak')), local)
     return sorted(ordered,key=key)
 
 KIND_SQL = "COALESCE(NULLIF(c.kind,''),b.kind,'performance')"
@@ -175,7 +176,13 @@ def clip_meta(db):
                       +KIND_SQL+' kind,c.post_on,c.post_at,c.not_before,c.not_after,c.audio_state,c.media_version,c.created_at FROM clips c LEFT JOIN intake_batches b ON b.id=c.batch').fetchall()
     listening = songs_available()
     now = time.time()
-    return {r['id']:{'name':r['name'],'batch':r['batch'] or 'set:'+r['id'],'mode':r['mode'],'batch_at':r['batch_at'],
+    try:
+        from . import performance
+        weak = performance.weak_kinds(db)
+        cuts = {cid: cut['kind'] for cid, cut in performance.clip_cuts(db).items()} if weak else {}
+    except Exception:
+        weak, cuts = set(), {}
+    return {r['id']:{'weak': cuts.get(r['id']) in weak,'name':r['name'],'batch':r['batch'] or 'set:'+r['id'],'mode':r['mode'],'batch_at':r['batch_at'],
                      'quota':{'main':r['main_per_week'],'trial':r['trial_per_week']},
                      'song':songs.get(r['id'],r['id']),'artist':song_artist(r['song']),'kind':r['kind'],'post_on':day_or_none(r['post_on']),'post_at':r['post_at'],
                      'not_before':day_or_none(r['not_before']),'not_after':day_or_none(r['not_after']),
@@ -254,9 +261,9 @@ def plan(now=None, *, db=None):
                 if at is not None and clip_id in meta and meta[clip_id]['batch'] in quotas:
                     key = (meta[clip_id]['batch'], week_of(datetime.fromtimestamp(at, tz).date()))
                     week_counts[key] = week_counts.get(key, 0) + 1
-            # A song never returns to the main posts (grid, Shorts, TikTok) within the gap. Trial Reels
-            # only reach non-followers, so they may repeat a song.
-            song_gap = s['song_gap_days'] if lane == 'main' else 0
+            # A song never returns within the gap, on either lane: grid (with its Shorts and TikTok copies) and
+            # Trial Reels both count, so the same track can't go out day after day under a different post type.
+            song_gap = s['song_gap_days']
             def remember_song(clip_id, at):
                 if song_gap and at is not None and clip_id in meta:
                     d = datetime.fromtimestamp(at, tz).date()
@@ -298,6 +305,14 @@ def plan(now=None, *, db=None):
                 WHERE lane=? AND status='published' AND post_now_at IS NOT NULL AND published_at>=?""",
                 (lane, now-(song_gap+1)*86400)):
                 remember_song(row['clip_id'], row['published_at'])
+            # The other lane's songs count too. Grid posts are planned first, so the grid only works around
+            # trials that can no longer move; trials then work around the whole new grid plan.
+            for row in db.execute("""SELECT id,clip_id,status,pinned,post_now_at,COALESCE(published_at,scheduled_at) AS at FROM jobs
+                WHERE lane=? AND status NOT IN ('rejected','failed') AND COALESCE(published_at,scheduled_at)>=?""",
+                (other_lane, now-(song_gap+1)*86400)):
+                if (lane == 'trial' or row['status'] not in ('queued','retry') or row['pinned'] or row['post_now_at']
+                        or row['id'] in protected):
+                    remember_song(row['clip_id'], row['at'])
             position = running_order(pending, meta, seed, lane)
             history = db.execute("""SELECT clip_id FROM jobs WHERE lane=? AND COALESCE(published_at,scheduled_at)<=?
                 AND (status IN ('published','processing','publishing','uncertain') OR id IN (%s))

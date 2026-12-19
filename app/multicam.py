@@ -51,7 +51,7 @@ KEEP_SOURCES = 30*86400  # Camera files stay this long after the last render, so
 # What each deliverable depends on: change only clip settings and the full edit is left alone, and the other way round.
 FULL_KEYS = ('audio', 'cameras', 'main', 'pace', 'quality', 'trim_talk', 'remove_ranges', 'notes', 'seed', 'offsets', 'turns')
 CLIP_KEYS = ('audio', 'cameras', 'main', 'pace', 'looks', 'clips', 'shape', 'favourites', 'notes', 'seed', 'offsets', 'turns',
-             'trim_talk', 'remove_ranges')
+             'trim_talk', 'remove_ranges', 'clip_weights')
 ACTIVE = ('queued', 'running', 'cancelling')
 FINISHED = ('done', 'failed', 'cancelled', 'interrupted')
 REDO_FIELDS = ('clips', 'full', 'youtube', 'queue', 'mode', 'pace', 'looks', 'quality', 'notes', 'trim_talk',
@@ -1097,6 +1097,16 @@ def clip_shape(options, cameras):
     return '9:16'
 
 
+def learned_weights():
+    """{kind: factor} from how posted clips of each kind of cut did, or {} before there is enough to go on."""
+    try:
+        from . import performance
+        with connect() as db:
+            return performance.report(db)['weights']
+    except Exception:
+        return {}
+
+
 def signature(options, keys):
     return hashlib.sha256(json.dumps({k: options.get(k) for k in keys}, sort_keys=True).encode()).hexdigest()[:16]
 
@@ -1129,6 +1139,10 @@ def command(job_id, options, cameras, guide, workdir, name, breaks=(), *, full=N
         args += ['--main-share', str(guide['main_share'])]
     if clips:
         args += ['--clips', '30', '--clip-count', str(max(0, options['clips']))]
+        weights = options.get('clip_weights') if 'clip_weights' in options else learned_weights()
+        if weights:
+            # What the posts taught: kinds of cut that do well are picked more, weak ones less.
+            args += ['--clip-weights', json.dumps(weights)]
         if options['clips'] < 0:
             args += ['--favourites-only']
         for moment in options.get('favourites') or []:
@@ -1311,6 +1325,8 @@ def run(job_id):
         parts = [resolve(job_id, ref) for ref in audio_refs]
         cameras = [{'id': chr(65+i), 'label': cam['label'], 'paths': [str(resolve(job_id, clip)) for clip in cam['clips']]}
                    for i, cam in enumerate(camera_refs)]
+        # What the posts have taught so far: a change here is a reason to cut the clips again.
+        options = {**options, 'clip_weights': learned_weights() or None}
         signatures = {'full': signature(options, FULL_KEYS), 'clips': signature(options, CLIP_KEYS)}
         before = previous.get('signatures') or {}
         want_clips = options['clips'] >= 0 or bool(options.get('favourites'))
@@ -1497,7 +1513,7 @@ def deliver(job_id, name, options, out, base, guide, previous=None, full_done=Tr
     On a redo the clips replace the earlier ones at the same moments (same library clip, so its caption,
     queue slot and posting history stay), clips that are no longer wanted leave the queue, and the full
     edit replaces its YouTube draft instead of adding a second one."""
-    from . import media
+    from . import media, performance
     previous = previous or {}
     report = engine_report(out, base)
     music = report.get('music') or {}
@@ -1529,7 +1545,8 @@ def deliver(job_id, name, options, out, base, guide, previous=None, full_done=Tr
             note += '.' + (' ' + options['notes'] if options['notes'] else '')
             entry = {'title': clip.get('title'), 'kind': clip.get('kind'), 'duration': clip.get('duration'),
                      'look': clip.get('look'), 'lead': clip.get('lead_camera'), 'start': clip.get('start'),
-                     'end': clip.get('end'), 'favourite': bool(clip.get('favourite'))}
+                     'end': clip.get('end'), 'favourite': bool(clip.get('favourite')), 'bars': clip.get('bars'),
+                     'cameras': performance.camera_mix(clip.get('shots'))}
             earlier = old[pairs[index]]['id'] if index in pairs else None
             with connect() as db:
                 row = db.execute('SELECT * FROM clips WHERE id=?', (earlier,)).fetchone() if earlier else None

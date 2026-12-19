@@ -28,6 +28,7 @@ const paths = {
   'rotate-cw': 'M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5',
   'rotate-ccw': 'M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5',
   crop: 'M6 2v14a2 2 0 0 0 2 2h14M18 22V8a2 2 0 0 0-2-2H2',
+  alert: 'M12 3l10 18H2zM12 10v5M12 18h.01',
   maximize: 'M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3',
 };
 const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[name] || paths.film}"/></svg>`;
@@ -68,7 +69,7 @@ let instagramView = 'upcoming', youtubeData, youtubeView = 'queue', youtubeOffse
 let loadedModels = [];
 
 const titles = {
-  queue: 'Schedule', instagram: 'Instagram', youtube: 'YouTube', tiktok: 'TikTok',
+  queue: 'Schedule', songs: 'Song spacing', instagram: 'Instagram', youtube: 'YouTube', tiktok: 'TikTok',
   multicam: 'Multicam', library: 'Footage library', history: 'Published',
   insights: 'Audience & voice', activity: 'Activity log', settings: 'Settings',
   connections: 'Connections', 'connect-youtube': 'Connections', 'connect-tiktok': 'Connections',
@@ -290,6 +291,12 @@ async function render() {
 function pageFrame(page, html) {
   const logs = [['history', 'Published'], ['insights', 'Audience & voice'], ['activity', 'Activity log']];
   const settingsViews = ['settings', 'connections', 'connect-youtube', 'connect-tiktok'];
+  if (page === 'queue' || page === 'songs') {
+    const plan = [['queue', 'Plan'], ['songs', 'Song spacing']];
+    return `<nav class="workspace-tabs" aria-label="Schedule">${plan.map(([id, name]) =>
+      `<a href="#${id}" ${id === page ? 'aria-current="page"' : ''}>${name}</a>`
+    ).join('')}</nav>` + html;
+  }
   if (logs.some(([id]) => id === page)) {
     return `<nav class="workspace-tabs" aria-label="Records">${logs.map(([id, name]) =>
       `<a href="#${id}" ${id === page ? 'aria-current="page"' : ''}>${name}</a>`
@@ -315,6 +322,11 @@ async function renderPage(page, version) {
     scheduleData = calendar;
     nextRecords = calendar.days.flatMap(d => [...d.main, ...d.trial]);
     html = scheduleWorkspace(calendar);
+  }
+  if (page === 'songs') {
+    const data = await api('/api/songs/spacing');
+    if (version !== renderVersion) return;
+    html = songSpacing(data);
   }
   if (page === 'instagram') {
     nextRecords = await api(`/api/jobs?status=${instagramView}&lane=${filter === 'all' ? '' : filter}&offset=${offset}&limit=50`);
@@ -632,11 +644,28 @@ function youtubePreferences(data) {
  </form></details></section>`;
 }
 
-function channelPostRow({ name, caption = '', clipId = null, format, when, status, tone = '', detail = '', progress = null, actions, rowAttr = '' }) {
+const CUT_PAYOFF = { rise: true, drop: true };
+function cutLine(cut, compact = false) {
+  if (!cut || !cut.kind) return '';
+  const cams = (cut.cameras || []).filter(c => c.camera);
+  const camText = cams.length
+    ? cams.map(c => `${esc(c.label || 'Camera ' + c.camera)}${c.share != null && cams.length > 1 ? ` ${Math.round(c.share * 100)}%` : ''}`).join(', ')
+    : (cut.lead_label ? esc(cut.lead_label) : '');
+  const parts = [
+    `<span class="cut-kind ${CUT_PAYOFF[cut.kind] ? 'payoff' : 'tease'}">${esc(cut.title || cut.kind)}${cut.bars ? ` · ${cut.bars} bars` : ''}</span>`,
+    camText ? `<span class="cut-cams" title="Cameras in this clip${cut.lead_label ? ', led by ' + esc(cut.lead_label) : ''}">${icon('camera')}${camText}</span>` : '',
+    !compact && cut.look && cut.look !== 'none' ? `<span class="cut-look">${esc(cut.look)} look</span>` : '',
+    !compact && cut.favourite ? '<span class="cut-fav">Your favourite moment</span>' : '',
+  ].filter(Boolean);
+  return `<span class="cut-line" title="${esc(`Cut from ${cut.set || 'a multicam edit'}`)}">${parts.join('')}</span>`;
+}
+
+function channelPostRow({ name, caption = '', clipId = null, format, when, status, tone = '', detail = '', progress = null, actions, rowAttr = '', cut = null }) {
   return `<article class="channel-post" ${rowAttr}>
   ${clipId ? `<img src="/api/preview/${esc(clipId)}" alt="" loading="lazy">` : `<span class="channel-post-placeholder">${icon('film')}</span>`}
   <div class="channel-post-copy"><h3 title="${esc(name)}">${esc(agendaTitle(name))}</h3>
    <p><span>${format}</span>${caption ? ` · ${esc(caption)}` : ''}</p>
+   ${cutLine(cut, true)}
    ${progress === null ? '' : `<progress max="100" value="${progress}" aria-label="Upload progress"></progress>`}</div>
   <div class="channel-post-time">${when ? `<strong>${day(when)}</strong><span>${clock(when)}</span>` : '<span>Unscheduled</span>'}</div>
   <div class="channel-post-state">${badge(status, tone)}${detail ? `<span>${esc(detail)}</span>` : ''}</div>
@@ -1116,6 +1145,44 @@ function scheduleWorkspace(data) {
     : scheduleAgenda(data)}`;
 }
 
+function songSpacing(data) {
+  const days = [];
+  for (let d = new Date(data.start + 'T00:00:00'); d <= new Date(data.end + 'T00:00:00'); d.setDate(d.getDate() + 1)) {
+    days.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`);
+  }
+  const sum = data.summary;
+  const short = iso => new Date(iso + 'T00:00:00').toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  const tiles = [
+    [sum.songs, 'songs in these weeks', `of ${sum.library_songs} in the library`],
+    [sum.close_ahead, 'repeats too close, planned', sum.close_ahead ? 'Rebuild the queue to space them out' : 'Nothing planned too close', sum.close_ahead ? 'warn' : 'good'],
+    [sum.close_past, 'repeats too close, already out', `Last ${Math.round((new Date(data.today) - new Date(data.start)) / 864e5)} days`, sum.close_past ? 'warn' : ''],
+  ];
+  const head = days.map(d => {
+    const at = new Date(d + 'T00:00:00');
+    return `<span class="sp-day ${d === data.today ? 'today' : ''} ${at.getDay() === 1 ? 'week' : ''}" title="${esc(at.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' }))}">${at.getDay() === 1 || d === data.today ? esc(d === data.today ? 'Today' : short(d)) : ''}</span>`;
+  }).join('');
+  const dot = p => {
+    const lane = p.lane === 'main' ? 'Grid (with YouTube & TikTok)' : 'Trial Reel';
+    const warn = p.same_clip ? `Same clip again within ${data.clip_gap_days} days` : p.close ? `Same song again within ${data.song_gap_days} days` : '';
+    return `<i class="sp-dot ${p.lane} ${p.published ? 'out' : 'planned'} ${warn ? 'close' : ''}" tabindex="0" title="${esc(`${p.name} · ${lane} · ${p.published ? 'posted' : 'planned'} ${day(p.at)} ${clock(p.at)}${warn ? ' · ' + warn : ''}`)}"></i>`;
+  };
+  const rows = data.songs.map(g => {
+    const byDay = {};
+    g.posts.forEach(p => (byDay[p.day] ||= []).push(p));
+    const cells = days.map(d => `<span class="sp-cell ${d === data.today ? 'today' : ''} ${new Date(d + 'T00:00:00').getDay() === 1 ? 'week' : ''}">${(byDay[d] || []).map(dot).join('')}</span>`).join('');
+    return `<div class="sp-row ${g.flagged ? 'flagged' : ''}"><span class="sp-name" title="${esc(g.named ? g.label : 'Same audio as ' + g.label)}">${g.flagged ? `<b class="sp-flag" aria-label="${g.flagged} too close">${icon('alert')}${g.flagged}</b>` : '<b class="sp-flag"></b>'}<span>${esc(g.label)}</span><small>${g.clips} clip${g.clips === 1 ? '' : 's'} · ${g.posts.length} post${g.posts.length === 1 ? '' : 's'}</small></span>${cells}</div>`;
+  }).join('');
+  const flaggedList = data.songs.flatMap(g => g.posts.filter(p => p.close || p.same_clip).map(p => ({ g, p })));
+  return header('Song spacing', `Each row is one song (clips with the same audio). A song waits at least ${data.song_gap_days} days before it posts again on the grid or as a Trial, and the same clip at least ${data.clip_gap_days} days.`,
+    `<a class="button small" href="#settings">${icon('settings')}Change the gaps</a><button class="button small" type="button" data-action="rebuild-schedule">${icon('refresh')}Rebuild queue</button>`) +
+    `<div class="sp-tiles">${tiles.map(([n, label, note, tone]) => `<div class="sp-tile ${tone || ''}"><strong>${n}</strong><span>${label}</span><small>${esc(note)}</small></div>`).join('')}</div>
+    <div class="sp-legend" aria-hidden="true"><span><i class="sp-dot main out"></i>Grid post (YouTube &amp; TikTok copy it)</span><span><i class="sp-dot trial out"></i>Trial Reel</span><span><i class="sp-dot main planned"></i>Planned</span><span><i class="sp-dot main out close"></i>Too close to the last one</span></div>
+    ${data.songs.length ? `<div class="sp-scroll" role="img" aria-label="Song timeline from ${esc(short(data.start))} to ${esc(short(data.end))}"><div class="sp-grid" style="--days:${days.length}"><div class="sp-row sp-head"><span class="sp-name">Song</span>${head}</div>${rows}</div></div>` : empty('Nothing posted or planned yet', 'Songs show up here once clips are scheduled.', '', 'clock')}
+    <details class="sp-table"><summary>${flaggedList.length ? `${flaggedList.length} post${flaggedList.length === 1 ? '' : 's'} too close to the last one` : 'Every post, as a list'}</summary>
+      <table><thead><tr><th>When</th><th>Song</th><th>Clip</th><th>Where</th><th>Note</th></tr></thead><tbody>${(flaggedList.length ? flaggedList : data.songs.flatMap(g => g.posts.map(p => ({ g, p })))).sort((a, b) => a.p.at - b.p.at).map(({ g, p }) =>
+        `<tr><td>${day(p.at)} ${clock(p.at)}</td><td>${esc(g.label)}</td><td>${esc(p.name)}</td><td>${p.lane === 'main' ? 'Grid' : 'Trial'}${p.published ? '' : ' · planned'}</td><td>${p.same_clip ? 'Same clip again' : p.close ? 'Same song again' : ''}</td></tr>`).join('')}</tbody></table></details>`;
+}
+
 function rerenderSchedule() {
   if (currentPage !== 'queue' || !scheduleData) return render();
   $('#content').innerHTML = pageFrame('queue', scheduleWorkspace(scheduleData));
@@ -1176,7 +1243,7 @@ function agendaGroups(entry, platform) {
       if (parent && Math.abs(parent.at - at) < 300) {
         parent.items.push(item);
         if (!parent.song && job.song) parent.song = job.song;
-      } else groups.set(lane + ':' + job.id, { at, clip, title: job.name || job.title, caption: job.caption || '', song: job.song || '', items: [item] });
+      } else groups.set(lane + ':' + job.id, { at, clip, title: job.name || job.title, caption: job.caption || '', song: job.song || '', cut: job.cut || null, items: [item] });
     }
   }
   return [...groups.values()].sort((a, b) => a.at - b.at);
@@ -1233,6 +1300,7 @@ function scheduleAgenda(data) {
         <div class="agenda-copy">
           <h3 title="${esc(group.title)}">${esc(agendaTitle(group.title))}</h3>
           ${group.song ? `<span class="song-chip">♪ ${esc(group.song)}</span>` : ''}
+          ${cutLine(group.cut, true)}
           ${group.caption ? `<p class="agenda-caption">${esc(group.caption)}</p>` : ''}
           <div class="agenda-destinations">${group.items.map(agendaDestination).join('')}</div>
         </div>
@@ -1250,6 +1318,7 @@ function schedulePost(j) {
     <img src="/api/preview/${j.clip_id}" alt="" loading="lazy">
     <span class="schedule-post-copy">
       <strong>${esc(agendaTitle(j.name))}</strong>
+      ${cutLine(j.cut, true)}
       <span class="schedule-caption">${esc(j.caption)}</span>
       <span class="schedule-status ${j.error || !j.approved ? 'attention' : ''}">${esc(status)}${j.forced ? ' · Placed' : j.pinned ? ' · Pinned' : ''}</span>
       ${KIND_SHORT[j.kind] || (j.post_on && !j.pinned) ? `<span class="clip-flags">${KIND_SHORT[j.kind] ? `<span class="flag kind">${esc(KIND_SHORT[j.kind])}</span>` : ''}${j.post_on && !j.pinned ? '<span class="flag dated">Dated</span>' : ''}</span>` : ''}
@@ -1688,7 +1757,7 @@ function jobRow(j) {
   const status = j.status === 'published' ? 'Published' : j.status === 'rejected' ? 'Rejected' : postingNow(j) ? 'Posting now' : j.disabled ? 'Excluded' :
     j.error ? 'Needs attention' : !j.approved ? 'Needs review' : j.status === 'queued' ? (j.scheduled_at ? 'Scheduled' : 'Unscheduled') : j.status;
   return channelPostRow({
-    name: j.name, caption: j.caption, clipId: j.clip_id, format: laneTag(j.lane),
+    name: j.name, caption: j.caption, clipId: j.clip_id, format: laneTag(j.lane), cut: j.cut,
     when: j.published_at || j.scheduled_at, status,
     tone: j.error ? 'rust' : j.status === 'published' ? 'green' : !j.approved ? 'amber' : '',
     detail: j.pinned ? 'Time pinned' : '',
@@ -2688,7 +2757,7 @@ function mcJob(j) {
  ${mcSyncReport(j)}
  ${r.clips?.length ? `<details class="mc-cliplist"><summary>${r.clips.length} clip${r.clips.length === 1 ? '' : 's'}${(r.replaced || r.added || r.retired) && r.runs > 1 ? ` · last redo: ${[r.replaced ? r.replaced + ' replaced' : '', r.added ? r.added + ' new' : '', r.retired ? r.retired + ' taken out of the queue' : ''].filter(Boolean).join(', ')}` : ''}</summary><ul class="mc-clips">${r.clips.map(c => `<li>${c.favourite ? '<span class="mc-star" title="Your favourite moment">★</span> ' : ''}${esc(c.title || 'Clip')} <span>${c.start != null ? mcClock(c.start) + ' · ' : ''}${Math.round(c.duration || 0)}s${c.look && c.look !== 'none' ? ' · ' + esc(c.look) : ''}</span></li>`).join('')}</ul></details>` : ''}
  ${!active && ['done', 'failed', 'cancelled', 'interrupted'].includes(j.status) && j.config?.audio ? (j.sources
-    ? `<div class="mc-redo-bar"><button type="button" class="button small" data-mc-redo="${j.id}">${icon('edit')}Change &amp; redo</button><span class="help">Mark favourite moments, fix a camera, change the clip shape or count. Only what changes is rendered again, and nothing is added twice.</span></div>`
+    ? `<div class="mc-redo-bar"><button type="button" class="button small" data-mc-redo="${j.id}">${icon('edit')}Change &amp; redo</button>${Object.keys(mcData?.performance?.weights || {}).length && j.status === 'done' ? `<button type="button" class="button small" data-mc-recut="${j.id}">${icon('spark')}Re-cut with what works</button>` : ''}<span class="help">Mark favourite moments, fix a camera, change the clip shape or count. Only what changes is rendered again, and nothing is added twice.</span></div>`
     : `<div class="mc-redo-bar"><button type="button" class="button small" data-mc-action="reopen" data-id="${j.id}">${icon('upload')}Reopen to add files</button><span class="help">The camera files were cleared after this render. Add them again to redo it: the new clips replace these, keeping captions and queue places.</span></div>`) : ''}
  <div class="inline-actions" style="margin-top:8px">${active ? `<button type="button" class="text-button" data-mc-action="cancel" data-id="${j.id}">Cancel</button>` : ''}${['failed', 'interrupted', 'cancelled'].includes(j.status) && j.sources ? `<button type="button" class="button small" data-mc-action="retry" data-id="${j.id}">Retry</button>` : ''}${!active && j.sources && j.status !== 'draft' ? `<button type="button" class="text-button" data-mc-action="reopen" data-id="${j.id}">Add or swap files</button>` : ''}${r.full && !r.youtube && j.status === 'done' ? `<a class="button small" href="/api/multicam/jobs/${j.id}/full" download>${icon('upload')}Download full edit</a>` : ''}${r.queued ? `<a class="text-button" href="#library">See clips</a>` : ''}${r.youtube_job_id ? `<button type="button" class="text-button" data-mc-youtube="${r.youtube_job_id}">Review on YouTube</button>` : r.youtube ? '<a class="text-button" href="#youtube">Open YouTube</a>' : ''}${!active && j.sources ? `<button type="button" class="text-button" data-mc-action="free" data-id="${j.id}" title="Camera files are kept for 30 days after the last render so you can redo the edit.">Clear camera files</button>` : ''}${!active ? `<button type="button" class="text-button" data-mc-action="delete" data-id="${j.id}">Delete</button>` : ''}</div>
  ${j.log?.length ? `<details class="mc-log"><summary>Engine log</summary><pre>${esc(j.log.join('\n'))}</pre></details>` : ''}</article>`;
@@ -2718,13 +2787,31 @@ function multicamView(data) {
  <label class="field">Quality<select name="quality"><option value="1080">1080p · fastest</option><option value="2160">4K · slower</option></select></label>
  <label class="field">Notes for the AI (optional)<textarea name="notes" maxlength="2000" rows="3" placeholder="e.g. Big drop at 42:10. Skip the first five minutes."></textarea></label>
  ${sources.length ? `<details class="mc-sources"><summary>Use files already on the server (${sources.length})</summary><ul>${sources.map(f => `<li><span>${esc(f.path)} · ${fmtSize(f.size)}</span><button type="button" class="text-button" data-mc-source="${esc(f.path)}" data-kind="${f.kind}">${f.kind === 'audio' ? 'Use as mix' : 'Add camera'}</button></li>`).join('')}</ul></details>` : `<p class="help">Huge files? Copy them into <code>${esc(data.source_folder)}</code> on the server.</p>`}</details>`;
-  return header('Multicam', 'Sync camera angles to a mix and create a full set and social clips.') + `<div class="mc-layout">
+  return header('Multicam', 'Sync camera angles to a mix and create a full set and social clips.') + mcLearned(data.performance) + `<div class="mc-layout">
  <form id="mc-form" class="mc-form" novalidate>
  <section class="mc-room ${room ? '' : 'mc-room-new'}" id="mc-room-box"><div id="mc-room-body">${room ? mcRoomBody() : mcStartPanel(data)}</div>
  <input type="file" id="mc-files" multiple accept="video/mp4,video/quicktime,audio/*,.mp4,.mov,.wav,.aif,.aiff,.flac,.mp3,.m4a" hidden></section>
  ${room ? options + (() => { const t = mcStartText(); return `<div class="mc-startbar" id="mc-startbar"><p class="mc-startinfo" id="mc-startinfo" role="status">${esc(t.info)}</p><button class="primary ${t.armed ? 'armed' : ''}" type="submit" id="mc-start" ${t.disabled ? 'disabled' : ''}>${icon('spark')}<span>${t.label}</span></button></div>`; })() : ''}
  </form>
  <aside class="mc-side"><h2>Edits</h2><div id="mc-jobs">${mcJobs(data)}</div></aside></div>`;
+}
+
+function mcLearned(perf) {
+  const kinds = perf?.facets?.kind || [];
+  const advice = perf?.advice || [];
+  const intro = 'Every clip is cut so the drop lands inside it: build-ups never stop short of the drop, and grooves only fill in once every drop is used.';
+  if (!kinds.length) {
+    return `<details class="mc-learned"><summary>${icon('chart')}What your posts teach the cutter <span class="help">Nothing to learn from yet</span></summary><p>${intro} Once clips from your edits have been posted for a day, Reelflow compares how each kind does (drops, build-ups into the drop, grooves; which camera led; how long) and the next edit cuts more of what works.</p></details>`;
+  }
+  const max = Math.max(1.5, ...kinds.map(k => k.lift));
+  const bar = k => `<li><span>${esc(k.name)}</span><span class="mc-lift-track"><i class="${k.lift >= 1 ? 'up' : 'down'}" style="width:${Math.round(k.lift / max * 100)}%"></i><b style="left:${Math.round(1 / max * 100)}%" aria-hidden="true"></b></span><strong>${k.lift >= 1 ? '+' : '−'}${Math.round(Math.abs(k.lift - 1) * 100)}%</strong><small>${k.posts} post${k.posts === 1 ? '' : 's'}</small></li>`;
+  const weights = perf.weights || {};
+  return `<details class="mc-learned" ${advice.some(a => a.tone === 'warn') ? 'open' : ''}><summary>${icon('chart')}What your posts teach the cutter <span class="help">${perf.judged} post${perf.judged === 1 ? '' : 's'} so far${Object.keys(weights).length ? ' · new edits use this' : ''}</span></summary>
+    <p>${intro}</p>
+    ${advice.length ? `<ul class="mc-advice">${advice.map(a => `<li class="${a.tone}">${esc(a.text)}</li>`).join('')}</ul>` : ''}
+    <ul class="mc-lifts" aria-label="Engagement compared with your usual post, by kind of cut">${kinds.map(bar).join('')}</ul>
+    ${(perf.facets.lead || []).length > 1 ? `<p class="help">By lead camera: ${perf.facets.lead.map(k => `${esc(k.name)} ${k.lift >= 1 ? '+' : '−'}${Math.round(Math.abs(k.lift - 1) * 100)}% (${k.posts})`).join(' · ')}</p>` : ''}
+  </details>`;
 }
 
 function mcStartText() {
@@ -3469,7 +3556,7 @@ async function openClip(id) {
   if (!clip) return;
   let coverOverride;
   $('#editor-title').textContent = 'Clip details';
-  $('#editor-body').innerHTML = `${clipExport(clip)}<p class="editor-name">${esc(clip.name)}</p>
+  $('#editor-body').innerHTML = `${clipExport(clip)}<p class="editor-name">${esc(clip.name)}</p>${clip.cut ? `<div class="cut-detail">${cutLine(clip.cut)}</div>` : ''}
   <form id="clip-form">
    <label class="field">Caption<textarea name="caption" maxlength="2200" placeholder="Write a caption, or connect AI in Settings.">${esc(clip.caption)}</textarea></label>
    <div class="drawer-actions" style="margin-top:8px">
@@ -3652,6 +3739,14 @@ document.addEventListener('click', async e => {
       return;
     }
     if (target.dataset.mcRedo) { openMcRedo(target.dataset.mcRedo); return; }
+    if (target.dataset.mcRecut) {
+      await busy(target, async () => {
+        await api(`/api/multicam/jobs/${target.dataset.mcRecut}/redo`, 'POST', {});
+        toast('Cutting it again with what your posts have shown works. The new clips replace these, keeping captions and queue places.');
+        await render();
+      });
+      return;
+    }
     if (target.dataset.mcAction) {
       const action = target.dataset.mcAction;
       if (action === 'delete' && !confirm('Delete this edit and its files? Clips already in the library stay.')) return;

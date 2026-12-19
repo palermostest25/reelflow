@@ -250,8 +250,10 @@ class MusicalClipTests(unittest.TestCase):
         self.assertEqual(len(chosen), 6)
         drops = [c['moment'] for c in chosen if c['moment'].startswith('drop')]
         self.assertEqual(len(drops), len(set(drops)))                  # no drop used twice
-        self.assertGreaterEqual(len({c['kind'] for c in chosen}), 3)
-        self.assertTrue(any(c['kind'] == 'groove' for c in chosen))   # some without a drop at all
+        self.assertEqual(len(drops), len(info['drops']))               # every drop is in a clip
+        self.assertGreaterEqual(len({c['kind'] for c in chosen}), 2)
+        self.assertFalse(any(c['kind'] in planner.TEASE for c in chosen))   # nothing stops short of its drop
+        self.assertTrue(any(c['kind'] == 'groove' for c in chosen))   # grooves fill in once the drops are used
         for a, b in zip(chosen, chosen[1:]):
             self.assertLessEqual(a['end'], b['start'] + 1e-6)              # not a single shared frame
         thirds = {int(3 * (c['start'] + c['end']) / 2 / info['duration']) for c in chosen}
@@ -261,6 +263,9 @@ class MusicalClipTests(unittest.TestCase):
         self.assertEqual(chosen, planner.choose_musical(candidates, 6, 'best', info['duration']))
         # As many as fit: short and long clips together, and still no frame used twice.
         everything = planner.choose_musical(candidates, 0, 'best', info['duration'])
+        payoff = [c for c in everything if c['kind'] in planner.PAYOFF]
+        self.assertEqual(len({c['moment'] for c in payoff}), len(info['drops']))
+        self.assertLessEqual(len(everything) - len(payoff), max(1, round(len(payoff) / 3)))  # grooves only as filler
         self.assertGreater(len({round(c['end'] - c['start']) for c in everything}), 1)
         for i, a in enumerate(everything):
             for b in everything[i + 1:]:

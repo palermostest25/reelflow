@@ -481,6 +481,11 @@ def choose_clips(windows, count, mode='best', avoid=()):
 CLIP_TITLES = {'rise': 'Build-up and drop', 'drop': 'Drop', 'build': 'Build-up', 'groove': 'Groove',
                'breakdown': 'Breakdown', 'moment': 'Highlight'}
 CLIP_BASE = {'rise': 1.2, 'drop': 0.8, 'groove': 0.55, 'build': 0.5, 'breakdown': 0.35, 'moment': 0.5}
+# Clips that pay off: the drop lands inside them. A build-up that stops on the drop, or a breakdown, leaves
+# viewers waiting for something that never comes, so those are only cut when the DJ marks the moment.
+PAYOFF = ('rise', 'drop')
+TEASE = ('build', 'breakdown')
+FILLER_PER_PAYOFF = 1 / 3   # as many as fit: at most one groove for every three clips with a drop
 MIN_CLIP, MAX_CLIP = 6.0, 60.0   # seconds; shorter phrases feel cut off, longer ones lose people
 
 
@@ -494,7 +499,7 @@ def nearest_index(values, t):
     return i if values[i] - t < t - values[i - 1] else i - 1
 
 
-def musical_clips(music, cameras, total, fps, scores=None, excludes=()):
+def musical_clips(music, cameras, total, fps, scores=None, excludes=(), weights=None):
     """Every candidate clip the music offers, scored. Kinds:
 
     rise       the build-up then the drop, landing after the drop's 4th or 8th bar
@@ -552,7 +557,8 @@ def musical_clips(music, cameras, total, fps, scores=None, excludes=()):
             return
         if not fully_covered(cameras, round(a * fps), round(b * fps)):
             return
-        value = CLIP_BASE[kind] + 0.6 * level(a if loud_from is None else loud_from, land) + 0.4 * picture(a, b) + extra
+        value = (CLIP_BASE[kind] * (weights or {}).get(kind, 1.0) + 0.6 * level(a if loud_from is None else loud_from, land)
+                 + 0.4 * picture(a, b) + extra)
         if length > 40:
             value -= 0.15
         if length < 9:
@@ -668,25 +674,38 @@ def favourite_clips(candidates, favourites, music, total, fps):
 
 
 def choose_musical(candidates, count, mode='best', duration=None, preset=()):
-    """A varied pick: each drop is used once before any is reused, clips spread over the whole set,
-    the kinds are mixed, and no two share a single frame (not even the last ringing beat), so clips of
-    different lengths are never the same scene.
-    sequence walks through the set in order instead. count 0 = as many as fit."""
+    """A pick that keeps viewers: every drop is used (once) before anything without one, a build-up never
+    stops short of its drop, clips spread over the whole set, the kinds are mixed, and no two share a
+    single frame (not even the last ringing beat), so clips of different lengths are never the same scene.
+    sequence walks through the set in order instead. count 0 = as many as fit, grooves only as filler."""
+    candidates = [c for c in candidates if c['kind'] not in TEASE or c.get('favourite')]
     if not candidates:
         return []
     span = duration or max(c['end'] for c in candidates)
     spacing = span / count if count else 90.0
     want = (count + len(preset)) if count else len(candidates) + len(preset)
     chosen = list(preset)
+    if not count:
+        payoffs = len({c['moment'] for c in candidates if c['kind'] in PAYOFF})
+        filler_cap = max(1, round(payoffs * FILLER_PER_PAYOFF)) if payoffs else None
+    else:
+        filler_cap = None
 
     def free(c):
+        if filler_cap is not None and c['kind'] not in PAYOFF and not c.get('favourite') and \
+                sum(1 for o in chosen if o['kind'] not in PAYOFF and not o.get('favourite')) >= filler_cap:
+            return False
         return all(c['end'] <= o['start'] + 1e-6 or c['start'] >= o['end'] - 1e-6 for o in chosen)
 
     def adjusted(c, spread=True):
         value = c['score']
+        unused_drop = c['kind'] in PAYOFF and not any(o['moment'] == c['moment'] for o in chosen)
+        value += 1.0 if unused_drop else 0.0   # a drop nobody has heard yet beats any groove
         value -= 1.5 * sum(1 for o in chosen if o['moment'] == c['moment'])
-        value -= 0.3 * sum(1 for o in chosen if o['kind'] == c['kind'])
-        value -= 0.15 * sum(1 for o in chosen if o['kind'] == c['kind'] and o['bars'] == c['bars'])
+        # Mix the kinds by share, not by count: a long set must not run out of drops to pick from.
+        if chosen:
+            value -= 0.5 * sum(1 for o in chosen if o['kind'] == c['kind']) / len(chosen)
+            value -= 0.25 * sum(1 for o in chosen if o['kind'] == c['kind'] and o['bars'] == c['bars']) / len(chosen)
         if spread and chosen:
             centre = (c['start'] + c['end']) / 2
             gap = min(abs(centre - (o['start'] + o['end']) / 2) for o in chosen)
@@ -720,10 +739,12 @@ def choose_musical(candidates, count, mode='best', duration=None, preset=()):
     return sorted(chosen, key=lambda c: c['start'])
 
 
-def social_clips(music, cameras, total, fps, count, mode='best', lengths=(), scores=None, excludes=(), favourites=()):
+def social_clips(music, cameras, total, fps, count, mode='best', lengths=(), scores=None, excludes=(), favourites=(),
+                 weights=None):
     """Engine 2's social clips: musical candidates (or timed highlights without a beat grid), chosen for variety.
-    Moments the DJ marked as favourites always get a clip, on top of the count."""
-    candidates = musical_clips(music, cameras, total, fps, scores, excludes)
+    Moments the DJ marked as favourites always get a clip, on top of the count. weights (kind -> factor)
+    come from how earlier clips of each kind did once posted."""
+    candidates = musical_clips(music, cameras, total, fps, scores, excludes, weights)
     if not candidates:
         candidates = highlight_clips(music, cameras, total, fps, list(lengths), scores, excludes)
     preset = favourite_clips(candidates, favourites, music, total, fps) if favourites else []

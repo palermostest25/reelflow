@@ -331,3 +331,43 @@ def test_song_normalization_multi_offset_shazam_and_four_set_rotation(monkeypatc
     order = lane_order('main')
     first_four_sets = {next(i for i, grp in enumerate(sets) if cid in grp) for cid in order[:4] if any(cid in grp for grp in sets)}
     assert len(first_four_sets) >= 3
+
+
+def test_a_song_is_spaced_across_grid_and_trials_and_a_clip_never_repeats_within_a_week():
+    big = add_clips('upload:lanes', 4, song=lambda i: 'Big Tune' if i < 2 else f'Track {i}')
+    set_settings(conserve=False, trials_enabled=True, main_per_day=1, trials_per_day=2)
+    plan(NOW)
+    zone = ZoneInfo('Australia/Perth')
+    day = lambda ts: datetime.fromtimestamp(ts, zone).date()
+    with connect() as db:
+        posts = db.execute("SELECT clip_id,lane,scheduled_at FROM jobs WHERE scheduled_at IS NOT NULL").fetchall()
+    song = {big[0]: 'big', big[1]: 'big', big[2]: 't2', big[3]: 't3'}
+    for a in posts:
+        for b in posts:
+            if a is b:
+                continue
+            gap = abs((day(a['scheduled_at']) - day(b['scheduled_at'])).days)
+            if song[a['clip_id']] == song[b['clip_id']]:
+                assert gap >= 7, (a['lane'], b['lane'], gap)
+    # Every clip still gets both of its posts, just spread out.
+    assert len(posts) == 8
+
+
+def test_song_spacing_view_flags_a_song_that_came_back_too_soon():
+    a, b, other = add_clips('upload:view', 3, song=lambda i: 'Big Tune' if i < 2 else 'Other track')
+    with connect(True) as db:
+        for lane in ('main', 'trial'):
+            for cid in (a, b, other):
+                db.execute("INSERT OR IGNORE INTO jobs(clip_id,lane,caption,approved) VALUES(?,?,'A caption.',1)", (cid, lane))
+        db.execute("UPDATE jobs SET status='published',published_at=? WHERE clip_id=? AND lane='main'", (time.time()-3*86400, a))
+        db.execute("UPDATE jobs SET scheduled_at=? WHERE clip_id=? AND lane='trial'", (time.time()+86400, b))
+        db.execute("UPDATE jobs SET scheduled_at=? WHERE clip_id=? AND lane='trial'", (time.time()+2*86400, a))
+    with TestClient(app) as client:
+        assert client.post('/api/login', json={'password': c.PASSWORD}).status_code == 200
+        data = client.get('/api/songs/spacing').json()
+    big = next(g for g in data['songs'] if g['label'] == 'Big Tune')
+    assert big['clips'] == 2 and len(big['posts']) == 3 and big['flagged'] == 2
+    assert [p['close'] for p in big['posts']] == [False, True, True]
+    assert [p['same_clip'] for p in big['posts']] == [False, False, True]
+    assert data['songs'][0]['label'] == 'Big Tune'
+    assert data['summary']['close_ahead'] == 2 and data['summary']['close_past'] == 0

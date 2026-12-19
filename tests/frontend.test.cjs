@@ -185,6 +185,11 @@ test('schedule diagnostics, tiktok workspace, and multicam shared drafts render 
     };
     queueView = 'agenda';
     const schedHtml = scheduleWorkspace(cal);
+    const songsHtml = songSpacing({start:'2026-12-01', end:'2026-12-10', today:'2026-12-05', song_gap_days:7, clip_gap_days:7,
+      summary:{songs:1, posts:2, close_past:0, close_ahead:1, same_clip:0, library_songs:40},
+      songs:[{key:'song:x', label:'Big Tune', named:true, clips:2, flagged:1, next:1, posts:[
+        {job:1, clip_id:'a', name:'a.mp4', lane:'main', published:true, at:1796400000, day:'2026-12-03', close:false, same_clip:false},
+        {job:2, clip_id:'b', name:'b.mp4', lane:'trial', published:false, at:1796600000, day:'2026-12-06', close:true, same_clip:false}]}]});
     const ttAutoHtml = tiktokWorkspace({jobs:[], more:false, connected:true, auto_approve:true, mirror_grid:true, mirrors:{linked:1}});
     const ttManualHtml = tiktokWorkspace({jobs:[], more:false, connected:true, auto_approve:false, mirror_grid:true, mirrors:{waiting:2}});
     mcRoomId = 'abcdef0123456789';
@@ -206,10 +211,14 @@ test('schedule diagnostics, tiktok workspace, and multicam shared drafts render 
     const mcHtml = multicamView(mcData);
     mcRoomId = null; mcRoom = null;
     const mcStartHtml = multicamView(mcData);
-    ({schedHtml, ttAutoHtml, ttManualHtml, mcHtml, mcStartHtml});
+    ({schedHtml, songsHtml, ttAutoHtml, ttManualHtml, mcHtml, mcStartHtml});
   `, context);
   assert.match(out.schedHtml, /YouTube isn’t signed in/);
   assert.match(out.schedHtml, /Rebuild queue/);
+  assert.match(out.songsHtml, /Big Tune/);
+  assert.match(out.songsHtml, /sp-dot trial planned close/);
+  assert.match(out.songsHtml, /Same song again within 7 days/);
+  assert.equal((out.songsHtml.match(/class="sp-cell/g) || []).length, 10);
   assert.match(out.ttAutoHtml, /Hands-free auto-approval is on/);
   assert.match(out.ttAutoHtml, /Matches your Instagram grid/);
   assert.doesNotMatch(out.ttAutoHtml, /Build from footage/);

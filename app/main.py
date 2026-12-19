@@ -267,6 +267,24 @@ def channel_state(has_account, connected, paused):
         return 'reconnect' if has_account else 'disconnected'
     return 'paused' if paused else 'connected'
 
+def attach_cuts(db, rows, key='clip_id'):
+    """How each multicam clip was cut (kind, cameras, lead, look), so posting views can show it."""
+    from . import performance
+    try:
+        cuts = performance.clip_cuts(db)
+    except Exception:
+        cuts = {}
+    for r in rows:
+        r['cut'] = cuts.get(r[key])
+    return rows
+
+@app.get('/api/performance')
+def performance_report():
+    """What kinds of cut work once posted, the weights the cutter uses, and advice in plain words."""
+    from . import performance
+    with connect() as db:
+        return performance.report(db)
+
 @app.get('/api/schedule')
 def schedule(days: int = None):
     """Read the actual persisted queue, grouped in the audience's local calendar."""
@@ -284,6 +302,7 @@ def schedule(days: int = None):
             WHERE j.status!='rejected' AND c.disabled=0
             AND COALESCE(j.published_at,j.scheduled_at)>=? AND COALESCE(j.published_at,j.scheduled_at)<?
             ORDER BY COALESCE(j.published_at,j.scheduled_at),j.id""",(start.timestamp(),end.timestamp()))]
+        attach_cuts(db, rows)
         unscheduled = db.execute("SELECT COUNT(*) FROM jobs j JOIN clips c ON c.id=j.clip_id WHERE j.status IN ('queued','retry') AND c.disabled=0 AND j.scheduled_at IS NULL").fetchone()[0]
         overdue = db.execute("SELECT COUNT(*) FROM jobs j JOIN clips c ON c.id=j.clip_id WHERE j.status NOT IN ('published','rejected') AND c.disabled=0 AND j.scheduled_at<?",(start.timestamp(),)).fetchone()[0]
         preparing = db.execute("SELECT COUNT(*) FROM clips WHERE disabled=0 AND status IN ('processing','captioning','needs_caption')").fetchone()[0]
@@ -417,6 +436,15 @@ def schedule_rebuild():
         event('Schedule queue rebuilt across connected channels.', db=db)
     return {'ok': True, **summary}
 
+@app.get('/api/songs/spacing')
+def song_spacing(back: int = 21, ahead: int = 28):
+    """Every song posted or planned around today, with repeats that come too close."""
+    from . import spacing
+    if not (0 <= back <= 90 and 1 <= ahead <= 90):
+        raise HTTPException(422, 'Invalid range.')
+    with connect() as db:
+        return spacing.timeline(db, time.time(), back, ahead)
+
 @app.get('/api/schedule/tray')
 def schedule_tray(q: str = '', offset: int = 0):
     from . import schedule as hand
@@ -444,7 +472,7 @@ def jobs(status: str='upcoming', lane: str='', offset: int=0, limit: int=100):
             params = (today.timestamp(),)
         else:
             params = ()
-        return [dict(r) for r in db.execute('SELECT j.*,c.name,c.duration,c.category,c.disabled,c.post_on,'+KIND_SQL+' AS kind FROM jobs j JOIN clips c ON c.id=j.clip_id LEFT JOIN intake_batches b ON b.id=c.batch WHERE '+filters[status]+(' AND j.lane=?' if lane else '')+' ORDER BY '+order+' LIMIT ? OFFSET ?',params+((lane,) if lane else ())+(limit,offset))]
+        return attach_cuts(db, [dict(r) for r in db.execute('SELECT j.*,c.name,c.duration,c.category,c.disabled,c.post_on,'+KIND_SQL+' AS kind FROM jobs j JOIN clips c ON c.id=j.clip_id LEFT JOIN intake_batches b ON b.id=c.batch WHERE '+filters[status]+(' AND j.lane=?' if lane else '')+' ORDER BY '+order+' LIMIT ? OFFSET ?',params+((lane,) if lane else ())+(limit,offset))])
 
 @app.get('/api/jobs/{job_id}')
 def job_detail(job_id: int):
@@ -508,6 +536,8 @@ def clips(offset: int=0, limit: int=100, view: Literal['all','unposted','posted'
         r['similar'] = matches_by_clip.get(r['id'], [])[:12]
         r['top_match'] = r['similar'][0]['score'] if r['similar'] else (100 if r['song_clips'] else 0)
         r['song_named'] = bool(r['song'])
+    with connect() as db:
+        attach_cuts(db, rows, 'id')
     return rows
 
 
@@ -1225,9 +1255,14 @@ class MulticamNew(BaseModel):
 
 @app.get('/api/multicam')
 def multicam_overview():
-    from . import multicam
+    from . import multicam, performance
+    try:
+        with connect() as db:
+            learned = performance.report(db)
+    except Exception:
+        learned = None
     return {'jobs':multicam.jobs(),'sources':multicam.sources(),'source_folder':str(multicam.source_root()),
-            'chunk':multicam.CHUNK,'counts':multicam.CLIP_COUNTS}
+            'chunk':multicam.CHUNK,'counts':multicam.CLIP_COUNTS,'performance':learned}
 
 @app.post('/api/multicam/jobs')
 def multicam_create(body: MulticamNew):
