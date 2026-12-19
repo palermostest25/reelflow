@@ -69,3 +69,14 @@ def test_posting_views_show_how_a_clip_was_cut_and_the_cutter_gets_the_weights(t
     args = multicam.command('abcdef0123456789', opts, [{'id': 'A', 'label': 'Wide', 'paths': ['/tmp/a.mp4']}], {}, tmp_path, 'Night',
                             full=False, clips=True)
     assert json.loads(args[args.index('--clip-weights') + 1]) == {'rise': 1.3, 'build': 0.6}
+
+
+def test_grid_posts_lead_with_clips_that_land_a_drop_and_trials_take_the_teasers():
+    ids = add_clips('upload:tease', 3)
+    meta = {ids[0]: {'song': 'a', 'kind': 'performance', 'batch': 'b', 'tease': True},
+            ids[1]: {'song': 'b', 'kind': 'performance', 'batch': 'b', 'tease': False},
+            ids[2]: {'song': 'c', 'kind': 'performance', 'batch': 'b', 'tease': True}}
+    pending = [{'id': n, 'clip_id': cid, 'category': ''} for n, cid in enumerate(ids)]
+    position = {0: 1, 1: 2, 2: 3}
+    assert candidates(pending, position, meta, [], {}, lane='main')[0]['clip_id'] == ids[1]
+    assert candidates(pending, position, meta, [], {}, lane='trial')[0]['clip_id'] == ids[0]

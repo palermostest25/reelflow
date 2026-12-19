@@ -106,7 +106,7 @@ def running_order(pending, meta, seed, lane):
             position[j['id']] = (i+offset)/len(members)
     return position
 
-def candidates(pending, position, meta, recent_songs, last, recent_kinds=(), spacing=None, recent_batches=(), recent_artists=(), wanted=frozenset()):
+def candidates(pending, position, meta, recent_songs, last, recent_kinds=(), spacing=None, recent_batches=(), recent_artists=(), wanted=frozenset(), lane='main'):
     """Clips to try for the next slot, best first.
 
     1. Never repeat a song sooner than its share of the stock allows (up to five posts apart),
@@ -150,7 +150,10 @@ def candidates(pending, position, meta, recent_songs, last, recent_kinds=(), spa
         else:
             local = (1, 0, 0, False, position[j['id']])
         # A kind of cut that does badly once posted (say, build-ups) waits behind the ones that work.
-        return (too_soon, not dominant, m['batch'] not in wanted, bool(m.get('weak')), local)
+        # Grid posts (and their Shorts and TikToks) go to followers: a multicam clip with no drop in it (a
+        # build-up that stops short, a breakdown) waits behind the ones that land a drop. Trials may test them.
+        held_back = bool(m.get('weak')) or (lane == 'main' and bool(m.get('tease')))
+        return (too_soon, not dominant, m['batch'] not in wanted, held_back, local)
     return sorted(ordered,key=key)
 
 KIND_SQL = "COALESCE(NULLIF(c.kind,''),b.kind,'performance')"
@@ -179,10 +182,10 @@ def clip_meta(db):
     try:
         from . import performance
         weak = performance.weak_kinds(db)
-        cuts = {cid: cut['kind'] for cid, cut in performance.clip_cuts(db).items()} if weak else {}
+        cuts = {cid: cut['kind'] for cid, cut in performance.clip_cuts(db).items()}
     except Exception:
         weak, cuts = set(), {}
-    return {r['id']:{'weak': cuts.get(r['id']) in weak,'name':r['name'],'batch':r['batch'] or 'set:'+r['id'],'mode':r['mode'],'batch_at':r['batch_at'],
+    return {r['id']:{'weak': cuts.get(r['id']) in weak, 'tease': cuts.get(r['id']) in ('build', 'breakdown'),'name':r['name'],'batch':r['batch'] or 'set:'+r['id'],'mode':r['mode'],'batch_at':r['batch_at'],
                      'quota':{'main':r['main_per_week'],'trial':r['trial_per_week']},
                      'song':songs.get(r['id'],r['id']),'artist':song_artist(r['song']),'kind':r['kind'],'post_on':day_or_none(r['post_on']),'post_at':r['post_at'],
                      'not_before':day_or_none(r['not_before']),'not_after':day_or_none(r['not_after']),
@@ -354,7 +357,7 @@ def plan(now=None, *, db=None):
                                 all(abs((cur_date-seen).days)>=song_gap for seen in song_days.get(meta[j['clip_id']]['song'], ()))]
                     elapsed = ((cur_date - week).days + 1) / 7
                     wanted = frozenset(b for b, n in quotas.items() if n and week_counts.get((b, week), 0) < n * elapsed)
-                    for j in candidates(eligible, position, meta, recent_songs, last, recent_kinds, spacing, recent_batches, recent_artists, wanted):
+                    for j in candidates(eligible, position, meta, recent_songs, last, recent_kinds, spacing, recent_batches, recent_artists, wanted, lane):
                         if other_enabled:
                             other_at = lane_times.get((j['clip_id'], other_lane))
                             if other_at is not None and abs(ts - other_at) < min_gap_sec:
