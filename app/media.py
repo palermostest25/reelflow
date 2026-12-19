@@ -276,10 +276,11 @@ def clip_crop(path, clip_id, duration, width, height):
 
 
 def check_bars(limit=6):
-    """Look for bars in footage not checked yet (older multicam clips) and rebuild the ones that have them."""
+    """Look at footage not checked yet (older multicam clips) for bars and for a picture on its side, and
+    rebuild the clips that need either fixed."""
     with connect() as db:
-        rows = db.execute("""SELECT id,name,source,duration,width,height FROM clips WHERE crop IS NULL AND disabled=0
-            AND status IN ('ready','captioning','needs_caption') AND media_version>=?
+        rows = db.execute("""SELECT id,name,source,duration,width,height FROM clips WHERE (crop IS NULL OR turn IS NULL)
+            AND disabled=0 AND status IN ('ready','captioning','needs_caption') AND media_version>=?
             ORDER BY COALESCE((SELECT MIN(scheduled_at) FROM jobs WHERE clip_id=clips.id AND status IN ('queued','retry')),1e20),
             created_at LIMIT ?""", (MEDIA_VERSION, limit)).fetchall()
     found = 0
@@ -287,14 +288,15 @@ def check_bars(limit=6):
         path = Path(row['source'])
         if not path.is_file():
             with connect(True) as db:
-                db.execute("UPDATE clips SET crop='' WHERE id=? AND crop IS NULL", (row['id'],))
+                db.execute("UPDATE clips SET crop=COALESCE(crop,''),turn=COALESCE(turn,0) WHERE id=?", (row['id'],))
             continue
         try:
             source_duration, width, height = probe(path)
         except Exception:
             source_duration, width, height = row['duration'], row['width'], row['height']
         crop = clip_crop(path, row['id'], source_duration or row['duration'], width, height)
-        if crop:
+        turn = clip_turn(path, row['id'], source_duration or row['duration'])
+        if crop or turn:
             found += 1
             with connect(True) as db:
                 db.execute('UPDATE clips SET media_version=? WHERE id=? AND media_version>=?',

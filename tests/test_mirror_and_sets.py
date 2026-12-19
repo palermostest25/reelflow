@@ -196,3 +196,46 @@ def test_library_rebuilds_older_multicam_clips_without_their_bars(tmp_path):
             assert db.execute('SELECT crop FROM clips WHERE id=?', (cid,)).fetchone()[0] == ''
         listed = client.get('/api/clips?only=' + cid).json()[0]
         assert listed['crop'] == ''
+
+
+@needs_ffmpeg
+def test_bars_around_a_dark_picture_are_found(tmp_path):
+    # A club shot: dark ceiling and floor inside the picture, so the blur next to it has as little detail.
+    import sys
+    sys.path.insert(0, 'app/multicam_engine')
+    import multicam_edit as engine
+    dark = tmp_path/'dark.mp4'
+    scene = 'color=black:s=640x480:d=4:r=30[b];testsrc2=s=440x220:d=4:r=30[f];[b][f]overlay=100:130[out0]'
+    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', scene, '-vf', engine.fit_filter(360, 640, blur=True),
+                    '-c:v', 'libx264', '-preset', 'ultrafast', str(dark)], check=True)
+    w, h, x, y = map(int, bars.detect(dark, 4, 360, 640).split(':'))
+    # The 4:3 picture is rows 184-453: the cut stays inside it and keeps nearly all of it.
+    assert w == 360 and y >= 184 and y + h <= 454 and h >= 255
+
+
+def test_older_multicam_clips_are_looked_at_again_and_stood_up(monkeypatch):
+    from app import db as dbmod, orientation
+    folder = c.DATA/'uploads'/'side'
+    folder.mkdir(parents=True)
+    source = folder/'Night - 02 - 0m30s - Drop.mp4'
+    source.write_bytes(b'video')
+    with connect(True) as db:
+        db.execute("INSERT INTO intake_batches(id,name,mode,created_at) VALUES('upload:side','Night · multicam','mix',?)", (time.time(),))
+        db.execute("""INSERT INTO clips(id,name,source,created_at,status,caption,batch,turn,crop,media_version,width,height,duration)
+            VALUES('s1',?,?,?,'ready','A caption.','upload:side',0,'',?,1080,1920,15)""", (source.name, str(source), time.time(), media.MEDIA_VERSION))
+        db.execute("""INSERT INTO clips(id,name,source,created_at,status,caption,batch,turn,crop,media_version,width,height,duration)
+            VALUES('s2','Other.mp4',?,?,'ready','A caption.','',0,'',?,1080,1920,15)""", (str(source), time.time(), media.MEDIA_VERSION))
+        db.execute("DELETE FROM runtime WHERE key='multicam_shape_recheck'")
+    dbmod.init()
+    dbmod.init()  # only once
+    with connect() as db:
+        rows = {r['id']: (r['turn'], r['crop']) for r in db.execute('SELECT id,turn,crop FROM clips')}
+    assert rows['s1'] == (None, None) and rows['s2'] == (0, '')
+    monkeypatch.setattr(media, 'probe', lambda path: (15, 1080, 1920))
+    monkeypatch.setattr(bars, 'detect', lambda *a: '')
+    monkeypatch.setattr(orientation, 'detect', lambda path, duration, **k: (90, 'model'))
+    assert media.check_bars() == 1
+    with connect() as db:
+        row = db.execute("SELECT turn,crop,media_version FROM clips WHERE id='s1'").fetchone()
+    assert (row['turn'], row['crop'], row['media_version']) == (90, '', media.REBUILD_REQUESTED)
+    assert media.check_bars() == 0

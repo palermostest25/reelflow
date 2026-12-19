@@ -5,9 +5,9 @@ shot; some imported clips carry black letterbox or pillarbox bars. Both look poo
 library cuts them away and keeps only the real picture.
 
 The fill is always centred and almost featureless, the picture has detail, and the line between them
-is a hard edge. A frame votes for a band when, at the same distance from both edges, at least one
-side shows that hard edge with detail inside and next to none outside (a dark floor inside the picture
-can hide the other side). The band must win most sampled frames, leave the outside quiet in every
+is a hard edge. A frame votes for a band when, at the same distance from both edges, both sides show
+that hard edge, or one side shows it with detail inside and next to none outside (a dark floor inside
+the picture can hide the other side; a dark ceiling can leave as little detail inside as in the blur). The band must win most sampled frames, leave the outside quiet in every
 frame, and keep at least a quarter of the frame. Anything less certain keeps the whole frame.
 """
 import cv2
@@ -30,6 +30,11 @@ def _hits(grey):
     height = grey.shape[0]
     detail, edge = _profiles(grey)
     floor = float(np.median(edge)) + 1e-4
+    strong = max(6 * floor, 0.02)  # a dark frame's floor is tiny: grain must not count as an edge
+
+    def peak(r):
+        return 0 <= r < len(edge) and edge[r] >= strong and edge[r] >= edge[max(0, r - 3):r + 4].max()
+
     found = set()
     for t in range(max(6, int(height * 0.05)), int(height * 0.375) + 1):
         b = height - t
@@ -39,6 +44,13 @@ def _hits(grey):
             continue
         if float(np.percentile(outside, 95)) > 0.35 * float(inside.mean()) + 0.002:
             continue  # there is real picture outside the band
+        if peak(t - 1):
+            # The sharpest edges around at (nearly) the same distance from both sides: a centred band. Scaling
+            # can leave it a row or two off centre, so keep the larger margin.
+            other = next((r for r in range(b - 3, b + 2) if peak(r)), None)
+            if other is not None:
+                found.add(max(t, height - other - 1))
+                continue
         for edge_row, near_in, near_out in ((t - 1, detail[t:t + 4], detail[max(0, t - 6):t - 1]),
                                             (b - 1, detail[b - 4:b], detail[b:b + 5])):
             if (edge[edge_row] >= 6 * floor and float(near_in.mean()) >= 3 * float(near_out.mean()) + 0.0008):

@@ -158,6 +158,13 @@ def init():
             # their bars) in the background. Everything else already in the library stays as it is.
             db.execute("""UPDATE clips SET crop='' WHERE batch NOT IN
                 (SELECT id FROM intake_batches WHERE name LIKE '% · multicam')""")
+        if not db.execute("SELECT 1 FROM runtime WHERE key='multicam_shape_recheck'").fetchone():
+            # Older multicam clips were marked upright and bar-free without being looked at, and the first bar
+            # check missed bands around dark pictures. Look at them again, once, in the background.
+            db.execute("""UPDATE clips SET turn=CASE WHEN turn=0 THEN NULL ELSE turn END,
+                crop=CASE WHEN crop='' THEN NULL ELSE crop END
+                WHERE batch IN (SELECT id FROM intake_batches WHERE name LIKE '% · multicam')""")
+            db.execute("INSERT OR REPLACE INTO runtime VALUES('multicam_shape_recheck','1')")
         if 'batch' not in clip_columns:
             from .media import assign_legacy_batches
             assign_legacy_batches(db)
