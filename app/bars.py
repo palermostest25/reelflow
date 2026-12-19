@@ -60,32 +60,44 @@ def _hits(grey):
 
 
 def margin(frames):
-    """The band margin (fraction of the height cut at top and at bottom), or None."""
-    if len(frames) < 3:
+    """The band margin (fraction of the height cut at top and at bottom), or None.
+
+    An edit can cut between cameras with different bands (4:3 and 16:9): the largest band that several
+    frames agree on is cut, so no shot keeps any fill, and each frame only has to be quiet outside its own.
+    """
+    count = len(frames)
+    if count < 3:
         return None
     height = frames[0].shape[0]
-    votes = {}
-    for grey in frames:
-        hits = _hits(grey)
-        for t in hits:
-            for near in (t - 1, t, t + 1):
-                votes[near] = votes.get(near, 0) + (1 if near == t else 0.5)
-    if not votes:
+    hits = [_hits(grey) for grey in frames]
+
+    def support(t):
+        return sum(1 for h in hits if any(abs(t - x) <= 1 for x in h))
+
+    bands = sorted({x for h in hits for x in h if support(x) >= max(2, int(np.ceil(0.25 * count)))})
+    # A frame showing a band and a smaller one too is showing a line inside the picture, not a band.
+    bands = [b for b in bands if not any(any(abs(x - b) <= 1 for x in h) and any(x < b - 2 for x in h if x in bands)
+                                         for h in hits)]
+    if not bands:
         return None
-    best = max(votes, key=lambda t: (votes[t], -t))
-    agree = sum(1 for grey in frames if any(abs(best - t) <= 1 for t in _hits(grey)))
-    if agree < max(2, int(np.ceil(0.5 * len(frames)))):
+    best = bands[-1]
+    own = {}
+    for i, h in enumerate(hits):
+        inside = [x for x in h if any(abs(x - band) <= 1 for band in bands)]
+        if inside:
+            own[i] = min(inside)
+    if len(own) < max(2, int(np.ceil(0.5 * count))):
         return None
-    # Every frame must be quiet outside the band (no shot that really fills the frame gets cut).
-    t = best
-    for grey in frames:
+    # Every frame must be quiet outside its band (no shot that really fills the frame gets cut).
+    for i, grey in enumerate(frames):
+        t = own.get(i, best)
         detail, _ = _profiles(grey)
         outside = np.r_[detail[:t - 1], detail[height - t + 1:]]
         if float(np.percentile(outside, 95)) > 0.35 * float(detail[t + 1:height - t - 1].mean()) + 0.002:
             return None
-    if (height - 2 * t) / height < 0.25:
+    if (height - 2 * best) / height < 0.25:
         return None
-    return t / height
+    return best / height
 
 
 def detect(path, duration, width, height):

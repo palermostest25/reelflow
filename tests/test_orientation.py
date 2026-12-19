@@ -42,6 +42,27 @@ def test_the_model_decides_only_when_both_answers_agree(monkeypatch):
     assert orientation.by_model(frames) == 0
 
 
+def test_the_model_check_moves_past_a_name_the_proxy_does_not_know(monkeypatch):
+    # google/gemini-… is an OpenRouter name: on a proxy it fails, and the next name in the chain answers.
+    from app import ai
+    frames = [np.full((90, 160, 3), v, np.uint8) for v in (40, 120)]
+    monkeypatch.setattr('app.db.settings', lambda db=None: {'ai_vision': True})
+    monkeypatch.setattr(ai, 'require_provider', lambda s: object())
+    monkeypatch.setattr(ai, 'routes', lambda s, active: [(object(), 'google/gemini'), (object(), 'gemini')])
+    monkeypatch.setattr(ai, 'route_key', lambda conn, model: 'k')
+    monkeypatch.setattr('app.db.runtime', lambda key, value=None: None)
+    asked = []
+
+    def post(conn, model, *a):
+        asked.append(model)
+        if '/' in model:
+            raise ValueError('unknown model')
+        return {'first': 'B', 'second': 'B'}
+    monkeypatch.setattr(ai, '_post', post)
+    monkeypatch.setattr(ai, 'completion_json', lambda data: data)
+    assert orientation.by_model(frames) == 90 and asked == ['google/gemini', 'gemini']
+
+
 @pytest.mark.real_orientation
 def test_detect_leaves_footage_alone_when_unsure(tmp_path, monkeypatch):
     video = tmp_path/'plain.mp4'

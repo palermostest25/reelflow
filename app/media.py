@@ -197,10 +197,17 @@ def cover_jpeg(path, offset):
     return frame_at(path,offset,fit_frame(720),['-c:v','mjpeg','-q:v','3','-f','image2pipe'])
 
 def cover_jpeg_cached(clip_id, offset):
-    cache = c.DATA/'thumbs'/f'{clip_id}-cover-{int(offset)}.jpg'
+    video = c.DATA/'media'/(clip_id+'.mp4')
+    try:
+        stamp = int(video.stat().st_mtime)  # a rebuilt clip (turned, bars cut) gets a fresh cover
+    except OSError:
+        stamp = 0
+    cache = c.DATA/'thumbs'/f'{clip_id}-cover-{int(offset)}-{stamp}.jpg'
     if cache.is_file():
         return cache.read_bytes()
-    jpeg = cover_jpeg(c.DATA/'media'/(clip_id+'.mp4'), offset)
+    for old in cache.parent.glob(f'{clip_id}-cover-*.jpg'):
+        old.unlink(missing_ok=True)
+    jpeg = cover_jpeg(video, offset)
     if jpeg:
         tmp = cache.with_suffix('.part')
         try:

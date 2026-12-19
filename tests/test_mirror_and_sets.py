@@ -225,7 +225,7 @@ def test_older_multicam_clips_are_looked_at_again_and_stood_up(monkeypatch):
             VALUES('s1',?,?,?,'ready','A caption.','upload:side',0,'',?,1080,1920,15)""", (source.name, str(source), time.time(), media.MEDIA_VERSION))
         db.execute("""INSERT INTO clips(id,name,source,created_at,status,caption,batch,turn,crop,media_version,width,height,duration)
             VALUES('s2','Other.mp4',?,?,'ready','A caption.','',0,'',?,1080,1920,15)""", (str(source), time.time(), media.MEDIA_VERSION))
-        db.execute("DELETE FROM runtime WHERE key='multicam_shape_recheck'")
+        db.execute("DELETE FROM runtime WHERE key='multicam_shape_recheck_2'")
     dbmod.init()
     dbmod.init()  # only once
     with connect() as db:
@@ -239,3 +239,20 @@ def test_older_multicam_clips_are_looked_at_again_and_stood_up(monkeypatch):
         row = db.execute("SELECT turn,crop,media_version FROM clips WHERE id='s1'").fetchone()
     assert (row['turn'], row['crop'], row['media_version']) == (90, '', media.REBUILD_REQUESTED)
     assert media.check_bars() == 0
+
+
+@needs_ffmpeg
+def test_an_edit_cutting_between_4_3_and_16_9_cameras_loses_all_its_bars(tmp_path):
+    import sys
+    sys.path.insert(0, 'app/multicam_engine')
+    import multicam_edit as engine
+    fit = engine.fit_filter(360, 640, blur=True)
+    mixed = tmp_path/'mixed.mp4'
+    graph = (f'testsrc2=s=640x480:d=4:r=30,{fit}[a];testsrc=s=640x360:d=4:r=30,{fit}[b];'
+             '[a]trim=0:1,setpts=PTS-STARTPTS[a1];[b]trim=0:1,setpts=PTS-STARTPTS[b1];'
+             '[a1][b1]concat=n=2:v=1:a=0[out0]')
+    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', graph, '-c:v', 'libx264', '-preset', 'ultrafast',
+                    str(mixed)], check=True)
+    w, h, x, y = map(int, bars.detect(mixed, 2, 360, 640).split(':'))
+    # The 16:9 picture (rows 219-421) is the smaller one: cutting there leaves no fill in either shot.
+    assert w == 360 and y >= 219 and y + h <= 422 and h >= 190

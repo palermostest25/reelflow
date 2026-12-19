@@ -129,7 +129,7 @@ def by_model(frames):
                    {'type': 'text', 'text': 'Second image:'}, {'type': 'image_url', 'image_url': {'url': images[1]}}]
         answer = None
         now = time.time()
-        # Straight to the first model that isn't resting, without the caption chain's bookkeeping: a model
+        # Down the chain to the first model that answers, without the caption chain's bookkeeping: a model
         # that can't look at pictures must never put captions on hold.
         for conn, model in ai.routes(s, active):
             try:
@@ -137,7 +137,10 @@ def by_model(frames):
                     continue
             except ValueError:
                 pass
-            answer = ai.completion_json(ai._post(conn, model, ASK, content, SCHEMA, 'reelflow_orientation', 60))
+            try:
+                answer = ai.completion_json(ai._post(conn, model, ASK, content, SCHEMA, 'reelflow_orientation', 60))
+            except Exception:
+                continue  # a name this connection doesn't know (google/… on a proxy), or a model that is down
             break
         if not isinstance(answer, dict):
             return None
